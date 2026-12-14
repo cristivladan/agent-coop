@@ -1,0 +1,2001 @@
+#!/usr/bin/env node
+/**
+ * agent-coop CLI (v1) — zero-dependency cross-LLM local coordination protocol.
+ *
+ * Shared state lives in `<git-common-dir>/agent-coop/` (shared across all git worktrees,
+ * outside the working tree) unless overridden via `--state-dir` or `AGENT_COOP_DIR`.
+ *
+ * Exit codes:
+ *   0 = success / clean
+ *   1 = preflight conflict detected or runtime command error
+ *   2 = claim overlap blocked or git preflight error
+ *   3 = resource lock wait timeout
+ *   4 = protocol / debate rule violation (e.g., max rounds exceeded, frozen topic)
+ *   64 = invalid CLI arguments
+ */
+
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
+import { spawn, spawnSync } from "node:child_process";
+
+const DEFAULT_CONFIG = {
+  schemaVersion: 1,
+  maxHeavySlots: 1,
+  lockTtlSec: 120,
+  txnLockStaleMs: 15000,
+  claimTtlSec: 3600,
+  debateTtlSec: 180,
+  maxDebateRounds: 2,
+  caseInsensitivePaths: true,
+};
+
+const TIER_RANK = {
+  contract: 4,
+  test: 3,
+  scope: 2,
+  minimal: 1,
+};
+
+const VALID_TIERS = new Set(Object.keys(TIER_RANK));
+
+// ---------------------------------------------------------------------------
+// Utility helpers (Windows-safe atomic FS & sleep)
+// ---------------------------------------------------------------------------
+
+function sleepSync(ms) {
+  if (ms <= 0) return;
+  const sab = new SharedArrayBuffer(4);
+  const ia = new Int32Array(sab);
+  Atomics.wait(ia, 0, 0, ms);
+}
+
+function sleepAsync(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isTransientWinFsError(err) {
+  return (
+    err &&
+    (err.code === "EPERM" || err.code === "EBUSY" || err.code === "EACCES")
+  );
+}
+
+function retryFs(fn, maxRetries = 12) {
+  let lastErr;
+  for (let i = 0; i < maxRetries; i++) {
+    try {
+      return fn();
+    } catch (err) {
+      lastErr = err;
+      if (!isTransientWinFsError(err) || i === maxRetries - 1) {
+        throw err;
+      }
+      sleepSync(10 + Math.floor(Math.random() * 25));
+    }
+  }
+  throw lastErr;
+}
+
+function ensureDir(dir) {
+  fs.mkdirSync(dir, { recursive: true });
+}
+
+function atomicWriteFile(filePath, content) {
+  ensureDir(path.dirname(filePath));
+  const tmpPath = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`;
+  try {
+    fs.writeFileSync(tmpPath, content, "utf8");
+    retryFs(() => fs.renameSync(tmpPath, filePath));
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup failure
+    }
+    throw err;
+  }
+}
+
+function atomicWriteJson(filePath, data) {
+  atomicWriteFile(filePath, JSON.stringify(data, null, 2) + "\n");
+}
+
+function readJsonSafe(filePath) {
+  try {
+    const raw = retryFs(() => fs.readFileSync(filePath, "utf8"));
+    return JSON.parse(raw);
+  } catch (err) {
+    if (err && err.code === "ENOENT") return null;
+    return null;
+  }
+}
+
+function appendJsonLine(filePath, obj) {
+  ensureDir(path.dirname(filePath));
+  retryFs(() => fs.appendFileSync(filePath, JSON.stringify(obj) + "\n", "utf8"));
+}
+
+function readJsonLines(filePath) {
+  try {
+    const raw = retryFs(() => fs.readFileSync(filePath, "utf8"));
+    const items = [];
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        items.push(JSON.parse(trimmed));
+      } catch {
+        // skip corrupted trailing line if any
+      }
+    }
+    return items;
+  } catch (err) {
+    if (err && err.code === "ENOENT") return [];
+    throw err;
+  }
+}
+
+function sanitizeId(raw, label = "identifier") {
+  const value = String(raw || "").trim();
+  if (!value) {
+    throw new CliError(`Missing required ${label}.`, 64);
+  }
+  const safe = value.replace(/[^a-zA-Z0-9._-]/g, "_");
+  if (!safe || safe === "." || safe === "..") {
+    throw new CliError(`Invalid ${label}: "${value}".`, 64);
+  }
+  return safe;
+}
+
+function nowIso() {
+  return new Date().toISOString();
+}
+
+function parseBool(value, defaultVal) {
+  if (value === undefined || value === null) return defaultVal;
+  if (typeof value === "boolean") return value;
+  const s = String(value).toLowerCase().trim();
+  if (["1", "true", "yes", "y"].includes(s)) return true;
+  if (["0", "false", "no", "n"].includes(s)) return false;
+  throw new CliError(`Invalid boolean value: "${value}".`, 64);
+}
+
+function parsePositiveNumber(value, label, allowZero = false) {
+  const num = Number(value);
+  if (!Number.isFinite(num) || (allowZero ? num < 0 : num <= 0)) {
+    throw new CliError(`Invalid ${label}: "${value}".`, 64);
+  }
+  return num;
+}
+
+class CliError extends Error {
+  constructor(message, exitCode = 1, details = null) {
+    super(message);
+    this.exitCode = exitCode;
+    this.details = details;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Git & State Directory Resolution
+// ---------------------------------------------------------------------------
+
+function runGit(args, cwd = process.cwd()) {
+  const res = spawnSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
+  });
+  return {
+    status: res.status ?? 127,
+    stdout: (res.stdout || "").trim(),
+    stderr: (res.stderr || "").trim(),
+    error: res.error || null,
+  };
+}
+
+function resolveStateDir(opts = {}) {
+  if (opts.stateDir) {
+    return path.resolve(opts.stateDir);
+  }
+  if (process.env.AGENT_COOP_DIR) {
+    return path.resolve(process.env.AGENT_COOP_DIR);
+  }
+  const cwd = opts.cwd ? path.resolve(opts.cwd) : process.cwd();
+  const gitCommon = runGit(
+    ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    cwd
+  );
+  if (gitCommon.status === 0 && gitCommon.stdout) {
+    return path.join(path.resolve(gitCommon.stdout), "agent-coop");
+  }
+  return path.join(cwd, ".agent-coop");
+}
+
+function getPaths(stateDir) {
+  return {
+    root: stateDir,
+    config: path.join(stateDir, "config.json"),
+    locksDir: path.join(stateDir, "locks"),
+    txnLock: path.join(stateDir, "locks", ".txn.lock"),
+    claimsDir: path.join(stateDir, "claims"),
+    handoffsDir: path.join(stateDir, "handoffs"),
+    debatesLog: path.join(stateDir, "debates.jsonl"),
+    eventsLog: path.join(stateDir, "events.jsonl"),
+    decisionsMd: path.join(stateDir, "decisions.md"),
+  };
+}
+
+function ensureStateLayout(stateDir) {
+  const p = getPaths(stateDir);
+  ensureDir(p.root);
+  ensureDir(p.locksDir);
+  ensureDir(p.claimsDir);
+  ensureDir(p.handoffsDir);
+  if (!fs.existsSync(p.config)) {
+    atomicWriteJson(p.config, DEFAULT_CONFIG);
+  }
+  return p;
+}
+
+function loadConfig(stateDir) {
+  const p = getPaths(stateDir);
+  const existing = readJsonSafe(p.config);
+  return { ...DEFAULT_CONFIG, ...(existing || {}) };
+}
+
+// ---------------------------------------------------------------------------
+// Transactional Meta-Lock (serializes claims, lock acquisition/release, debates)
+// ---------------------------------------------------------------------------
+
+function withTxnLock(stateDir, fn) {
+  const p = ensureStateLayout(stateDir);
+  const cfg = loadConfig(stateDir);
+  const staleMs = cfg.txnLockStaleMs || 15000;
+  const leaseId = crypto.randomUUID();
+  const deadline = Date.now() + Math.max(staleMs * 2, 30000);
+
+  let acquired = false;
+  while (Date.now() < deadline) {
+    try {
+      const fd = fs.openSync(p.txnLock, "wx");
+      try {
+        fs.writeFileSync(
+          fd,
+          JSON.stringify({ leaseId, pid: process.pid, createdAtMs: Date.now() }),
+          "utf8"
+        );
+      } finally {
+        fs.closeSync(fd);
+      }
+      acquired = true;
+      break;
+    } catch (err) {
+      if (err.code !== "EEXIST" && !isTransientWinFsError(err)) {
+        throw err;
+      }
+      // Check if existing txn lock is stale and reclaim safely via atomic rename
+      try {
+        const stat = fs.statSync(p.txnLock);
+        const existing = readJsonSafe(p.txnLock);
+        const createdMs =
+          existing && typeof existing.createdAtMs === "number"
+            ? existing.createdAtMs
+            : stat.mtimeMs;
+        if (Date.now() - createdMs > staleMs) {
+          const reapPath = `${p.txnLock}.reap.${leaseId}`;
+          try {
+            fs.renameSync(p.txnLock, reapPath);
+            try {
+              fs.unlinkSync(reapPath);
+            } catch {
+              // ignore
+            }
+          } catch {
+            // another contender already reaped or released it
+          }
+          continue;
+        }
+      } catch {
+        // file disappeared between checks; retry immediately
+        continue;
+      }
+      sleepSync(12 + Math.floor(Math.random() * 25));
+    }
+  }
+
+  if (!acquired) {
+    throw new CliError(
+      `Timed out waiting for internal state transaction lock at ${p.txnLock}.`,
+      3
+    );
+  }
+
+  try {
+    return fn(p, cfg);
+  } finally {
+    // Only remove .txn.lock if it still belongs to our leaseId
+    try {
+      const current = readJsonSafe(p.txnLock);
+      if (current && current.leaseId === leaseId) {
+        retryFs(() => fs.unlinkSync(p.txnLock));
+      }
+    } catch {
+      // ignore if already gone
+    }
+  }
+}
+
+function logEvent(paths, type, payload) {
+  appendJsonLine(paths.eventsLog, {
+    ts: nowIso(),
+    type,
+    ...payload,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Path Normalization & Overlap Logic (Windows-safe)
+// ---------------------------------------------------------------------------
+
+function normalizeClaimPath(rawPath) {
+  if (typeof rawPath !== "string" || !rawPath.trim()) {
+    throw new CliError("Claim path must be a non-empty string.", 64);
+  }
+  let s = rawPath.trim().replace(/\\/g, "/");
+  // Reject absolute Windows/POSIX paths so all claims stay repo-relative
+  if (/^[a-zA-Z]:\//.test(s) || s.startsWith("/")) {
+    throw new CliError(
+      `Claim paths must be repository-relative, got "${rawPath}".`,
+      64
+    );
+  }
+  s = path.posix.normalize(s);
+  if (s === ".." || s.startsWith("../")) {
+    throw new CliError(
+      `Claim path cannot escape repository root: "${rawPath}".`,
+      64
+    );
+  }
+  // Strip trailing slash except "."
+  if (s.length > 1 && s.endsWith("/")) {
+    s = s.slice(0, -1);
+  }
+  if (s.startsWith("./")) {
+    s = s.slice(2);
+  }
+  return s || ".";
+}
+
+function canonicalKey(normPath, caseInsensitive) {
+  return caseInsensitive ? normPath.toLowerCase() : normPath;
+}
+
+function pathsOverlap(normA, normB, caseInsensitive = true) {
+  const a = canonicalKey(normA, caseInsensitive);
+  const b = canonicalKey(normB, caseInsensitive);
+  if (a === b) return true;
+  if (a === "." || b === ".") return true;
+  return a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+}
+
+function readActiveClaims(paths, nowMs = Date.now()) {
+  ensureDir(paths.claimsDir);
+  const active = [];
+  const expired = [];
+  for (const name of fs.readdirSync(paths.claimsDir)) {
+    if (!name.endsWith(".json")) continue;
+    const full = path.join(paths.claimsDir, name);
+    const claim = readJsonSafe(full);
+    if (!claim || !claim.agent) continue;
+    const expMs = Date.parse(claim.expiresAt || "");
+    if (Number.isFinite(expMs) && expMs <= nowMs) {
+      expired.push({ file: full, claim });
+    } else {
+      active.push({ file: full, claim });
+    }
+  }
+  return { active, expired };
+}
+
+// ---------------------------------------------------------------------------
+// Resource Slot Locks (atomic leaseId + heartbeat + safe stale recovery)
+// ---------------------------------------------------------------------------
+
+function slotLockPath(paths, slotIndex) {
+  return path.join(paths.locksDir, `heavy-slot-${slotIndex}.lock`);
+}
+
+function isLockStale(lockData, nowMs = Date.now()) {
+  if (!lockData || typeof lockData !== "object") return true;
+  const hbMs =
+    typeof lockData.heartbeatAtMs === "number"
+      ? lockData.heartbeatAtMs
+      : Date.parse(lockData.heartbeatAt || lockData.startedAt || "");
+  const ttlMs = (Number(lockData.ttlSec) || DEFAULT_CONFIG.lockTtlSec) * 1000;
+  if (!Number.isFinite(hbMs)) return true;
+  return nowMs - hbMs > ttlMs;
+}
+
+function readSlotStates(paths, cfg, nowMs = Date.now()) {
+  const maxSlots = Math.max(1, Number(cfg.maxHeavySlots) || 1);
+  const slots = [];
+  for (let i = 1; i <= maxSlots; i++) {
+    const lp = slotLockPath(paths, i);
+    const data = readJsonSafe(lp);
+    if (!data) {
+      slots.push({ slot: i, occupied: false, stale: false, lock: null });
+    } else {
+      const stale = isLockStale(data, nowMs);
+      slots.push({ slot: i, occupied: !stale, stale, lock: data });
+    }
+  }
+  return slots;
+}
+
+function tryAcquireHeavySlot(stateDir, { agent, command, ttlSec }) {
+  return withTxnLock(stateDir, (paths, cfg) => {
+    const nowMs = Date.now();
+    const maxSlots = Math.max(1, Number(cfg.maxHeavySlots) || 1);
+    const effectiveTtl = ttlSec || cfg.lockTtlSec || DEFAULT_CONFIG.lockTtlSec;
+    const leaseId = crypto.randomUUID();
+
+    for (let i = 1; i <= maxSlots; i++) {
+      const lp = slotLockPath(paths, i);
+      const existing = readJsonSafe(lp);
+      if (!existing || isLockStale(existing, nowMs)) {
+        const reclaimedFrom = existing
+          ? { agent: existing.agent, leaseId: existing.leaseId }
+          : null;
+        const record = {
+          slot: i,
+          leaseId,
+          agent,
+          pid: process.pid,
+          command,
+          startedAt: new Date(nowMs).toISOString(),
+          heartbeatAt: new Date(nowMs).toISOString(),
+          heartbeatAtMs: nowMs,
+          ttlSec: effectiveTtl,
+        };
+        atomicWriteJson(lp, record);
+        logEvent(paths, reclaimedFrom ? "slot_reclaimed" : "slot_acquired", {
+          slot: i,
+          agent,
+          leaseId,
+          command,
+          reclaimedFrom,
+        });
+        return { acquired: true, slot: i, leaseId, record, reclaimedFrom };
+      }
+    }
+    const holders = readSlotStates(paths, cfg, nowMs)
+      .filter((s) => s.lock)
+      .map((s) => ({
+        slot: s.slot,
+        agent: s.lock.agent,
+        command: s.lock.command,
+        startedAt: s.lock.startedAt,
+      }));
+    return { acquired: false, holders };
+  });
+}
+
+function heartbeatHeavySlot(stateDir, slotIndex, leaseId) {
+  return withTxnLock(stateDir, (paths) => {
+    const lp = slotLockPath(paths, slotIndex);
+    const current = readJsonSafe(lp);
+    if (!current || current.leaseId !== leaseId) {
+      return false;
+    }
+    const nowMs = Date.now();
+    current.heartbeatAt = new Date(nowMs).toISOString();
+    current.heartbeatAtMs = nowMs;
+    atomicWriteJson(lp, current);
+    return true;
+  });
+}
+
+function releaseHeavySlot(stateDir, slotIndex, leaseId, agent) {
+  return withTxnLock(stateDir, (paths) => {
+    const lp = slotLockPath(paths, slotIndex);
+    const current = readJsonSafe(lp);
+    if (!current) {
+      return { released: false, reason: "already_missing" };
+    }
+    if (current.leaseId !== leaseId) {
+      logEvent(paths, "slot_release_skipped_lease_lost", {
+        slot: slotIndex,
+        agent,
+        myLeaseId: leaseId,
+        currentOwner: current.agent,
+        currentLeaseId: current.leaseId,
+      });
+      return {
+        released: false,
+        reason: "lease_lost",
+        currentOwner: current.agent,
+      };
+    }
+    retryFs(() => fs.unlinkSync(lp));
+    logEvent(paths, "slot_released", { slot: slotIndex, agent, leaseId });
+    return { released: true };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Cross-platform child process execution (handles Windows .cmd & spaces)
+// ---------------------------------------------------------------------------
+
+function quoteForCmdExe(arg) {
+  const s = String(arg);
+  if (s === "") return '""';
+  if (!/[\s"&|<>^()%!]/.test(s)) return s;
+  // Double quotes inside cmd.exe are escaped by doubling or backslash depending on CRT
+  return `"${s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
+}
+
+function resolveWindowsExecutable(cmd) {
+  if (process.platform !== "win32") return { cmd, isBatch: false };
+  const lower = cmd.toLowerCase();
+  if (lower.endsWith(".cmd") || lower.endsWith(".bat")) {
+    return { cmd, isBatch: true };
+  }
+  if (lower.endsWith(".exe") || lower.endsWith(".com")) {
+    return { cmd, isBatch: false };
+  }
+  // If path contains separators, check directly for .exe/.cmd/.bat
+  if (cmd.includes("\\") || cmd.includes("/")) {
+    if (fs.existsSync(cmd)) return { cmd, isBatch: false };
+    for (const ext of [".exe", ".com"]) {
+      if (fs.existsSync(cmd + ext)) return { cmd: cmd + ext, isBatch: false };
+    }
+    for (const ext of [".cmd", ".bat"]) {
+      if (fs.existsSync(cmd + ext)) return { cmd: cmd + ext, isBatch: true };
+    }
+    return { cmd, isBatch: false };
+  }
+  // Lookup in PATH preserving PATHEXT priority
+  const pathEnv = process.env.PATH || process.env.Path || "";
+  const dirs = pathEnv.split(path.delimiter).filter(Boolean);
+  const exts = [".exe", ".com", ".cmd", ".bat"];
+  for (const dir of dirs) {
+    for (const ext of exts) {
+      const candidate = path.join(dir, cmd + ext);
+      if (fs.existsSync(candidate)) {
+        return {
+          cmd: candidate,
+          isBatch: ext === ".cmd" || ext === ".bat",
+        };
+      }
+    }
+  }
+  return { cmd, isBatch: false };
+}
+
+function spawnTargetCommand({ cmdArgs, shellCommand, cwd }) {
+  if (shellCommand) {
+    return spawn(shellCommand, {
+      cwd,
+      stdio: "inherit",
+      shell: true,
+    });
+  }
+  const [rawCmd, ...args] = cmdArgs;
+  const resolved = resolveWindowsExecutable(rawCmd);
+  if (process.platform === "win32" && resolved.isBatch) {
+    const comspec = process.env.ComSpec || "cmd.exe";
+    const fullCmdLine = [resolved.cmd, ...args].map(quoteForCmdExe).join(" ");
+    return spawn(comspec, ["/d", "/s", "/c", `"${fullCmdLine}"`], {
+      cwd,
+      stdio: "inherit",
+      windowsVerbatimArguments: true,
+    });
+  }
+  return spawn(resolved.cmd, args, {
+    cwd,
+    stdio: "inherit",
+    shell: false,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Debate State Machine (immutable debates.jsonl -> deterministic decisions.md)
+// ---------------------------------------------------------------------------
+
+function replayDebates(events) {
+  const topics = new Map();
+  for (const ev of events) {
+    const id = ev.topicId;
+    if (!id) continue;
+    if (ev.action === "open") {
+      const prev = topics.get(id);
+      topics.set(id, {
+        topicId: id,
+        revision: (prev ? prev.revision : 0) + 1,
+        status: "OPEN",
+        round: 1,
+        maxRounds: ev.maxRounds || DEFAULT_CONFIG.maxDebateRounds,
+        summary: ev.summary,
+        reversible: ev.reversible !== false,
+        ttlSec: ev.ttlSec || DEFAULT_CONFIG.debateTtlSec,
+        openedAt: ev.ts,
+        openedAtMs: Date.parse(ev.ts) || Date.now(),
+        reopenEvidence: ev.newEvidence || null,
+        entries: [
+          {
+            round: 1,
+            agent: ev.agent,
+            stance: "propose",
+            proposal: ev.proposal,
+            evidence: ev.evidence || "",
+            tier: ev.tier || "minimal",
+            ts: ev.ts,
+          },
+        ],
+        resolution: null,
+        history: prev
+          ? [...(prev.history || []), { revision: prev.revision, resolution: prev.resolution }]
+          : [],
+      });
+    } else if (ev.action === "reply") {
+      const t = topics.get(id);
+      if (!t) continue;
+      if (ev.stance === "agree") {
+        t.entries.push({
+          round: t.round,
+          agent: ev.agent,
+          stance: "agree",
+          proposal: ev.proposal || "",
+          evidence: ev.evidence || "",
+          tier: ev.tier || "minimal",
+          ts: ev.ts,
+        });
+        const winningEntry = t.entries[t.entries.length - 2] || t.entries[0];
+        t.status = "RESOLVED";
+        t.resolution = {
+          mode: "consensus",
+          winnerAgent: winningEntry.agent,
+          decision: ev.proposal || winningEntry.proposal,
+          rationale: ev.evidence || `Agreed by ${ev.agent}.`,
+          resolvedBy: ev.agent,
+          resolvedAt: ev.ts,
+        };
+      } else if (ev.stance === "counter") {
+        t.round += 1;
+        t.entries.push({
+          round: t.round,
+          agent: ev.agent,
+          stance: "counter",
+          proposal: ev.proposal,
+          evidence: ev.evidence || "",
+          tier: ev.tier || "minimal",
+          ts: ev.ts,
+        });
+      }
+    } else if (ev.action === "resolve") {
+      const t = topics.get(id);
+      if (!t) continue;
+      t.status = ev.status || "RESOLVED";
+      t.resolution = {
+        mode: ev.mode || "tie-breaker",
+        winnerAgent: ev.winnerAgent || null,
+        decision: ev.decision,
+        rationale: ev.rationale || "",
+        resolvedBy: ev.agent,
+        resolvedAt: ev.ts,
+      };
+    } else if (ev.action === "timeout") {
+      const t = topics.get(id);
+      if (!t) continue;
+      t.status = ev.status;
+      t.resolution = {
+        mode: ev.mode,
+        winnerAgent: ev.winnerAgent || null,
+        decision: ev.decision,
+        rationale: ev.rationale || "",
+        resolvedBy: ev.agent,
+        resolvedAt: ev.ts,
+      };
+    }
+  }
+  return topics;
+}
+
+function evaluateTieBreaker(topic, scopeOwner) {
+  const r1 = topic.entries.find((e) => e.round === 1);
+  const r2 = topic.entries.find((e) => e.round === 2 && e.stance === "counter");
+  if (!r1) {
+    throw new CliError(`Topic "${topic.topicId}" has no Round 1 proposal.`, 4);
+  }
+  if (!r2) {
+    return {
+      status: "RESOLVED",
+      mode: "single-proposal",
+      winnerAgent: r1.agent,
+      decision: r1.proposal,
+      rationale: `Only Round 1 proposal present (${r1.agent}, tier=${r1.tier}).`,
+    };
+  }
+  const rank1 = TIER_RANK[r1.tier] || 1;
+  const rank2 = TIER_RANK[r2.tier] || 1;
+  if (rank1 > rank2) {
+    return {
+      status: "RESOLVED",
+      mode: "tie-breaker-tier",
+      winnerAgent: r1.agent,
+      decision: r1.proposal,
+      rationale: `Higher proof tier won: ${r1.agent} (${r1.tier}) > ${r2.agent} (${r2.tier}).`,
+    };
+  }
+  if (rank2 > rank1) {
+    return {
+      status: "RESOLVED",
+      mode: "tie-breaker-tier",
+      winnerAgent: r2.agent,
+      decision: r2.proposal,
+      rationale: `Higher proof tier won: ${r2.agent} (${r2.tier}) > ${r1.agent} (${r1.tier}).`,
+    };
+  }
+  if (scopeOwner) {
+    if (scopeOwner === r1.agent) {
+      return {
+        status: "RESOLVED",
+        mode: "tie-breaker-scope-owner",
+        winnerAgent: r1.agent,
+        decision: r1.proposal,
+        rationale: `Equal tier (${r1.tier}); resolved by scope owner (${scopeOwner}).`,
+      };
+    }
+    if (scopeOwner === r2.agent) {
+      return {
+        status: "RESOLVED",
+        mode: "tie-breaker-scope-owner",
+        winnerAgent: r2.agent,
+        decision: r2.proposal,
+        rationale: `Equal tier (${r2.tier}); resolved by scope owner (${scopeOwner}).`,
+      };
+    }
+  }
+  return {
+    status: "UNRESOLVED",
+    mode: "unresolved-tie",
+    winnerAgent: null,
+    decision: "Needs executable proof (test/contract) or human tie-break.",
+    rationale: `Exact tier tie (${r1.tier}) between ${r1.agent} and ${r2.agent} with no scope owner. No Round 3 allowed.`,
+  };
+}
+
+function renderDecisionsMarkdown(topicsMap) {
+  const topics = Array.from(topicsMap.values()).sort((a, b) =>
+    a.openedAt.localeCompare(b.openedAt)
+  );
+  const lines = [
+    "# Agent Coop — High-Level Decisions Log",
+    "",
+    "> Auto-generated deterministically from `debates.jsonl`. Do not hand-edit.",
+    "",
+  ];
+  if (topics.length === 0) {
+    lines.push("_No debates recorded yet._", "");
+    return lines.join("\n");
+  }
+
+  lines.push(
+    "| Topic | Rev | Status | Round | Winner | Decision |",
+    "| :--- | :---: | :--- | :---: | :--- | :--- |"
+  );
+  for (const t of topics) {
+    const winner = t.resolution?.winnerAgent || "-";
+    const dec = (t.resolution?.decision || "_Pending reply_")
+      .replace(/\|/g, "\\|")
+      .replace(/\r?\n/g, " ");
+    lines.push(
+      `| \`${t.topicId}\` | ${t.revision} | **${t.status}** | ${t.round}/${t.maxRounds} | ${winner} | ${dec} |`
+    );
+  }
+  lines.push("");
+
+  for (const t of topics) {
+    lines.push(
+      `## [${t.status}] \`${t.topicId}\` (rev ${t.revision}, opened ${t.openedAt.slice(0, 19)}Z)`
+    );
+    lines.push(`- **Problem:** ${t.summary}`);
+    lines.push(`- **Reversible:** ${t.reversible ? "yes" : "no"}`);
+    if (t.reopenEvidence) {
+      lines.push(`- **Reopened due to new evidence:** ${t.reopenEvidence}`);
+    }
+    for (const e of t.entries) {
+      const evPart = e.evidence ? ` — _evidence:_ ${e.evidence}` : "";
+      lines.push(
+        `- **R${e.round} · ${e.agent} (${e.stance}, tier: \`${e.tier}\`):** ${e.proposal || "(agreed)"}${evPart}`
+      );
+    }
+    if (t.resolution) {
+      lines.push(
+        `- **Outcome (${t.resolution.mode}):** ${t.resolution.decision}`
+      );
+      if (t.resolution.rationale) {
+        lines.push(`- **Rationale:** ${t.resolution.rationale}`);
+      }
+    }
+    lines.push("");
+  }
+  return lines.join("\n");
+}
+
+function syncDecisionsFile(paths, topicsMap) {
+  const md = renderDecisionsMarkdown(topicsMap);
+  atomicWriteFile(paths.decisionsMd, md);
+  return md;
+}
+
+// ---------------------------------------------------------------------------
+// CLI Argument Parser (zero dependencies)
+// ---------------------------------------------------------------------------
+
+const PURE_BOOLEAN_FLAGS = new Set(["json", "force", "help"]);
+
+function parseArgs(argv) {
+  const raw = argv.slice(2);
+  const sepIdx = raw.indexOf("--");
+  const mainArgs = sepIdx === -1 ? raw : raw.slice(0, sepIdx);
+  const passthrough = sepIdx === -1 ? [] : raw.slice(sepIdx + 1);
+
+  const positional = [];
+  const flags = {};
+
+  for (let i = 0; i < mainArgs.length; i++) {
+    const tok = mainArgs[i];
+    if (tok.startsWith("--")) {
+      const eq = tok.indexOf("=");
+      let key;
+      let val;
+      if (eq !== -1) {
+        key = tok.slice(2, eq);
+        val = tok.slice(eq + 1);
+      } else if (tok.startsWith("--no-") && tok.length > 5) {
+        key = tok.slice(5);
+        val = false;
+      } else {
+        key = tok.slice(2);
+        const next = mainArgs[i + 1];
+        if (
+          !PURE_BOOLEAN_FLAGS.has(key) &&
+          next !== undefined &&
+          !next.startsWith("--")
+        ) {
+          val = next;
+          i++;
+        } else {
+          val = true;
+        }
+      }
+      if (key in flags) {
+        flags[key] = Array.isArray(flags[key])
+          ? [...flags[key], val]
+          : [flags[key], val];
+      } else {
+        flags[key] = val;
+      }
+    } else {
+      positional.push(tok);
+    }
+  }
+  return { positional, flags, passthrough };
+}
+
+function getStringFlag(flags, key, defaultVal = undefined) {
+  const val = flags[key];
+  if (val === undefined) return defaultVal;
+  if (Array.isArray(val)) return String(val[val.length - 1]);
+  if (val === true) return "";
+  return String(val);
+}
+
+function getListFlag(flags, key) {
+  const val = flags[key];
+  if (val === undefined) return [];
+  const arr = Array.isArray(val) ? val : [val];
+  const out = [];
+  for (const item of arr) {
+    if (item === true) continue;
+    for (const piece of String(item).split(",")) {
+      const trimmed = piece.trim();
+      if (trimmed) out.push(trimmed);
+    }
+  }
+  return out;
+}
+
+function emit(data, asJson, humanLines) {
+  if (asJson) {
+    process.stdout.write(JSON.stringify(data, null, 2) + "\n");
+  } else {
+    process.stdout.write(humanLines.join("\n") + "\n");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand Handlers
+// ---------------------------------------------------------------------------
+
+function cmdInit(flags) {
+  const stateDir = resolveStateDir({
+    stateDir: getStringFlag(flags, "state-dir"),
+    cwd: getStringFlag(flags, "cwd"),
+  });
+  const asJson = Boolean(flags.json);
+  const result = withTxnLock(stateDir, (paths, cfg) => {
+    const updated = { ...cfg };
+    if (flags["max-heavy-slots"] !== undefined) {
+      updated.maxHeavySlots = Math.floor(
+        parsePositiveNumber(
+          getStringFlag(flags, "max-heavy-slots"),
+          "max-heavy-slots"
+        )
+      );
+    }
+    if (flags["lock-ttl"] !== undefined) {
+      updated.lockTtlSec = parsePositiveNumber(
+        getStringFlag(flags, "lock-ttl"),
+        "lock-ttl"
+      );
+    }
+    if (flags["debate-ttl"] !== undefined) {
+      updated.debateTtlSec = parsePositiveNumber(
+        getStringFlag(flags, "debate-ttl"),
+        "debate-ttl"
+      );
+    }
+    atomicWriteJson(paths.config, updated);
+    if (!fs.existsSync(paths.decisionsMd)) {
+      syncDecisionsFile(paths, new Map());
+    }
+    logEvent(paths, "init", { stateDir, config: updated });
+    return { stateDir, config: updated, decisionsMd: paths.decisionsMd };
+  });
+
+  emit(result, asJson, [
+    `Initialized agent-coop state at: ${result.stateDir}`,
+    `  maxHeavySlots: ${result.config.maxHeavySlots}, lockTtlSec: ${result.config.lockTtlSec}, maxDebateRounds: ${result.config.maxDebateRounds}`,
+    `  decisions.md:  ${result.decisionsMd}`,
+  ]);
+}
+
+function cmdStatus(flags) {
+  const stateDir = resolveStateDir({
+    stateDir: getStringFlag(flags, "state-dir"),
+    cwd: getStringFlag(flags, "cwd"),
+  });
+  const asJson = Boolean(flags.json);
+  const paths = getPaths(stateDir);
+  if (!fs.existsSync(paths.root)) {
+    const empty = { initialized: false, stateDir };
+    emit(empty, asJson, [
+      `agent-coop is not initialized at ${stateDir}. Run: coop init`,
+    ]);
+    return;
+  }
+
+  const cfg = loadConfig(stateDir);
+  const nowMs = Date.now();
+  const slots = readSlotStates(paths, cfg, nowMs);
+  const { active: activeClaims, expired: expiredClaims } = readActiveClaims(
+    paths,
+    nowMs
+  );
+  const debates = Array.from(
+    replayDebates(readJsonLines(paths.debatesLog)).values()
+  );
+
+  const summary = {
+    initialized: true,
+    stateDir,
+    config: cfg,
+    slots,
+    claims: activeClaims.map((c) => c.claim),
+    expiredClaimCount: expiredClaims.length,
+    debates: debates.map((d) => ({
+      topicId: d.topicId,
+      revision: d.revision,
+      status: d.status,
+      round: d.round,
+      maxRounds: d.maxRounds,
+      summary: d.summary,
+      winnerAgent: d.resolution?.winnerAgent || null,
+    })),
+  };
+
+  const lines = [`agent-coop status (${stateDir})`];
+  lines.push("Heavy slots:");
+  for (const s of slots) {
+    if (s.occupied) {
+      lines.push(
+        `  slot-${s.slot}: BUSY by ${s.lock.agent} (pid=${s.lock.pid}, cmd=${s.lock.command})`
+      );
+    } else if (s.stale) {
+      lines.push(
+        `  slot-${s.slot}: STALE (former owner=${s.lock.agent}, ready for safe takeover)`
+      );
+    } else {
+      lines.push(`  slot-${s.slot}: FREE`);
+    }
+  }
+  lines.push(`Active claims (${activeClaims.length}):`);
+  if (activeClaims.length === 0) {
+    lines.push("  (none)");
+  } else {
+    for (const { claim } of activeClaims) {
+      lines.push(
+        `  ${claim.agent} [branch=${claim.branch || "-"}]: ${claim.paths.join(", ")}`
+      );
+    }
+  }
+  lines.push(`Debates (${debates.length}):`);
+  if (debates.length === 0) {
+    lines.push("  (none)");
+  } else {
+    for (const d of debates) {
+      lines.push(
+        `  [${d.status}] ${d.topicId} (r${d.round}/${d.maxRounds}): ${d.summary}`
+      );
+    }
+  }
+
+  emit(summary, asJson, lines);
+}
+
+function cmdClaim(flags) {
+  const stateDir = resolveStateDir({
+    stateDir: getStringFlag(flags, "state-dir"),
+    cwd: getStringFlag(flags, "cwd"),
+  });
+  const asJson = Boolean(flags.json);
+  const agent = sanitizeId(getStringFlag(flags, "agent"), "--agent");
+  const rawPaths = [
+    ...getListFlag(flags, "files"),
+    ...getListFlag(flags, "file"),
+  ];
+  if (rawPaths.length === 0) {
+    throw new CliError("Provide at least one path via --files or --file.", 64);
+  }
+  const normalizedPaths = Array.from(new Set(rawPaths.map(normalizeClaimPath)));
+  const branch = getStringFlag(flags, "branch", "") || null;
+  const pr = getStringFlag(flags, "pr", "") || null;
+  const force = Boolean(flags.force);
+  const ttlOverride = flags.ttl
+    ? parsePositiveNumber(getStringFlag(flags, "ttl"), "--ttl")
+    : null;
+
+  const outcome = withTxnLock(stateDir, (paths, cfg) => {
+    const nowMs = Date.now();
+    const caseInsensitive = cfg.caseInsensitivePaths !== false;
+    const { active, expired } = readActiveClaims(paths, nowMs);
+    // Clean up expired claims opportunistically
+    for (const item of expired) {
+      try {
+        retryFs(() => fs.unlinkSync(item.file));
+      } catch {
+        // ignore
+      }
+    }
+
+    const overlaps = [];
+    for (const { claim } of active) {
+      if (claim.agent === agent) continue;
+      for (const myPath of normalizedPaths) {
+        for (const otherPath of claim.paths || []) {
+          if (pathsOverlap(myPath, otherPath, caseInsensitive)) {
+            overlaps.push({
+              requestedPath: myPath,
+              otherAgent: claim.agent,
+              otherBranch: claim.branch || null,
+              otherPath,
+              expiresAt: claim.expiresAt,
+            });
+          }
+        }
+      }
+    }
+
+    if (overlaps.length > 0 && !force) {
+      logEvent(paths, "claim_blocked", { agent, normalizedPaths, overlaps });
+      return { claimed: false, agent, overlaps };
+    }
+
+    const ttlSec = ttlOverride || cfg.claimTtlSec || DEFAULT_CONFIG.claimTtlSec;
+    const record = {
+      agent,
+      branch,
+      pr,
+      paths: normalizedPaths,
+      updatedAt: new Date(nowMs).toISOString(),
+      expiresAt: new Date(nowMs + ttlSec * 1000).toISOString(),
+      forced: force && overlaps.length > 0,
+    };
+    const claimFile = path.join(paths.claimsDir, `${agent}.json`);
+    atomicWriteJson(claimFile, record);
+    logEvent(paths, "claim_acquired", {
+      agent,
+      branch,
+      paths: normalizedPaths,
+      forced: record.forced,
+      overlapCount: overlaps.length,
+    });
+    return { claimed: true, record, overlaps };
+  });
+
+  if (!outcome.claimed) {
+    const lines = [
+      `Claim BLOCKED for ${agent}: overlap with active claims (pass --force only after coordinating):`,
+      ...outcome.overlaps.map(
+        (o) =>
+          `  "${o.requestedPath}" overlaps "${o.otherPath}" held by ${o.otherAgent} (branch=${o.otherBranch || "-"}, expires=${o.expiresAt})`
+      ),
+    ];
+    emit(outcome, asJson, lines);
+    process.exitCode = 2;
+    return;
+  }
+
+  emit(outcome, asJson, [
+    `Claimed ${outcome.record.paths.length} path(s) for ${agent} (branch=${outcome.record.branch || "-"}): ${outcome.record.paths.join(", ")}`,
+    ...(outcome.overlaps.length > 0
+      ? [
+          `WARNING: --force used despite ${outcome.overlaps.length} overlap(s).`,
+        ]
+      : []),
+  ]);
+}
+
+function cmdRelease(flags) {
+  const stateDir = resolveStateDir({
+    stateDir: getStringFlag(flags, "state-dir"),
+    cwd: getStringFlag(flags, "cwd"),
+  });
+  const asJson = Boolean(flags.json);
+  const agent = sanitizeId(getStringFlag(flags, "agent"), "--agent");
+  const removePaths = [
+    ...getListFlag(flags, "files"),
+    ...getListFlag(flags, "file"),
+  ].map(normalizeClaimPath);
+
+  const outcome = withTxnLock(stateDir, (paths, cfg) => {
+    const claimFile = path.join(paths.claimsDir, `${agent}.json`);
+    const existing = readJsonSafe(claimFile);
+    if (!existing) {
+      return { released: false, agent, remainingPaths: [] };
+    }
+    if (removePaths.length === 0) {
+      retryFs(() => fs.unlinkSync(claimFile));
+      logEvent(paths, "claim_released", { agent, all: true });
+      return { released: true, agent, remainingPaths: [] };
+    }
+    const ci = cfg.caseInsensitivePaths !== false;
+    const removeSet = new Set(removePaths.map((p) => canonicalKey(p, ci)));
+    const remaining = (existing.paths || []).filter(
+      (p) => !removeSet.has(canonicalKey(p, ci))
+    );
+    if (remaining.length === 0) {
+      retryFs(() => fs.unlinkSync(claimFile));
+    } else {
+      existing.paths = remaining;
+      existing.updatedAt = nowIso();
+      atomicWriteJson(claimFile, existing);
+    }
+    logEvent(paths, "claim_released", {
+      agent,
+      removed: removePaths,
+      remainingCount: remaining.length,
+    });
+    return { released: true, agent, remainingPaths: remaining };
+  });
+
+  emit(outcome, asJson, [
+    outcome.released
+      ? `Released claim for ${agent}. Remaining paths: ${outcome.remainingPaths.length}`
+      : `No active claim found for ${agent}.`,
+  ]);
+}
+
+async function cmdRun(flags, passthrough) {
+  const stateDir = resolveStateDir({
+    stateDir: getStringFlag(flags, "state-dir"),
+    cwd: getStringFlag(flags, "cwd"),
+  });
+  const cwd = getStringFlag(flags, "cwd")
+    ? path.resolve(getStringFlag(flags, "cwd"))
+    : process.cwd();
+  const agent = sanitizeId(
+    getStringFlag(flags, "agent", "default-agent"),
+    "--agent"
+  );
+  const slotKind = getStringFlag(flags, "slot", "heavy").toLowerCase();
+  if (!["heavy", "light"].includes(slotKind)) {
+    throw new CliError(`Invalid --slot "${slotKind}". Use heavy or light.`, 64);
+  }
+  const shellCommand = getStringFlag(flags, "shell");
+  if (!shellCommand && passthrough.length === 0) {
+    throw new CliError(
+      "Missing command to run. Pass `-- <cmd> [args...]` or `--shell \"<cmd>\"`.",
+      64
+    );
+  }
+  const waitTimeoutSec =
+    flags["wait-timeout"] !== undefined
+      ? parsePositiveNumber(
+          getStringFlag(flags, "wait-timeout"),
+          "--wait-timeout",
+          true
+        )
+      : 300;
+  const ttlSec =
+    flags.ttl !== undefined
+      ? parsePositiveNumber(getStringFlag(flags, "ttl"), "--ttl")
+      : undefined;
+
+  const cmdLabel = shellCommand || passthrough.join(" ");
+
+  if (slotKind === "light") {
+    const code = await runChildProcess({
+      cmdArgs: passthrough,
+      shellCommand,
+      cwd,
+    });
+    process.exitCode = code;
+    return;
+  }
+
+  // Acquire heavy slot with polling until waitTimeoutSec
+  const deadline = Date.now() + waitTimeoutSec * 1000;
+  let lease = null;
+  let waited = false;
+  while (true) {
+    const attempt = tryAcquireHeavySlot(stateDir, {
+      agent,
+      command: cmdLabel,
+      ttlSec,
+    });
+    if (attempt.acquired) {
+      lease = attempt;
+      break;
+    }
+    if (Date.now() >= deadline) {
+      const holdersStr = attempt.holders
+        .map((h) => `slot-${h.slot}=${h.agent} (${h.command})`)
+        .join("; ");
+      throw new CliError(
+        `Timed out after ${waitTimeoutSec}s waiting for a heavy slot. Busy: ${holdersStr}`,
+        3
+      );
+    }
+    if (!waited) {
+      waited = true;
+      process.stderr.write(
+        `[agent-coop] ${agent} waiting for heavy slot (busy: ${attempt.holders
+          .map((h) => h.agent)
+          .join(", ")})...\n`
+      );
+    }
+    await sleepAsync(150 + Math.floor(Math.random() * 150));
+  }
+
+  const effectiveTtlSec = lease.record.ttlSec;
+  const hbIntervalMs = Math.max(
+    500,
+    Math.min(10000, Math.floor((effectiveTtlSec * 1000) / 3))
+  );
+  const hbTimer = setInterval(() => {
+    try {
+      const ok = heartbeatHeavySlot(stateDir, lease.slot, lease.leaseId);
+      if (!ok) {
+        process.stderr.write(
+          `[agent-coop] WARNING: lease ${lease.leaseId} for slot-${lease.slot} was lost.\n`
+        );
+      }
+    } catch {
+      // retry next tick
+    }
+  }, hbIntervalMs);
+  hbTimer.unref();
+
+  let released = false;
+  const cleanup = () => {
+    if (released) return;
+    released = true;
+    clearInterval(hbTimer);
+    try {
+      releaseHeavySlot(stateDir, lease.slot, lease.leaseId, agent);
+    } catch {
+      // best effort on exit
+    }
+  };
+
+  process.once("exit", cleanup);
+
+  try {
+    const code = await runChildProcess({
+      cmdArgs: passthrough,
+      shellCommand,
+      cwd,
+    });
+    process.exitCode = code;
+  } finally {
+    cleanup();
+    process.removeListener("exit", cleanup);
+  }
+}
+
+function runChildProcess({ cmdArgs, shellCommand, cwd }) {
+  return new Promise((resolve, reject) => {
+    const child = spawnTargetCommand({ cmdArgs, shellCommand, cwd });
+
+    const forwardSig = (sig) => {
+      try {
+        child.kill(sig);
+      } catch {
+        // ignore
+      }
+    };
+    process.on("SIGINT", forwardSig);
+    process.on("SIGTERM", forwardSig);
+
+    child.on("error", (err) => {
+      process.off("SIGINT", forwardSig);
+      process.off("SIGTERM", forwardSig);
+      reject(new CliError(`Failed to spawn command: ${err.message}`, 1));
+    });
+
+    child.on("close", (code, signal) => {
+      process.off("SIGINT", forwardSig);
+      process.off("SIGTERM", forwardSig);
+      if (signal) {
+        resolve(128);
+      } else {
+        resolve(code ?? 1);
+      }
+    });
+  });
+}
+
+function cmdPreflight(flags) {
+  const cwd = getStringFlag(flags, "cwd")
+    ? path.resolve(getStringFlag(flags, "cwd"))
+    : process.cwd();
+  const stateDir = resolveStateDir({
+    stateDir: getStringFlag(flags, "state-dir"),
+    cwd,
+  });
+  const asJson = Boolean(flags.json);
+  const includePeers = parseBool(flags.peers, true);
+
+  const headRes = runGit(["rev-parse", "HEAD"], cwd);
+  if (headRes.status !== 0) {
+    throw new CliError(
+      `Not inside a valid Git worktree with commits: ${headRes.stderr}`,
+      2
+    );
+  }
+  const headSha = headRes.stdout;
+  const branchRes = runGit(["rev-parse", "--abbrev-ref", "HEAD"], cwd);
+  const currentBranch = branchRes.status === 0 ? branchRes.stdout : "HEAD";
+
+  const statusRes = runGit(["status", "--porcelain"], cwd);
+  const uncommittedFiles = statusRes.stdout
+    ? statusRes.stdout.split(/\r?\n/).filter(Boolean)
+    : [];
+
+  // Determine targets
+  const targets = [];
+  const explicitTarget = getStringFlag(flags, "target");
+  if (explicitTarget) {
+    targets.push({ ref: explicitTarget, source: "target" });
+  } else {
+    for (const candidate of ["origin/main", "main", "master"]) {
+      const check = runGit(["rev-parse", "--verify", "--quiet", candidate], cwd);
+      if (check.status === 0) {
+        if (candidate !== currentBranch) {
+          targets.push({ ref: candidate, source: "default-target" });
+        }
+        break;
+      }
+    }
+  }
+
+  if (includePeers && fs.existsSync(getPaths(stateDir).claimsDir)) {
+    const { active } = readActiveClaims(getPaths(stateDir));
+    const seen = new Set(targets.map((t) => t.ref));
+    seen.add(currentBranch);
+    for (const { claim } of active) {
+      if (claim.branch && !seen.has(claim.branch)) {
+        seen.add(claim.branch);
+        targets.push({ ref: claim.branch, source: `peer:${claim.agent}` });
+      }
+    }
+  }
+
+  const checks = [];
+  let hasConflict = false;
+  let hasError = false;
+
+  for (const t of targets) {
+    const verify = runGit(["rev-parse", "--verify", "--quiet", t.ref], cwd);
+    if (verify.status !== 0) {
+      checks.push({
+        ref: t.ref,
+        source: t.source,
+        status: "missing_ref",
+        conflicts: [],
+      });
+      continue;
+    }
+    const mt = runGit(["merge-tree", "--write-tree", "HEAD", t.ref], cwd);
+    if (mt.status === 0) {
+      checks.push({
+        ref: t.ref,
+        source: t.source,
+        status: "clean",
+        treeSha: mt.stdout.split(/\r?\n/)[0] || null,
+        conflicts: [],
+      });
+    } else if (mt.status === 1) {
+      hasConflict = true;
+      const lines = mt.stdout.split(/\r?\n/).filter(Boolean);
+      const conflictMessages = lines.filter((l) => l.startsWith("CONFLICT "));
+      checks.push({
+        ref: t.ref,
+        source: t.source,
+        status: "conflict",
+        conflicts: conflictMessages.length > 0 ? conflictMessages : lines.slice(1),
+      });
+    } else {
+      hasError = true;
+      checks.push({
+        ref: t.ref,
+        source: t.source,
+        status: "error",
+        error: mt.stderr || mt.stdout || `git merge-tree exited ${mt.status}`,
+      });
+    }
+  }
+
+  const result = {
+    branch: currentBranch,
+    headSha,
+    dirty: uncommittedFiles.length > 0,
+    uncommittedCount: uncommittedFiles.length,
+    checks,
+    overall: hasError ? "error" : hasConflict ? "conflict" : "clean",
+  };
+
+  const lines = [
+    `Preflight for ${currentBranch} (${headSha.slice(0, 8)}): ${result.overall.toUpperCase()}`,
+  ];
+  if (result.dirty) {
+    lines.push(
+      `  WARNING: ${result.uncommittedCount} uncommitted change(s) exist; git merge-tree only checks committed state.`
+    );
+  }
+  if (checks.length === 0) {
+    lines.push("  (no comparison targets found; pass --target <ref>)");
+  }
+  for (const c of checks) {
+    if (c.status === "clean") {
+      lines.push(`  [CLEAN]    vs ${c.ref} (${c.source})`);
+    } else if (c.status === "conflict") {
+      lines.push(`  [CONFLICT] vs ${c.ref} (${c.source}):`);
+      for (const msg of c.conflicts) lines.push(`             ${msg}`);
+    } else if (c.status === "missing_ref") {
+      lines.push(`  [SKIP]     vs ${c.ref} (${c.source}) — ref not found locally`);
+    } else {
+      lines.push(`  [ERROR]    vs ${c.ref} (${c.source}): ${c.error}`);
+    }
+  }
+
+  emit(result, asJson, lines);
+  if (hasError) process.exitCode = 2;
+  else if (hasConflict) process.exitCode = 1;
+}
+
+function cmdHandoff(subcmd, flags) {
+  const cwd = getStringFlag(flags, "cwd")
+    ? path.resolve(getStringFlag(flags, "cwd"))
+    : process.cwd();
+  const stateDir = resolveStateDir({
+    stateDir: getStringFlag(flags, "state-dir"),
+    cwd,
+  });
+  const asJson = Boolean(flags.json);
+
+  if (subcmd === "write") {
+    const id = sanitizeId(
+      getStringFlag(flags, "id", `handoff-${Date.now()}`),
+      "--id"
+    );
+    const fromAgent = sanitizeId(getStringFlag(flags, "from"), "--from");
+    const toAgent = getStringFlag(flags, "to", "any");
+    const mode = getStringFlag(flags, "mode", "handoff");
+    const goal = getStringFlag(flags, "goal", "");
+    if (!goal) {
+      throw new CliError("Missing required --goal for handoff write.", 64);
+    }
+    const files = [
+      ...getListFlag(flags, "files"),
+      ...getListFlag(flags, "file"),
+    ];
+    const failedHypotheses = getListFlag(flags, "failed");
+    const verifyCmd = getStringFlag(flags, "verify", "");
+    const notes = getStringFlag(flags, "notes", "");
+    const headRes = runGit(["rev-parse", "HEAD"], cwd);
+    const commitSha =
+      getStringFlag(flags, "sha") ||
+      (headRes.status === 0 ? headRes.stdout : null);
+
+    const record = withTxnLock(stateDir, (paths) => {
+      const capsule = {
+        schemaVersion: 1,
+        id,
+        fromAgent,
+        toAgent,
+        mode,
+        commitSha,
+        goal,
+        files,
+        failedHypotheses,
+        verifyCmd,
+        notes,
+        createdAt: nowIso(),
+      };
+      atomicWriteJson(path.join(paths.handoffsDir, `${id}.json`), capsule);
+      logEvent(paths, "handoff_written", { id, fromAgent, toAgent, mode, commitSha });
+      return capsule;
+    });
+
+    emit(record, asJson, [
+      `Wrote Context Capsule "${record.id}" (${record.mode}) from ${record.fromAgent} -> ${record.toAgent}`,
+      `  commitSha: ${record.commitSha || "(non-git)"}`,
+      `  goal:      ${record.goal}`,
+    ]);
+    return;
+  }
+
+  if (subcmd === "read") {
+    const id = sanitizeId(getStringFlag(flags, "id"), "--id");
+    const paths = getPaths(stateDir);
+    const capsule = readJsonSafe(path.join(paths.handoffsDir, `${id}.json`));
+    if (!capsule) {
+      throw new CliError(`Handoff "${id}" not found.`, 1);
+    }
+    const headRes = runGit(["rev-parse", "HEAD"], cwd);
+    const currentHead = headRes.status === 0 ? headRes.stdout : null;
+    const staleSha = Boolean(
+      capsule.commitSha && currentHead && capsule.commitSha !== currentHead
+    );
+    const output = { ...capsule, currentHead, staleSha };
+    emit(output, asJson, [
+      `Handoff "${capsule.id}" (${capsule.mode}): ${capsule.fromAgent} -> ${capsule.toAgent}`,
+      `  goal:      ${capsule.goal}`,
+      `  commitSha: ${capsule.commitSha || "-"} ${staleSha ? `(STALE! current HEAD is ${currentHead})` : "(matches HEAD)"}`,
+      `  files:     ${(capsule.files || []).join(", ") || "-"}`,
+      `  verify:    ${capsule.verifyCmd || "-"}`,
+      ...(capsule.failedHypotheses?.length
+        ? [`  failed:    ${capsule.failedHypotheses.join(" | ")}`]
+        : []),
+    ]);
+    return;
+  }
+
+  if (subcmd === "list" || !subcmd) {
+    const paths = getPaths(stateDir);
+    ensureDir(paths.handoffsDir);
+    const items = fs
+      .readdirSync(paths.handoffsDir)
+      .filter((f) => f.endsWith(".json"))
+      .map((f) => readJsonSafe(path.join(paths.handoffsDir, f)))
+      .filter(Boolean)
+      .sort((a, b) => (a.createdAt || "").localeCompare(b.createdAt || ""));
+    emit(
+      { handoffs: items },
+      asJson,
+      items.length === 0
+        ? ["No handoffs recorded."]
+        : items.map(
+            (h) =>
+              `  ${h.id} [${h.mode}] ${h.fromAgent} -> ${h.toAgent} (sha=${(h.commitSha || "-").slice(0, 8)}): ${h.goal}`
+          )
+    );
+    return;
+  }
+
+  throw new CliError(
+    `Unknown handoff subcommand "${subcmd}". Use: write, read, list.`,
+    64
+  );
+}
+
+function cmdDebate(subcmd, flags) {
+  const stateDir = resolveStateDir({
+    stateDir: getStringFlag(flags, "state-dir"),
+    cwd: getStringFlag(flags, "cwd"),
+  });
+  const asJson = Boolean(flags.json);
+
+  if (subcmd === "render") {
+    const res = withTxnLock(stateDir, (paths) => {
+      const topics = replayDebates(readJsonLines(paths.debatesLog));
+      syncDecisionsFile(paths, topics);
+      return { decisionsMd: paths.decisionsMd, topicCount: topics.size };
+    });
+    emit(res, asJson, [
+      `Rendered ${res.topicCount} topic(s) to ${res.decisionsMd}`,
+    ]);
+    return;
+  }
+
+  if (subcmd === "open") {
+    const topicId = sanitizeId(getStringFlag(flags, "topic"), "--topic");
+    const agent = sanitizeId(getStringFlag(flags, "agent"), "--agent");
+    const summary = getStringFlag(flags, "summary", "");
+    const proposal = getStringFlag(flags, "proposal", "");
+    const evidence = getStringFlag(flags, "evidence", "");
+    const tier = getStringFlag(flags, "tier", "minimal").toLowerCase();
+    const reversible = parseBool(flags.reversible, true);
+    const newEvidence = getStringFlag(flags, "new-evidence", "");
+    const ttlOverride = flags.ttl
+      ? parsePositiveNumber(getStringFlag(flags, "ttl"), "--ttl")
+      : null;
+
+    if (!summary || !proposal) {
+      throw new CliError(
+        "debate open requires --topic, --agent, --summary, and --proposal.",
+        64
+      );
+    }
+    if (!VALID_TIERS.has(tier)) {
+      throw new CliError(
+        `Invalid --tier "${tier}". Allowed: contract, test, scope, minimal.`,
+        64
+      );
+    }
+
+    const topic = withTxnLock(stateDir, (paths, cfg) => {
+      const events = readJsonLines(paths.debatesLog);
+      const topics = replayDebates(events);
+      const existing = topics.get(topicId);
+
+      if (existing && existing.status === "OPEN") {
+        throw new CliError(
+          `Topic "${topicId}" is already OPEN (round ${existing.round}/${existing.maxRounds}). Use "debate reply" instead.`,
+          4
+        );
+      }
+      if (existing && existing.status === "RESOLVED" && !newEvidence) {
+        throw new CliError(
+          `Topic "${topicId}" is RESOLVED and frozen (anti-recursion rule). Pass --new-evidence "<concrete failure>" only if objective new evidence invalidates it.`,
+          4
+        );
+      }
+
+      const ev = {
+        ts: nowIso(),
+        action: "open",
+        topicId,
+        agent,
+        summary,
+        proposal,
+        evidence,
+        tier,
+        reversible,
+        newEvidence: newEvidence || null,
+        maxRounds: cfg.maxDebateRounds || DEFAULT_CONFIG.maxDebateRounds,
+        ttlSec: ttlOverride || cfg.debateTtlSec || DEFAULT_CONFIG.debateTtlSec,
+      };
+      appendJsonLine(paths.debatesLog, ev);
+      const updatedTopics = replayDebates([...events, ev]);
+      syncDecisionsFile(paths, updatedTopics);
+      logEvent(paths, "debate_opened", { topicId, agent, tier, reversible });
+      return updatedTopics.get(topicId);
+    });
+
+    emit(topic, asJson, [
+      `Opened debate "${topic.topicId}" (rev ${topic.revision}, R1/${topic.maxRounds}) by ${agent}`,
+      `  decisions.md updated at ${getPaths(stateDir).decisionsMd}`,
+    ]);
+    return;
+  }
+
+  if (subcmd === "reply") {
+    const topicId = sanitizeId(getStringFlag(flags, "topic"), "--topic");
+    const agent = sanitizeId(getStringFlag(flags, "agent"), "--agent");
+    const stance = getStringFlag(flags, "stance", "").toLowerCase();
+    const proposal = getStringFlag(flags, "proposal", "");
+    const evidence = getStringFlag(flags, "evidence", "");
+    const tier = getStringFlag(flags, "tier", "minimal").toLowerCase();
+
+    if (!["agree", "counter"].includes(stance)) {
+      throw new CliError(
+        `debate reply requires --stance agree or --stance counter.`,
+        64
+      );
+    }
+    if (stance === "counter" && !proposal) {
+      throw new CliError(
+        `debate reply --stance counter requires --proposal "<text>".`,
+        64
+      );
+    }
+    if (!VALID_TIERS.has(tier)) {
+      throw new CliError(
+        `Invalid --tier "${tier}". Allowed: contract, test, scope, minimal.`,
+        64
+      );
+    }
+
+    const topic = withTxnLock(stateDir, (paths) => {
+      const events = readJsonLines(paths.debatesLog);
+      const topics = replayDebates(events);
+      const existing = topics.get(topicId);
+
+      if (!existing) {
+        throw new CliError(`Topic "${topicId}" does not exist.`, 4);
+      }
+      if (existing.status !== "OPEN") {
+        throw new CliError(
+          `Topic "${topicId}" is already closed (${existing.status}).`,
+          4
+        );
+      }
+      const lastEntry = existing.entries[existing.entries.length - 1];
+      if (lastEntry && lastEntry.agent === agent) {
+        throw new CliError(
+          `Agent "${agent}" cannot reply to its own last entry on "${topicId}" (prevents self-recursion).`,
+          4
+        );
+      }
+      if (stance === "counter" && existing.round >= existing.maxRounds) {
+        throw new CliError(
+          `MAX_ROUNDS_EXCEEDED: Topic "${topicId}" already reached round ${existing.round}/${existing.maxRounds}. No Round ${existing.round + 1} allowed — run "coop debate resolve --topic ${topicId}" or agree.`,
+          4
+        );
+      }
+
+      const ev = {
+        ts: nowIso(),
+        action: "reply",
+        topicId,
+        agent,
+        stance,
+        proposal,
+        evidence,
+        tier,
+      };
+      appendJsonLine(paths.debatesLog, ev);
+      const updatedTopics = replayDebates([...events, ev]);
+      syncDecisionsFile(paths, updatedTopics);
+      logEvent(paths, "debate_replied", { topicId, agent, stance });
+      return updatedTopics.get(topicId);
+    });
+
+    emit(topic, asJson, [
+      `Recorded "${stance}" on "${topic.topicId}" by ${agent} -> status=${topic.status}, round=${topic.round}/${topic.maxRounds}`,
+    ]);
+    return;
+  }
+
+  if (subcmd === "resolve") {
+    const topicId = sanitizeId(getStringFlag(flags, "topic"), "--topic");
+    const agent = sanitizeId(getStringFlag(flags, "agent"), "--agent");
+    const scopeOwner = getStringFlag(flags, "scope-owner")
+      ? sanitizeId(getStringFlag(flags, "scope-owner"), "--scope-owner")
+      : null;
+    const explicitDecision = getStringFlag(flags, "decision", "");
+    const explicitRationale = getStringFlag(flags, "rationale", "");
+
+    const topic = withTxnLock(stateDir, (paths) => {
+      const events = readJsonLines(paths.debatesLog);
+      const topics = replayDebates(events);
+      const existing = topics.get(topicId);
+      if (!existing) {
+        throw new CliError(`Topic "${topicId}" does not exist.`, 4);
+      }
+      if (existing.status !== "OPEN") {
+        throw new CliError(
+          `Topic "${topicId}" is already closed (${existing.status}).`,
+          4
+        );
+      }
+
+      const evaluated = evaluateTieBreaker(existing, scopeOwner);
+      const ev = {
+        ts: nowIso(),
+        action: "resolve",
+        topicId,
+        agent,
+        status: explicitDecision ? "RESOLVED" : evaluated.status,
+        mode: explicitDecision ? "explicit-resolution" : evaluated.mode,
+        winnerAgent: evaluated.winnerAgent,
+        decision: explicitDecision || evaluated.decision,
+        rationale: explicitRationale || evaluated.rationale,
+      };
+      appendJsonLine(paths.debatesLog, ev);
+      const updatedTopics = replayDebates([...events, ev]);
+      syncDecisionsFile(paths, updatedTopics);
+      logEvent(paths, "debate_resolved", {
+        topicId,
+        status: ev.status,
+        mode: ev.mode,
+        winnerAgent: ev.winnerAgent,
+      });
+      return updatedTopics.get(topicId);
+    });
+
+    emit(topic, asJson, [
+      `Closed "${topic.topicId}" -> ${topic.status} (${topic.resolution.mode})`,
+      `  winner:    ${topic.resolution.winnerAgent || "-"}`,
+      `  decision:  ${topic.resolution.decision}`,
+      `  rationale: ${topic.resolution.rationale}`,
+    ]);
+    return;
+  }
+
+  if (subcmd === "timeout") {
+    const topicId = sanitizeId(getStringFlag(flags, "topic"), "--topic");
+    const agent = sanitizeId(getStringFlag(flags, "agent"), "--agent");
+    const force = Boolean(flags.force);
+
+    const topic = withTxnLock(stateDir, (paths) => {
+      const events = readJsonLines(paths.debatesLog);
+      const topics = replayDebates(events);
+      const existing = topics.get(topicId);
+      if (!existing) {
+        throw new CliError(`Topic "${topicId}" does not exist.`, 4);
+      }
+      if (existing.status !== "OPEN") {
+        throw new CliError(
+          `Topic "${topicId}" is already closed (${existing.status}).`,
+          4
+        );
+      }
+      const elapsedSec = (Date.now() - existing.openedAtMs) / 1000;
+      if (!force && elapsedSec < existing.ttlSec) {
+        throw new CliError(
+          `Topic "${topicId}" has not timed out yet (${Math.floor(elapsedSec)}s / ${existing.ttlSec}s).`,
+          4
+        );
+      }
+      const r1 = existing.entries[0];
+      const hasStrongProof = r1 && (r1.tier === "contract" || r1.tier === "test");
+      const canProceedProvisionally = existing.reversible && hasStrongProof;
+
+      const ev = {
+        ts: nowIso(),
+        action: "timeout",
+        topicId,
+        agent,
+        status: canProceedProvisionally
+          ? "PROVISIONAL_TIMEOUT"
+          : "UNRESOLVED_TIMEOUT",
+        mode: canProceedProvisionally
+          ? "provisional-reversible-with-proof"
+          : "unresolved-timeout",
+        winnerAgent: canProceedProvisionally ? r1.agent : null,
+        decision: canProceedProvisionally
+          ? `Provisional: ${r1.proposal}`
+          : "Blocked pending peer/human input (irreversible or lacks test/contract proof).",
+        rationale: `Peer did not reply within ${existing.ttlSec}s.`,
+      };
+      appendJsonLine(paths.debatesLog, ev);
+      const updatedTopics = replayDebates([...events, ev]);
+      syncDecisionsFile(paths, updatedTopics);
+      logEvent(paths, "debate_timed_out", { topicId, status: ev.status });
+      return updatedTopics.get(topicId);
+    });
+
+    emit(topic, asJson, [
+      `Timed out "${topic.topicId}" -> ${topic.status}: ${topic.resolution.decision}`,
+    ]);
+    return;
+  }
+
+  throw new CliError(
+    `Unknown debate subcommand "${subcmd}". Use: open, reply, resolve, timeout, render.`,
+    64
+  );
+}
+
+function printHelp() {
+  process.stdout.write(`agent-coop CLI (v1) — cross-LLM workspace coordination
+
+Usage:
+  node coop.mjs <command> [options]
+
+Commands:
+  init       Initialize shared state in <git-common-dir>/agent-coop/
+  status     Show heavy slots, active claims, and debates
+  claim      Reserve repo-relative files/directories for an agent
+  release    Release claims for an agent
+  run        Run a command under the heavy-slot lock (-- <cmd> [args...] or --shell "<cmd>")
+  preflight  Run git merge-tree conflict checks against target and peer branches
+  handoff    Write/read/list versioned Context Capsules (SHA-pinned)
+  debate     Anti-recursive 2-round debate log -> decisions.md (open|reply|resolve|timeout|render)
+
+Global options:
+  --state-dir <dir>   Override shared state directory (or set AGENT_COOP_DIR)
+  --cwd <dir>         Override working directory
+  --json              Emit machine-readable JSON output
+`);
+}
+
+// ---------------------------------------------------------------------------
+// Main Entrypoint
+// ---------------------------------------------------------------------------
+
+async function main() {
+  const { positional, flags, passthrough } = parseArgs(process.argv);
+  const cmd = positional[0];
+
+  if (!cmd || cmd === "help" || flags.help) {
+    printHelp();
+    return;
+  }
+
+  switch (cmd) {
+    case "init":
+      cmdInit(flags);
+      break;
+    case "status":
+      cmdStatus(flags);
+      break;
+    case "claim":
+      cmdClaim(flags);
+      break;
+    case "release":
+      cmdRelease(flags);
+      break;
+    case "run":
+      await cmdRun(flags, passthrough);
+      break;
+    case "preflight":
+      cmdPreflight(flags);
+      break;
+    case "handoff":
+      cmdHandoff(positional[1], flags);
+      break;
+    case "debate":
+      cmdDebate(positional[1], flags);
+      break;
+    default:
+      throw new CliError(`Unknown command "${cmd}". Run with --help.`, 64);
+  }
+}
+
+export {
+  DEFAULT_CONFIG,
+  TIER_RANK,
+  resolveStateDir,
+  normalizeClaimPath,
+  pathsOverlap,
+  tryAcquireHeavySlot,
+  heartbeatHeavySlot,
+  releaseHeavySlot,
+  replayDebates,
+  evaluateTieBreaker,
+  renderDecisionsMarkdown,
+  parseArgs,
+};
+
+const isMain =
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isMain) {
+  main().catch((err) => {
+    const code = err instanceof CliError ? err.exitCode : 1;
+    process.stderr.write(`[agent-coop] ERROR: ${err.message}\n`);
+    process.exitCode = code;
+  });
+}

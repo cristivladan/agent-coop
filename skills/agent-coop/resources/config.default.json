@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "maxHeavySlots": 1,
+  "lockTtlSec": 120,
+  "txnLockStaleMs": 15000,
+  "claimTtlSec": 3600,
+  "debateTtlSec": 180,
+  "maxDebateRounds": 2,
+  "caseInsensitivePaths": true
+}

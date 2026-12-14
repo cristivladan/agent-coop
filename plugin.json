@@ -1,0 +1,12 @@
+{
+  "name": "agent-coop",
+  "displayName": "Agent Coop",
+  "version": "1.0.0",
+  "description": "Coordinate multiple LLM coding agents (Antigravity, Codex/ChatGPT, Claude Code) on one machine: serialized CPU/RAM slots, worktree-shared file claims, Git conflict preflight, Context Capsules, and non-recursive 2-round decision logs.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Initialize agent-coop for parallel multi-LLM work in this repository",
+    "Check agent-coop status, active claims, and run a Git conflict preflight",
+    "Create a blind-review Context Capsule and log a high-level decision in decisions.md"
+  ]
+}

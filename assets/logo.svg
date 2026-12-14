@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Agent Coop logo">
+  <defs>
+    <linearGradient id="leftNode" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </linearGradient>
+    <linearGradient id="rightNode" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+  </defs>
+  <rect x="14" y="14" width="100" height="100" rx="24" fill="#0F172A" stroke="#334155" stroke-width="3"/>
+  <path d="M46 46 H72 C82 46 88 52 88 62" fill="none" stroke="#38BDF8" stroke-width="6" stroke-linecap="round"/>
+  <path d="M82 82 H56 C46 82 40 76 40 66" fill="none" stroke="#34D399" stroke-width="6" stroke-linecap="round"/>
+  <circle cx="44" cy="46" r="13" fill="url(#leftNode)" stroke="#E0F2FE" stroke-width="3"/>
+  <circle cx="84" cy="82" r="13" fill="url(#rightNode)" stroke="#D1FAE5" stroke-width="3"/>
+  <circle cx="64" cy="64" r="7" fill="#F8FAFC"/>
+</svg>

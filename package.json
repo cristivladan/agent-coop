@@ -1,0 +1,25 @@
+{
+  "name": "agent-coop",
+  "version": "1.0.0",
+  "description": "Local multi-LLM coordination skill and zero-dependency CLI for Antigravity, OpenAI Codex/ChatGPT, and Claude Code.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "agent-coop": "./skills/agent-coop/scripts/coop.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "keywords": [
+    "agent-skills",
+    "multi-llm",
+    "antigravity",
+    "codex",
+    "claude-code",
+    "git-worktree",
+    "coordination"
+  ]
+}

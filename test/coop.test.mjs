@@ -1,0 +1,903 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { spawn, spawnSync } from "node:child_process";
+
+import {
+  normalizeClaimPath,
+  pathsOverlap,
+  resolveStateDir,
+  tryAcquireHeavySlot,
+  heartbeatHeavySlot,
+  releaseHeavySlot,
+} from "../skills/agent-coop/scripts/coop.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const COOP_SCRIPT = path.resolve(
+  __dirname,
+  "../skills/agent-coop/scripts/coop.mjs"
+);
+
+function makeTempDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), `agent-coop-${prefix}-`));
+}
+
+function rmSafe(dir) {
+  try {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  } catch {
+    // best effort cleanup on Windows
+  }
+}
+
+function runCoop(args, opts = {}) {
+  const res = spawnSync(process.execPath, [COOP_SCRIPT, ...args], {
+    cwd: opts.cwd || process.cwd(),
+    env: { ...process.env, ...(opts.env || {}) },
+    encoding: "utf8",
+    windowsHide: true,
+  });
+  return {
+    status: res.status ?? 1,
+    stdout: res.stdout || "",
+    stderr: res.stderr || "",
+  };
+}
+
+function spawnCoopAsync(args, opts = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [COOP_SCRIPT, ...args], {
+      cwd: opts.cwd || process.cwd(),
+      env: { ...process.env, ...(opts.env || {}) },
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d) => (stdout += d.toString()));
+    child.stderr.on("data", (d) => (stderr += d.toString()));
+    child.on("error", reject);
+    child.on("close", (code) => resolve({ status: code ?? 1, stdout, stderr }));
+  });
+}
+
+function git(args, cwd) {
+  const res = spawnSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    windowsHide: true,
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Coop Test",
+      GIT_AUTHOR_EMAIL: "coop@example.com",
+      GIT_COMMITTER_NAME: "Coop Test",
+      GIT_COMMITTER_EMAIL: "coop@example.com",
+    },
+  });
+  if (res.status !== 0) {
+    throw new Error(
+      `git ${args.join(" ")} failed (${res.status}): ${res.stderr || res.stdout}`
+    );
+  }
+  return (res.stdout || "").trim();
+}
+
+// ---------------------------------------------------------------------------
+// 1. Path normalization & overlap checks (Windows + POSIX)
+// ---------------------------------------------------------------------------
+
+test("path normalization handles Windows separators, case-insensitivity, and rejects escapes", () => {
+  assert.equal(normalizeClaimPath("src\\auth\\login.ts"), "src/auth/login.ts");
+  assert.equal(normalizeClaimPath("./src/auth/"), "src/auth");
+  assert.equal(normalizeClaimPath("."), ".");
+
+  assert.throws(() => normalizeClaimPath("../outside.ts"));
+  assert.throws(() => normalizeClaimPath("C:\\projects\\foo.ts"));
+  assert.throws(() => normalizeClaimPath("/etc/passwd"));
+
+  // Exact & parent/child containment
+  assert.equal(pathsOverlap("src/auth", "src/auth/login.ts", true), true);
+  assert.equal(pathsOverlap("SRC/Auth/Login.ts", "src/auth", true), true);
+  assert.equal(pathsOverlap(".", "src/anything.ts", true), true);
+
+  // Sibling prefix collision MUST NOT false-positive ("src/auth" vs "src/authorization")
+  assert.equal(pathsOverlap("src/auth", "src/authorization", true), false);
+  assert.equal(pathsOverlap("src/auth", "src/billing", true), false);
+});
+
+// ---------------------------------------------------------------------------
+// 2. Transactional claims, blocking overlaps, release, and TTL expiry
+// ---------------------------------------------------------------------------
+
+test("claims block overlapping edits, allow disjoint edits, and support release & expiry", () => {
+  const tmp = makeTempDir("claims");
+  const stateDir = path.join(tmp, "state");
+  try {
+    assert.equal(runCoop(["init", "--state-dir", stateDir]).status, 0);
+
+    // Antigravity claims src/auth
+    const c1 = runCoop([
+      "claim",
+      "--state-dir",
+      stateDir,
+      "--agent",
+      "antigravity",
+      "--branch",
+      "feat/auth",
+      "--files",
+      "src\\auth,test/auth",
+      "--json",
+    ]);
+    assert.equal(c1.status, 0, c1.stderr);
+    const j1 = JSON.parse(c1.stdout);
+    assert.equal(j1.claimed, true);
+    assert.deepEqual(j1.record.paths, ["src/auth", "test/auth"]);
+
+    // Codex trying overlapping child path with different casing -> blocked (exit 2)
+    const c2 = runCoop([
+      "claim",
+      "--state-dir",
+      stateDir,
+      "--agent",
+      "codex",
+      "--branch",
+      "feat/login",
+      "--files",
+      "SRC/Auth/session.ts",
+      "--json",
+    ]);
+    assert.equal(c2.status, 2);
+    const j2 = JSON.parse(c2.stdout);
+    assert.equal(j2.claimed, false);
+    assert.equal(j2.overlaps.length, 1);
+    assert.equal(j2.overlaps[0].otherAgent, "antigravity");
+
+    // Codex claiming sibling directory src/authorization -> allowed (exit 0)
+    const c3 = runCoop([
+      "claim",
+      "--state-dir",
+      stateDir,
+      "--agent",
+      "codex",
+      "--branch",
+      "feat/authz",
+      "--files",
+      "src/authorization",
+    ]);
+    assert.equal(c3.status, 0, c3.stderr);
+
+    // Release antigravity's claim -> codex can now claim src/auth/session.ts
+    assert.equal(
+      runCoop(["release", "--state-dir", stateDir, "--agent", "antigravity"])
+        .status,
+      0
+    );
+    const c4 = runCoop([
+      "claim",
+      "--state-dir",
+      stateDir,
+      "--agent",
+      "codex",
+      "--branch",
+      "feat/login",
+      "--files",
+      "src/auth/session.ts",
+    ]);
+    assert.equal(c4.status, 0, c4.stderr);
+
+    // Manually expire codex's claim -> another agent succeeds without --force
+    const codexClaimFile = path.join(stateDir, "claims", "codex.json");
+    const expired = JSON.parse(fs.readFileSync(codexClaimFile, "utf8"));
+    expired.expiresAt = new Date(Date.now() - 10_000).toISOString();
+    fs.writeFileSync(codexClaimFile, JSON.stringify(expired));
+
+    const c5 = runCoop([
+      "claim",
+      "--state-dir",
+      stateDir,
+      "--agent",
+      "claude",
+      "--files",
+      "src/auth/session.ts",
+    ]);
+    assert.equal(c5.status, 0, c5.stderr);
+  } finally {
+    rmSafe(tmp);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 3. Multiprocess heavy-slot serialization (real OS processes)
+// ---------------------------------------------------------------------------
+
+test("multiprocess coop run --slot heavy strictly serializes 3 concurrent workers", async () => {
+  const tmp = makeTempDir("mp-lock");
+  const stateDir = path.join(tmp, "state");
+  const logFile = path.join(tmp, "timings.jsonl");
+  const workerScript = path.join(tmp, "worker.mjs");
+
+  try {
+    assert.equal(runCoop(["init", "--state-dir", stateDir]).status, 0);
+
+    fs.writeFileSync(
+      workerScript,
+      `
+import fs from "node:fs";
+const [logPath, name] = process.argv.slice(2);
+const start = Date.now();
+await new Promise((r) => setTimeout(r, 220));
+const end = Date.now();
+fs.appendFileSync(logPath, JSON.stringify({ name, start, end }) + "\\n");
+`,
+      "utf8"
+    );
+
+    const results = await Promise.all([
+      spawnCoopAsync([
+        "run",
+        "--state-dir",
+        stateDir,
+        "--agent",
+        "antigravity",
+        "--slot",
+        "heavy",
+        "--wait-timeout",
+        "30",
+        "--",
+        process.execPath,
+        workerScript,
+        logFile,
+        "w1",
+      ]),
+      spawnCoopAsync([
+        "run",
+        "--state-dir",
+        stateDir,
+        "--agent",
+        "codex",
+        "--slot",
+        "heavy",
+        "--wait-timeout",
+        "30",
+        "--",
+        process.execPath,
+        workerScript,
+        logFile,
+        "w2",
+      ]),
+      spawnCoopAsync([
+        "run",
+        "--state-dir",
+        stateDir,
+        "--agent",
+        "claude",
+        "--slot",
+        "heavy",
+        "--wait-timeout",
+        "30",
+        "--",
+        process.execPath,
+        workerScript,
+        logFile,
+        "w3",
+      ]),
+    ]);
+
+    for (const r of results) {
+      assert.equal(r.status, 0, `Worker failed: ${r.stderr}`);
+    }
+
+    const entries = fs
+      .readFileSync(logFile, "utf8")
+      .trim()
+      .split(/\r?\n/)
+      .map((l) => JSON.parse(l))
+      .sort((a, b) => a.start - b.start);
+
+    assert.equal(entries.length, 3);
+    // Verify strict non-overlapping execution intervals
+    assert.ok(
+      entries[0].end <= entries[1].start + 15,
+      `Overlap detected between #1 (${entries[0].start}-${entries[0].end}) and #2 (${entries[1].start}-${entries[1].end})`
+    );
+    assert.ok(
+      entries[1].end <= entries[2].start + 15,
+      `Overlap detected between #2 (${entries[1].start}-${entries[1].end}) and #3 (${entries[2].start}-${entries[2].end})`
+    );
+  } finally {
+    rmSafe(tmp);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 4. Crash recovery & late-release protection (leaseId prevents clobbering successor)
+// ---------------------------------------------------------------------------
+
+test("stale lock takeover succeeds and late release by former owner never deletes successor lock", () => {
+  const tmp = makeTempDir("crash-lease");
+  const stateDir = path.join(tmp, "state");
+  try {
+    assert.equal(runCoop(["init", "--state-dir", stateDir]).status, 0);
+
+    // Write a stale crashed lock held by agent-a
+    const lockPath = path.join(stateDir, "locks", "heavy-slot-1.lock");
+    const staleLock = {
+      slot: 1,
+      leaseId: "old-crashed-lease-uuid",
+      agent: "agent-a",
+      pid: process.pid, // intentionally reuse live PID to prove leaseId (not PID) governs safety
+      command: "hung-build",
+      startedAt: new Date(Date.now() - 300_000).toISOString(),
+      heartbeatAt: new Date(Date.now() - 300_000).toISOString(),
+      heartbeatAtMs: Date.now() - 300_000,
+      ttlSec: 10,
+    };
+    fs.writeFileSync(lockPath, JSON.stringify(staleLock, null, 2));
+
+    // Agent B safely reclaims the expired slot
+    const acq = tryAcquireHeavySlot(stateDir, {
+      agent: "agent-b",
+      command: "npm test",
+      ttlSec: 60,
+    });
+    assert.equal(acq.acquired, true);
+    assert.equal(acq.reclaimedFrom?.leaseId, "old-crashed-lease-uuid");
+    assert.notEqual(acq.leaseId, "old-crashed-lease-uuid");
+
+    // Agent B heartbeat succeeds; old lease heartbeat is rejected
+    assert.equal(heartbeatHeavySlot(stateDir, 1, acq.leaseId), true);
+    assert.equal(heartbeatHeavySlot(stateDir, 1, "old-crashed-lease-uuid"), false);
+
+    // Former owner wakes up late and tries to release -> MUST NOT delete agent-b's lock!
+    const lateRel = releaseHeavySlot(
+      stateDir,
+      1,
+      "old-crashed-lease-uuid",
+      "agent-a"
+    );
+    assert.equal(lateRel.released, false);
+    assert.equal(lateRel.reason, "lease_lost");
+    assert.equal(lateRel.currentOwner, "agent-b");
+    assert.equal(fs.existsSync(lockPath), true);
+
+    // While agent-b holds the lock, agent-c with --wait-timeout 0 fails immediately with exit 3
+    const busyAttempt = runCoop([
+      "run",
+      "--state-dir",
+      stateDir,
+      "--agent",
+      "agent-c",
+      "--slot",
+      "heavy",
+      "--wait-timeout",
+      "0",
+      "--",
+      process.execPath,
+      "-e",
+      "process.exit(0)",
+    ]);
+    assert.equal(busyAttempt.status, 3);
+
+    // Light slot still runs immediately while heavy slot is busy
+    const lightAttempt = runCoop([
+      "run",
+      "--state-dir",
+      stateDir,
+      "--agent",
+      "agent-c",
+      "--slot",
+      "light",
+      "--",
+      process.execPath,
+      "-e",
+      "console.log('light-ok')",
+    ]);
+    assert.equal(lightAttempt.status, 0);
+    assert.match(lightAttempt.stdout, /light-ok/);
+
+    // Agent B releases properly -> lock file removed
+    const goodRel = releaseHeavySlot(stateDir, 1, acq.leaseId, "agent-b");
+    assert.equal(goodRel.released, true);
+    assert.equal(fs.existsSync(lockPath), false);
+  } finally {
+    rmSafe(tmp);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 5. Platform executable handling (Windows .cmd + spaces in path & arguments)
+// ---------------------------------------------------------------------------
+
+test("coop run handles executables with spaces in path and arguments and propagates exit codes", () => {
+  const tmp = makeTempDir("spaces");
+  const stateDir = path.join(tmp, "state");
+  const spacedDir = path.join(tmp, "dir with spaces");
+  fs.mkdirSync(spacedDir, { recursive: true });
+
+  try {
+    assert.equal(runCoop(["init", "--state-dir", stateDir]).status, 0);
+
+    if (process.platform === "win32") {
+      const cmdFile = path.join(spacedDir, "echo test.cmd");
+      fs.writeFileSync(
+        cmdFile,
+        "@echo off\r\necho ARG1=%~1\r\nexit /b %~2\r\n",
+        "utf8"
+      );
+
+      const okRes = runCoop([
+        "run",
+        "--state-dir",
+        stateDir,
+        "--agent",
+        "win-agent",
+        "--slot",
+        "heavy",
+        "--",
+        cmdFile,
+        "hello world",
+        "0",
+      ]);
+      assert.equal(okRes.status, 0, okRes.stderr);
+      assert.match(okRes.stdout, /ARG1=hello world/);
+
+      const failRes = runCoop([
+        "run",
+        "--state-dir",
+        stateDir,
+        "--agent",
+        "win-agent",
+        "--slot",
+        "heavy",
+        "--",
+        cmdFile,
+        "non zero test",
+        "7",
+      ]);
+      assert.equal(failRes.status, 7);
+    } else {
+      const shFile = path.join(spacedDir, "echo test.sh");
+      fs.writeFileSync(
+        shFile,
+        '#!/usr/bin/env sh\necho "ARG1=$1"\nexit "$2"\n',
+        { mode: 0o755 }
+      );
+      const okRes = runCoop([
+        "run",
+        "--state-dir",
+        stateDir,
+        "--agent",
+        "posix-agent",
+        "--slot",
+        "heavy",
+        "--",
+        shFile,
+        "hello world",
+        "0",
+      ]);
+      assert.equal(okRes.status, 0, okRes.stderr);
+      assert.match(okRes.stdout, /ARG1=hello world/);
+
+      const failRes = runCoop([
+        "run",
+        "--state-dir",
+        stateDir,
+        "--agent",
+        "posix-agent",
+        "--slot",
+        "heavy",
+        "--",
+        shFile,
+        "non zero test",
+        "7",
+      ]);
+      assert.equal(failRes.status, 7);
+    }
+  } finally {
+    rmSafe(tmp);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 6. Real two-worktree Git coordination, merge-tree preflight, & SHA-pinned handoff
+// ---------------------------------------------------------------------------
+
+test("two git worktrees share <git-common-dir>/agent-coop, detect conflicts via merge-tree, and flag stale SHA", () => {
+  const tmp = makeTempDir("git-wt");
+  const mainRepo = path.join(tmp, "repo");
+  const wtA = path.join(tmp, "wt-antigravity");
+  const wtB = path.join(tmp, "wt-codex");
+
+  try {
+    fs.mkdirSync(mainRepo, { recursive: true });
+    git(["init", "-b", "main"], mainRepo);
+    fs.writeFileSync(path.join(mainRepo, "shared.txt"), "line1\nline2\n");
+    git(["add", "shared.txt"], mainRepo);
+    git(["commit", "-m", "initial"], mainRepo);
+
+    git(["worktree", "add", wtA, "-b", "feat/antigravity"], mainRepo);
+    git(["worktree", "add", wtB, "-b", "feat/codex"], mainRepo);
+
+    // Both worktrees must resolve to the exact same <git-common-dir>/agent-coop
+    const dirA = resolveStateDir({ cwd: wtA });
+    const dirB = resolveStateDir({ cwd: wtB });
+    assert.equal(dirA.toLowerCase(), dirB.toLowerCase());
+    assert.ok(!dirA.toLowerCase().startsWith(wtA.toLowerCase()));
+    assert.ok(!dirB.toLowerCase().startsWith(wtB.toLowerCase()));
+
+    // Init from wtA, claim branches from both worktrees
+    assert.equal(runCoop(["init"], { cwd: wtA }).status, 0);
+    assert.equal(
+      runCoop(
+        ["claim", "--agent", "antigravity", "--branch", "feat/antigravity", "--files", "a.txt"],
+        { cwd: wtA }
+      ).status,
+      0
+    );
+    assert.equal(
+      runCoop(
+        ["claim", "--agent", "codex", "--branch", "feat/codex", "--files", "b.txt"],
+        { cwd: wtB }
+      ).status,
+      0
+    );
+
+    // Disjoint commits -> preflight clean (exit 0)
+    fs.writeFileSync(path.join(wtA, "a.txt"), "from antigravity\n");
+    git(["add", "a.txt"], wtA);
+    git(["commit", "-m", "add a"], wtA);
+
+    fs.writeFileSync(path.join(wtB, "b.txt"), "from codex\n");
+    git(["add", "b.txt"], wtB);
+    git(["commit", "-m", "add b"], wtB);
+
+    const cleanPre = runCoop(["preflight", "--target", "main", "--json"], {
+      cwd: wtA,
+    });
+    assert.equal(cleanPre.status, 0, cleanPre.stderr);
+    const cleanJson = JSON.parse(cleanPre.stdout);
+    assert.equal(cleanJson.overall, "clean");
+    assert.equal(cleanJson.dirty, false);
+    assert.ok(
+      cleanJson.checks.some((c) => c.ref === "feat/codex" && c.status === "clean")
+    );
+
+    // Write SHA-pinned handoff at current HEAD -> staleSha must be false
+    assert.equal(
+      runCoop(
+        [
+          "handoff",
+          "write",
+          "--id",
+          "rev-1",
+          "--from",
+          "antigravity",
+          "--to",
+          "codex",
+          "--mode",
+          "blind-review",
+          "--goal",
+          "Check a.txt invariants",
+          "--files",
+          "a.txt",
+        ],
+        { cwd: wtA }
+      ).status,
+      0
+    );
+    const readFresh = JSON.parse(
+      runCoop(["handoff", "read", "--id", "rev-1", "--json"], { cwd: wtA }).stdout
+    );
+    assert.equal(readFresh.staleSha, false);
+
+    // Now create a real conflict on shared.txt between wtA and wtB
+    fs.writeFileSync(path.join(wtA, "shared.txt"), "antigravity change\nline2\n");
+    git(["add", "shared.txt"], wtA);
+    git(["commit", "-m", "antigravity edits shared"], wtA);
+
+    // After new commit on wtA, prior handoff must be flagged staleSha=true!
+    const readStale = JSON.parse(
+      runCoop(["handoff", "read", "--id", "rev-1", "--json"], { cwd: wtA }).stdout
+    );
+    assert.equal(readStale.staleSha, true);
+
+    fs.writeFileSync(path.join(wtB, "shared.txt"), "codex change\nline2\n");
+    git(["add", "shared.txt"], wtB);
+    git(["commit", "-m", "codex edits shared"], wtB);
+
+    // Add an uncommitted file in wtA to verify dirty warning
+    fs.writeFileSync(path.join(wtA, "untracked.tmp"), "wip\n");
+
+    const conflictPre = runCoop(["preflight", "--target", "main", "--json"], {
+      cwd: wtA,
+    });
+    assert.equal(conflictPre.status, 1);
+    const conflictJson = JSON.parse(conflictPre.stdout);
+    assert.equal(conflictJson.overall, "conflict");
+    assert.equal(conflictJson.dirty, true);
+    assert.equal(conflictJson.uncommittedCount, 1);
+    const peerCheck = conflictJson.checks.find((c) => c.ref === "feat/codex");
+    assert.equal(peerCheck.status, "conflict");
+    assert.ok(peerCheck.conflicts.length > 0);
+  } finally {
+    rmSafe(tmp);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 7. Anti-recursive 2-round debate state machine & deterministic decisions.md
+// ---------------------------------------------------------------------------
+
+test("debate enforces max 2 rounds, frozen topics, deterministic tie-breaker, and honest timeouts", () => {
+  const tmp = makeTempDir("debate");
+  const stateDir = path.join(tmp, "state");
+  try {
+    assert.equal(runCoop(["init", "--state-dir", stateDir]).status, 0);
+
+    // Topic 1: Direct consensus in Round 1 -> RESOLVED
+    assert.equal(
+      runCoop([
+        "debate",
+        "open",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "cache-ttl",
+        "--agent",
+        "antigravity",
+        "--summary",
+        "TTL for session cache",
+        "--proposal",
+        "Use 5m sliding TTL",
+        "--tier",
+        "minimal",
+      ]).status,
+      0
+    );
+    // Self-reply must be rejected (exit 4)
+    assert.equal(
+      runCoop([
+        "debate",
+        "reply",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "cache-ttl",
+        "--agent",
+        "antigravity",
+        "--stance",
+        "agree",
+      ]).status,
+      4
+    );
+    // Peer agrees -> RESOLVED
+    const agreed = runCoop([
+      "debate",
+      "reply",
+      "--state-dir",
+      stateDir,
+      "--topic",
+      "cache-ttl",
+      "--agent",
+      "codex",
+      "--stance",
+      "agree",
+      "--json",
+    ]);
+    assert.equal(agreed.status, 0);
+    assert.equal(JSON.parse(agreed.stdout).status, "RESOLVED");
+
+    // Reopening a RESOLVED topic without --new-evidence MUST FAIL (exit 4)
+    assert.equal(
+      runCoop([
+        "debate",
+        "open",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "cache-ttl",
+        "--agent",
+        "codex",
+        "--summary",
+        "Re-arguing TTL",
+        "--proposal",
+        "Use 10m TTL",
+      ]).status,
+      4
+    );
+
+    // Reopening WITH --new-evidence opens rev 2
+    const reopen = runCoop([
+      "debate",
+      "open",
+      "--state-dir",
+      stateDir,
+      "--topic",
+      "cache-ttl",
+      "--agent",
+      "codex",
+      "--summary",
+      "TTL caused load-test failure",
+      "--proposal",
+      "Raise TTL to 15m",
+      "--tier",
+      "test",
+      "--new-evidence",
+      "load-test.spec failed under 5m TTL",
+      "--json",
+    ]);
+    assert.equal(reopen.status, 0, reopen.stderr);
+    assert.equal(JSON.parse(reopen.stdout).revision, 2);
+
+    // Topic 2: Round 1 (test) vs Round 2 Counter (contract) -> Round 3 BLOCKED -> contract wins tie-breaker!
+    assert.equal(
+      runCoop([
+        "debate",
+        "open",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "auth-header",
+        "--agent",
+        "codex",
+        "--summary",
+        "Token transport mechanism",
+        "--proposal",
+        "Use Authorization Bearer header",
+        "--evidence",
+        "Unit tests pass locally",
+        "--tier",
+        "test",
+      ]).status,
+      0
+    );
+    assert.equal(
+      runCoop([
+        "debate",
+        "reply",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "auth-header",
+        "--agent",
+        "antigravity",
+        "--stance",
+        "counter",
+        "--proposal",
+        "Keep HttpOnly cookie",
+        "--evidence",
+        "Mandatory security contract forbids JS-accessible tokens",
+        "--tier",
+        "contract",
+      ]).status,
+      0
+    );
+    // Attempting Round 3 counter MUST FAIL with exit 4 (anti-recursion!)
+    const r3 = runCoop([
+      "debate",
+      "reply",
+      "--state-dir",
+      stateDir,
+      "--topic",
+      "auth-header",
+      "--agent",
+      "codex",
+      "--stance",
+      "counter",
+      "--proposal",
+      "Still prefer Bearer",
+      "--tier",
+      "test",
+    ]);
+    assert.equal(r3.status, 4);
+    assert.match(r3.stderr, /MAX_ROUNDS_EXCEEDED/);
+
+    // Deterministic tie-breaker: contract > test -> antigravity wins
+    const res2 = runCoop([
+      "debate",
+      "resolve",
+      "--state-dir",
+      stateDir,
+      "--topic",
+      "auth-header",
+      "--agent",
+      "codex",
+      "--json",
+    ]);
+    assert.equal(res2.status, 0, res2.stderr);
+    const jRes2 = JSON.parse(res2.stdout);
+    assert.equal(jRes2.status, "RESOLVED");
+    assert.equal(jRes2.resolution.winnerAgent, "antigravity");
+    assert.equal(jRes2.resolution.mode, "tie-breaker-tier");
+
+    // Topic 3: Irreversible timeout -> UNRESOLVED_TIMEOUT (honest, no fake consensus)
+    assert.equal(
+      runCoop([
+        "debate",
+        "open",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "drop-column",
+        "--agent",
+        "antigravity",
+        "--summary",
+        "Drop legacy users.ssn column",
+        "--proposal",
+        "Drop in migration 0042",
+        "--tier",
+        "test",
+        "--reversible",
+        "false",
+      ]).status,
+      0
+    );
+    const toIrrev = runCoop([
+      "debate",
+      "timeout",
+      "--state-dir",
+      stateDir,
+      "--topic",
+      "drop-column",
+      "--agent",
+      "antigravity",
+      "--force",
+      "--json",
+    ]);
+    assert.equal(toIrrev.status, 0);
+    assert.equal(JSON.parse(toIrrev.stdout).status, "UNRESOLVED_TIMEOUT");
+
+    // Topic 4: Reversible timeout WITH test proof -> PROVISIONAL_TIMEOUT
+    assert.equal(
+      runCoop([
+        "debate",
+        "open",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "retry-backoff",
+        "--agent",
+        "codex",
+        "--summary",
+        "Retry backoff multiplier",
+        "--proposal",
+        "Use exponential backoff 2x",
+        "--tier",
+        "test",
+        "--reversible",
+        "true",
+      ]).status,
+      0
+    );
+    const toRev = runCoop([
+      "debate",
+      "timeout",
+      "--state-dir",
+      stateDir,
+      "--topic",
+      "retry-backoff",
+      "--agent",
+      "codex",
+      "--force",
+      "--json",
+    ]);
+    assert.equal(toRev.status, 0);
+    assert.equal(JSON.parse(toRev.stdout).status, "PROVISIONAL_TIMEOUT");
+
+    // Verify decisions.md was deterministically generated with all topics
+    const decisionsMd = fs.readFileSync(
+      path.join(stateDir, "decisions.md"),
+      "utf8"
+    );
+    assert.match(decisionsMd, /# Agent Coop — High-Level Decisions Log/);
+    assert.match(decisionsMd, /`auth-header`/);
+    assert.match(decisionsMd, /`drop-column`/);
+    assert.match(decisionsMd, /PROVISIONAL_TIMEOUT/);
+    assert.match(decisionsMd, /UNRESOLVED_TIMEOUT/);
+  } finally {
+    rmSafe(tmp);
+  }
+});
