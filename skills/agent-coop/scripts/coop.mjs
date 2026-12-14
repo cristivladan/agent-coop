@@ -6,11 +6,12 @@
  * outside the working tree) unless overridden via `--state-dir` or `AGENT_COOP_DIR`.
  *
  * Exit codes:
- *   0 = success / clean
+ *   0 = success / clean / peer review approved
  *   1 = preflight conflict detected or runtime command error
- *   2 = claim overlap blocked or git preflight error
+ *   2 = claim overlap blocked or git preflight/resolution error
  *   3 = resource lock wait timeout
- *   4 = protocol / debate rule violation (e.g., max rounds exceeded, frozen topic)
+ *   4 = protocol / debate / self-review rule violation
+ *   5 = peer review gate failed (REVIEW_REQUIRED, STALE_REVIEW, or CHANGES_REQUESTED)
  *   64 = invalid CLI arguments
  */
 
@@ -115,6 +116,43 @@ function readJsonSafe(filePath) {
 function appendJsonLine(filePath, obj) {
   ensureDir(path.dirname(filePath));
   retryFs(() => fs.appendFileSync(filePath, JSON.stringify(obj) + "\n", "utf8"));
+}
+
+function readJsonLinesStrict(filePath) {
+  let raw;
+  try {
+    raw = retryFs(() => fs.readFileSync(filePath, "utf8"));
+  } catch (err) {
+    if (err && err.code === "ENOENT") return [];
+    throw err;
+  }
+  const items = [];
+  const lines = raw.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) continue;
+    try {
+      items.push(JSON.parse(trimmed));
+    } catch (err) {
+      throw new CliError(
+        `Corrupted JSONL in ${path.basename(filePath)} at line ${i + 1} (failing closed): ${err.message}`,
+        4
+      );
+    }
+  }
+  return items;
+}
+
+function appendJsonLineAtomic(filePath, obj) {
+  let existing = "";
+  try {
+    existing = retryFs(() => fs.readFileSync(filePath, "utf8"));
+  } catch (err) {
+    if (!err || err.code !== "ENOENT") throw err;
+  }
+  const prefix =
+    existing.length > 0 && !existing.endsWith("\n") ? `${existing}\n` : existing;
+  atomicWriteFile(filePath, `${prefix}${JSON.stringify(obj)}\n`);
 }
 
 function readJsonLines(filePath) {
@@ -248,6 +286,7 @@ function getPaths(stateDir) {
     handoffsDir: path.join(stateDir, "handoffs"),
     debatesLog: path.join(stateDir, "debates.jsonl"),
     deadEndsLog: path.join(stateDir, "dead-ends.jsonl"),
+    reviewsLog: path.join(stateDir, "reviews.jsonl"),
     eventsLog: path.join(stateDir, "events.jsonl"),
     decisionsMd: path.join(stateDir, "decisions.md"),
   };
@@ -1137,6 +1176,7 @@ function cmdStatus(flags) {
     replayDebates(readJsonLines(paths.debatesLog)).values()
   );
   const deadEnds = readJsonLines(paths.deadEndsLog);
+  const reviews = readJsonLines(paths.reviewsLog);
 
   const summary = {
     initialized: true,
@@ -1146,6 +1186,7 @@ function cmdStatus(flags) {
     claims: activeClaims.map((c) => c.claim),
     expiredClaimCount: expiredClaims.length,
     deadEndCount: deadEnds.length,
+    reviewCount: reviews.length,
     debates: debates.map((d) => ({
       topicId: d.topicId,
       revision: d.revision,
@@ -1188,6 +1229,7 @@ function cmdStatus(flags) {
     }
   }
   lines.push(`Dead-ends logged: ${deadEnds.length}`);
+  lines.push(`Reviews logged:   ${reviews.length}`);
   lines.push(`Debates (${debates.length}):`);
   if (debates.length === 0) {
     lines.push("  (none)");
@@ -1879,6 +1921,394 @@ function cmdDeadend(subcmd, flags) {
   );
 }
 
+// ---------------------------------------------------------------------------
+// SHA-Pinned Peer Review Gate (`coop review record|check|list`)
+// ---------------------------------------------------------------------------
+
+function resolveCommitSha(rawSha, cwd, shaFlagProvided = false) {
+  const inGit = runGit(["rev-parse", "--is-inside-work-tree"], cwd);
+  const isGitRepo = inGit.status === 0 && inGit.stdout === "true";
+
+  if (shaFlagProvided && (!rawSha || !String(rawSha).trim())) {
+    throw new CliError(
+      "--sha was provided with an empty value. Pass a valid commit SHA/ref or omit --sha to use HEAD.",
+      64
+    );
+  }
+
+  if (rawSha === undefined || rawSha === null) {
+    if (!isGitRepo) {
+      throw new CliError(
+        "Not inside a Git worktree; pass a full 40-character --sha explicitly.",
+        64
+      );
+    }
+    const head = runGit(["rev-parse", "--verify", "HEAD^{commit}"], cwd);
+    if (head.status !== 0 || !/^[0-9a-f]{40}$/i.test(head.stdout)) {
+      throw new CliError(
+        `Unable to resolve HEAD commit SHA: ${head.stderr || "no commits yet"}`,
+        2
+      );
+    }
+    return head.stdout.toLowerCase();
+  }
+
+  const trimmed = String(rawSha).trim();
+  if (!trimmed) {
+    throw new CliError(
+      "--sha cannot be empty. Pass a valid commit SHA/ref or omit --sha to use HEAD.",
+      64
+    );
+  }
+
+  if (isGitRepo) {
+    const resolved = runGit(
+      ["rev-parse", "--verify", `${trimmed}^{commit}`],
+      cwd
+    );
+    if (resolved.status !== 0 || !/^[0-9a-f]{40}$/i.test(resolved.stdout)) {
+      throw new CliError(
+        `Unable to resolve Git commit "${rawSha}": ${resolved.stderr || "unknown commit"}`,
+        2
+      );
+    }
+    return resolved.stdout.toLowerCase();
+  }
+
+  if (!/^[0-9a-f]{40}$/i.test(trimmed)) {
+    throw new CliError(
+      `Outside Git, --sha must be a full 40-character hexadecimal commit SHA (got "${rawSha}").`,
+      64
+    );
+  }
+  return trimmed.toLowerCase();
+}
+
+function resolveReviewAuthor(explicitAuthor, paths, cwd) {
+  if (explicitAuthor) {
+    return sanitizeId(explicitAuthor, "--author");
+  }
+  const branchRes = runGit(["rev-parse", "--abbrev-ref", "HEAD"], cwd);
+  const branch =
+    branchRes.status === 0 && branchRes.stdout && branchRes.stdout !== "HEAD"
+      ? branchRes.stdout
+      : null;
+  if (branch && fs.existsSync(paths.claimsDir)) {
+    const { active } = readActiveClaims(paths);
+    const matchingAgents = Array.from(
+      new Set(
+        active
+          .filter((item) => item.claim.branch === branch)
+          .map((item) => item.claim.agent)
+      )
+    );
+    if (matchingAgents.length === 1) {
+      return matchingAgents[0];
+    }
+  }
+  throw new CliError(
+    `Cannot unambiguously infer commit author${branch ? ` for branch "${branch}"` : ""}. Pass --author <agent-id> explicitly (or hold a unique active claim on this branch).`,
+    64
+  );
+}
+
+const VALID_REVIEW_VERDICTS = new Set(["approve", "request-changes"]);
+
+function validateReviewEvent(ev, contextLabel = "review entry") {
+  if (!ev || typeof ev !== "object" || Array.isArray(ev)) {
+    throw new CliError(
+      `Invalid ${contextLabel} in reviews.jsonl (expected object, failing closed).`,
+      4
+    );
+  }
+  for (const field of ["author", "reviewer", "commitSha", "verdict"]) {
+    if (
+      typeof ev[field] !== "string" ||
+      !ev[field].trim() ||
+      ev[field] !== ev[field].trim()
+    ) {
+      throw new CliError(
+        `Invalid ${contextLabel} in reviews.jsonl: missing, non-string, or untrimmed "${field}" (failing closed).`,
+        4
+      );
+    }
+  }
+  if (!/^[0-9a-f]{40}$/i.test(ev.commitSha)) {
+    throw new CliError(
+      `Invalid ${contextLabel} in reviews.jsonl: malformed commitSha "${ev.commitSha}" (failing closed).`,
+      4
+    );
+  }
+  if (!VALID_REVIEW_VERDICTS.has(ev.verdict)) {
+    throw new CliError(
+      `Invalid ${contextLabel} in reviews.jsonl: unknown verdict "${ev.verdict}" (failing closed).`,
+      4
+    );
+  }
+  return ev;
+}
+
+function readReviewsStrict(filePath) {
+  const items = readJsonLinesStrict(filePath);
+  for (let i = 0; i < items.length; i++) {
+    validateReviewEvent(items[i], `entry #${i + 1}`);
+  }
+  return items;
+}
+
+function evaluateReviews(events, targetSha, author) {
+  const normSha = String(targetSha || "").toLowerCase();
+  const normAuthor = String(author || "").toLowerCase();
+  const latestAnyReviewerOnSha = new Map();
+  const latestMatchingAuthorOnSha = new Map();
+  let lastApprovedSha = null;
+
+  for (let i = 0; i < events.length; i++) {
+    const ev = validateReviewEvent(events[i], `entry #${i + 1}`);
+    const evReviewer = ev.reviewer.toLowerCase();
+    const evAuthor = ev.author.toLowerCase();
+    const evSha = ev.commitSha.toLowerCase();
+
+    // Always ignore recorded self-reviews regardless of who runs check
+    if (evReviewer === evAuthor) continue;
+
+    if (evSha === normSha) {
+      // Track latest non-self verdict per reviewer across the commit SHA so
+      // changing --author to a blocking reviewer can never hide CHANGES_REQUESTED
+      latestAnyReviewerOnSha.set(evReviewer, ev);
+      // Only approvals whose recorded author matches the checked author AND
+      // whose reviewer is not the checked author can approve this gate
+      if (evAuthor === normAuthor && evReviewer !== normAuthor) {
+        latestMatchingAuthorOnSha.set(evReviewer, ev);
+      }
+    } else if (
+      ev.verdict === "approve" &&
+      evAuthor === normAuthor &&
+      evReviewer !== normAuthor
+    ) {
+      lastApprovedSha = evSha;
+    }
+  }
+
+  const allOnSha = Array.from(latestAnyReviewerOnSha.values());
+  const blocking = allOnSha.filter((e) => e.verdict === "request-changes");
+  const approving = Array.from(latestMatchingAuthorOnSha.values()).filter(
+    (e) => e.verdict === "approve"
+  );
+
+  if (blocking.length > 0) {
+    return {
+      passed: false,
+      status: "CHANGES_REQUESTED",
+      targetSha: normSha,
+      author,
+      approvingReviewers: approving.map((e) => e.reviewer),
+      blockingReviewers: blocking.map((e) => e.reviewer),
+      lastApprovedSha,
+      reviews: allOnSha,
+    };
+  }
+  if (approving.length > 0) {
+    return {
+      passed: true,
+      status: "APPROVED",
+      targetSha: normSha,
+      author,
+      approvingReviewers: approving.map((e) => e.reviewer),
+      blockingReviewers: [],
+      lastApprovedSha: normSha,
+      reviews: allOnSha,
+    };
+  }
+  if (lastApprovedSha) {
+    return {
+      passed: false,
+      status: "STALE_REVIEW",
+      targetSha: normSha,
+      author,
+      approvingReviewers: [],
+      blockingReviewers: [],
+      lastApprovedSha,
+      reviews: allOnSha,
+    };
+  }
+  return {
+    passed: false,
+    status: "REVIEW_REQUIRED",
+    targetSha: normSha,
+    author,
+    approvingReviewers: [],
+    blockingReviewers: [],
+    lastApprovedSha: null,
+    reviews: allOnSha,
+  };
+}
+
+function cmdReview(subcmd, flags) {
+  const cwd = getStringFlag(flags, "cwd")
+    ? path.resolve(getStringFlag(flags, "cwd"))
+    : process.cwd();
+  const stateDir = resolveStateDir({
+    stateDir: getStringFlag(flags, "state-dir"),
+    cwd,
+  });
+  const asJson = parseBool(flags.json, false);
+
+  if (subcmd === "record") {
+    const reviewer = sanitizeId(
+      getStringFlag(flags, "agent") || getStringFlag(flags, "reviewer"),
+      "--agent"
+    );
+    const model = getStringFlag(flags, "model", "") || null;
+    const verdict = getStringFlag(flags, "verdict", "").toLowerCase();
+    const summary = getStringFlag(flags, "summary", "").trim();
+    if (!["approve", "request-changes"].includes(verdict)) {
+      throw new CliError(
+        `review record requires --verdict approve or --verdict request-changes.`,
+        64
+      );
+    }
+    if (!summary) {
+      throw new CliError(`review record requires --summary "<notes>".`, 64);
+    }
+    const hasShaFlag = Object.prototype.hasOwnProperty.call(flags, "sha");
+    const commitSha = resolveCommitSha(
+      getStringFlag(flags, "sha"),
+      cwd,
+      hasShaFlag
+    );
+    const explicitAuthor = getStringFlag(flags, "author");
+
+    const entry = withTxnLock(stateDir, (paths) => {
+      // Fail closed if reviews.jsonl has corrupted JSON or schema before appending
+      readReviewsStrict(paths.reviewsLog);
+      const author = resolveReviewAuthor(explicitAuthor, paths, cwd);
+      if (reviewer.toLowerCase() === author.toLowerCase()) {
+        throw new CliError(
+          `SELF_REVIEW_FORBIDDEN: Reviewer "${reviewer}" cannot review own work (author="${author}"). Request a peer model/agent review instead.`,
+          4
+        );
+      }
+      const rec = {
+        schemaVersion: 1,
+        reviewId: crypto.randomUUID(),
+        ts: nowIso(),
+        commitSha,
+        author,
+        reviewer,
+        model,
+        verdict,
+        summary,
+      };
+      appendJsonLineAtomic(paths.reviewsLog, rec);
+      logEvent(paths, "review_recorded", {
+        reviewId: rec.reviewId,
+        commitSha,
+        author,
+        reviewer,
+        model,
+        verdict,
+      });
+      return rec;
+    });
+
+    emit(entry, asJson, [
+      `Recorded ${entry.verdict.toUpperCase()} review [${entry.reviewId.slice(0, 8)}] by ${entry.reviewer}${entry.model ? ` (${entry.model})` : ""} on ${entry.commitSha.slice(0, 8)} (author=${entry.author})`,
+      `  summary: ${entry.summary}`,
+    ]);
+    return;
+  }
+
+  if (subcmd === "check") {
+    const hasShaFlag = Object.prototype.hasOwnProperty.call(flags, "sha");
+    const commitSha = resolveCommitSha(
+      getStringFlag(flags, "sha"),
+      cwd,
+      hasShaFlag
+    );
+    const explicitAuthor = getStringFlag(flags, "author");
+    const paths = getPaths(stateDir);
+    const author = resolveReviewAuthor(explicitAuthor, paths, cwd);
+    const events = readReviewsStrict(paths.reviewsLog);
+    const result = evaluateReviews(events, commitSha, author);
+
+    const statusRes = runGit(["status", "--porcelain"], cwd);
+    const dirty =
+      statusRes.status === 0 && Boolean(statusRes.stdout.trim().length > 0);
+    const output = { ...result, dirty };
+
+    const lines = [
+      `Peer review gate for ${output.targetSha.slice(0, 8)} (author=${output.author}): ${output.status}`,
+    ];
+    if (dirty) {
+      lines.push(
+        `  WARNING: Working tree has uncommitted changes; commit and re-review before pushing.`
+      );
+    }
+    if (output.status === "APPROVED") {
+      lines.push(
+        `  Approved by: ${output.approvingReviewers.join(", ")}`
+      );
+    } else if (output.status === "CHANGES_REQUESTED") {
+      lines.push(
+        `  Blocking reviewer(s): ${output.blockingReviewers.join(", ")}`
+      );
+    } else if (output.status === "STALE_REVIEW") {
+      lines.push(
+        `  Prior approval was for ${output.lastApprovedSha.slice(0, 8)}, but target is ${output.targetSha.slice(0, 8)}. Request an incremental peer review on the new diff.`
+      );
+    } else {
+      lines.push(
+        `  No peer review found for ${output.targetSha.slice(0, 8)}. Request a peer review before pushing or merging.`
+      );
+    }
+
+    emit(output, asJson, lines);
+    if (!output.passed) {
+      process.exitCode = 5;
+    }
+    return;
+  }
+
+  if (subcmd === "list" || !subcmd) {
+    const paths = getPaths(stateDir);
+    const hasShaFlag = Object.prototype.hasOwnProperty.call(flags, "sha");
+    const filterSha = hasShaFlag
+      ? resolveCommitSha(getStringFlag(flags, "sha"), cwd, true)
+      : null;
+    const headRes = runGit(["rev-parse", "--verify", "HEAD^{commit}"], cwd);
+    const currentHead =
+      headRes.status === 0 ? headRes.stdout.toLowerCase() : null;
+    const all = readReviewsStrict(paths.reviewsLog);
+    const filtered = (filterSha
+      ? all.filter((r) => (r.commitSha || "").toLowerCase() === filterSha)
+      : all
+    ).map((r) => ({
+      ...r,
+      staleSha: Boolean(
+        r.commitSha && currentHead && r.commitSha.toLowerCase() !== currentHead
+      ),
+    }));
+
+    emit(
+      { currentHead, reviews: filtered },
+      asJson,
+      filtered.length === 0
+        ? ["No reviews recorded."]
+        : filtered.map(
+            (r) =>
+              `  [${r.verdict.toUpperCase()}] ${r.commitSha.slice(0, 8)}${r.staleSha ? " (STALE)" : ""} by ${r.reviewer}${r.model ? `/${r.model}` : ""} (author=${r.author}): ${r.summary}`
+          )
+    );
+    return;
+  }
+
+  throw new CliError(
+    `Unknown review subcommand "${subcmd}". Use: record, check, list.`,
+    64
+  );
+}
+
 function cmdDebate(subcmd, flags) {
   const stateDir = resolveStateDir({
     stateDir: getStringFlag(flags, "state-dir"),
@@ -2190,6 +2620,7 @@ Commands:
   preflight  Run git merge-tree conflict checks against target and peer branches
   handoff    Write/read/list versioned Context Capsules (SHA-pinned)
   deadend    Log/query shared negative memory (add|list) so peers skip proven dead ends
+  review     SHA-pinned peer review gate (record|check|list) — blocks self-approval & stale SHAs
   debate     Anti-recursive 2-round debate log -> decisions.md (open|reply|resolve|timeout|render)
 
 Global options:
@@ -2237,6 +2668,9 @@ async function main() {
     case "deadend":
       cmdDeadend(positional[1], flags);
       break;
+    case "review":
+      cmdReview(positional[1], flags);
+      break;
     case "debate":
       cmdDebate(positional[1], flags);
       break;
@@ -2262,6 +2696,8 @@ export {
   replayDebates,
   evaluateTieBreaker,
   renderDecisionsMarkdown,
+  evaluateReviews,
+  resolveCommitSha,
   parseArgs,
   parseBool,
 };

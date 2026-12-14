@@ -34,6 +34,18 @@ All coordination commands run through the zero-dependency Node.js CLI:
    disagreements (contracts, architecture, conflict resolution) via `coop debate`, which enforces
    at most 2 rounds (`PROPOSE` -> `AGREE` or `COUNTER` -> deterministic tie-breaker) and
    regenerates `<git-common-dir>/agent-coop/decisions.md`.
+6. **Collaborate at every step & pass the SHA-pinned Peer Review Gate.** Do not work in isolation
+   and ask for review only as an afterthought. Sync with your peer at every major stage:
+   - **Stage 1 (Plan / Contract):** Share the plan or contract (`handoff write` or `debate open`)
+     and get explicit peer alignment before implementing shared/high-risk changes.
+   - **Stage 2 (Scope & Dead Ends):** Claim target paths (`coop claim`) and check `coop deadend list`.
+   - **Stage 3 (Build & Checkpoints):** Serialize heavy checks (`coop run --slot heavy`), log dead
+     ends, and share checkpoints via `coop handoff write`.
+   - **Stage 4 (Mandatory Peer Review Gate):** Before pushing, opening a Ready PR, merging, or
+     releasing, request a peer review on the exact final `HEAD` SHA, record it via
+     `coop review record`, and verify `coop review check` exits `0`. Any new commit invalidates
+     prior approval (`STALE_REVIEW`, exit `5`) and requires an incremental peer re-review. If no
+     peer agent is available, stop and notify the user instead of shipping unreviewed changes.
 
 ## Standard Workflow
 
@@ -135,6 +147,26 @@ Tie-breaker priority is strictly deterministic:
 4. `minimal` (smaller reversible diff / blast radius)
 
 Once `RESOLVED`, a topic is frozen and cannot be reopened without `--new-evidence`.
+
+### 8. Mandatory SHA-Pinned Peer Review Gate (`coop review`)
+Before pushing, marking a PR Ready, merging, or publishing a release, require a peer review pinned
+to the exact full `HEAD` commit SHA:
+```bash
+# Peer records verdict on exact HEAD SHA (self-review where reviewer == author fails with exit 4):
+node skills/agent-coop/scripts/coop.mjs review record \
+  --agent codex --model gpt-6.3 \
+  --author antigravity \
+  --verdict approve \
+  --summary "Verified diff, concurrency locks, and 12/12 tests"
+
+# Author verifies gate before push / release (exit 0 = APPROVED, exit 5 = blocked/stale):
+node skills/agent-coop/scripts/coop.mjs review check --author antigravity
+```
+- Latest verdict **per reviewer** applies: any unresolved `request-changes` from a peer blocks the
+  gate (`CHANGES_REQUESTED`, exit `5`) even if another peer approved.
+- Any subsequent commit advances `HEAD` and triggers `STALE_REVIEW` (exit `5`) until re-reviewed.
+- *Enforcement note:* `coop review check` is a cooperative gate; wire it into a Git `pre-push` hook
+  or branch protection if you want to physically block direct raw `git push`.
 
 ## Further References
 

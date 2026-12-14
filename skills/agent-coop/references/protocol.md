@@ -24,6 +24,8 @@ Using `<git-common-dir>/agent-coop/` guarantees that all `git worktree` checkout
 ├── handoffs/
 │   └── <id>.json        # Versioned Context Capsule (with commitSha)
 ├── debates.jsonl        # Append-only immutable debate event log
+├── dead-ends.jsonl      # Append-only shared negative memory log
+├── reviews.jsonl        # Append-only SHA-pinned peer review verdicts
 ├── events.jsonl         # Append-only audit trail
 └── decisions.md         # Deterministically rendered high-level summary
 ```
@@ -55,13 +57,25 @@ Using `<git-common-dir>/agent-coop/` guarantees that all `git worktree` checkout
 - **Deterministic Tie-Breaker:** `contract (4) > test (3) > scope (2) > minimal (1)`. Equal tier resolves via `--scope-owner`, otherwise closes cleanly as `UNRESOLVED` (no infinite loop).
 - **Honest Timeouts:** `debate timeout` produces `PROVISIONAL_TIMEOUT` only when `--reversible true` AND Round 1 has `contract` or `test` tier proof; otherwise `UNRESOLVED_TIMEOUT`.
 
-## 6. Exit Codes
+## 6. SHA-Pinned Peer Review Gate (`reviews.jsonl`)
+
+- Every review event is written atomically (temp file + `renameSync` inside `.txn.lock`) with `{ schemaVersion: 1, reviewId, ts, commitSha, author, reviewer, model, verdict, summary }`. Reads fail closed (`exit 4`) if any line in `reviews.jsonl` is corrupted so a torn line can never silently drop a blocking `request-changes` verdict.
+- **Canonical Full SHA:** Inside Git, `--sha` (or default `HEAD`) is resolved via `git rev-parse --verify <ref>^{commit}` to a lowercase 40-character SHA. Passing an explicit empty `--sha ""` fails with exit `64` instead of falling back to `HEAD`. Outside Git, a full 40-character hex SHA is required.
+- **Strict Anti-Self-Approval & Author Matching:** `--author` is required unless unambiguously inferred from a single active claim matching the current Git branch; `reviewer === author` (case-insensitive) is rejected with exit `4` (`SELF_REVIEW_FORBIDDEN`) and any recorded event with `ev.reviewer === ev.author` is ignored under all `--author` queries. Approvals only count when `ev.author` matches the checked `--author`, while any non-self `request-changes` on the target SHA blocks the gate regardless of `--author`.
+- **Per-Reviewer Latest Verdict:** `coop review check` evaluates the latest verdict per non-author reviewer on the exact target SHA:
+  - Any reviewer whose latest verdict is `request-changes` fails the gate (`CHANGES_REQUESTED`, exit `5`), even if another peer approved.
+  - Otherwise, at least one peer `approve` on the exact SHA passes (`APPROVED`, exit `0`).
+  - Approvals on older SHAs fail with `STALE_REVIEW` (exit `5`); missing reviews fail with `REVIEW_REQUIRED` (exit `5`).
+- **Enforcement Note:** `coop review check` is a cooperative CLI check; it cannot physically prevent a direct raw `git push` unless wired into a Git `pre-push` hook or server-side branch protection.
+
+## 7. Exit Codes
 
 | Code | Meaning |
 | :---: | :--- |
-| `0` | Success / preflight clean |
+| `0` | Success / preflight clean / peer review approved |
 | `1` | Preflight conflict detected, handoff missing, or child command exited `1` |
-| `2` | Claim blocked by overlap (without `--force`) or Git preflight error |
+| `2` | Claim blocked by overlap (without `--force`) or Git preflight/resolution error |
 | `3` | Timed out waiting for resource lock / transaction lock |
-| `4` | Debate / protocol rule violation (`MAX_ROUNDS_EXCEEDED`, frozen topic, self-reply) |
+| `4` | Debate / protocol / self-review rule violation (`MAX_ROUNDS_EXCEEDED`, frozen topic, self-reply, `SELF_REVIEW_FORBIDDEN`) |
+| `5` | Peer review gate failed (`REVIEW_REQUIRED`, `STALE_REVIEW`, or `CHANGES_REQUESTED`) |
 | `64` | Invalid CLI usage / missing required flags |
