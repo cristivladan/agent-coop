@@ -4,7 +4,9 @@ If `<git-common-dir>/agent-coop/` exists (or another agent such as Antigravity/G
 
 - Follow the `agent-coop` skill (`.agents/skills/agent-coop/SKILL.md`).
 - Use an isolated `git worktree` per agent — never share a working checkout.
-- Claim files/directories with `coop claim --agent <name> --branch <branch> --files <paths>` before editing, and release when done.
-- Serialize heavy builds, typechecks, and test suites through `coop run --agent <name> --slot heavy -- <command>`.
-- Run `coop preflight` before pushing or opening a PR.
-- Log substantive disagreements via `coop debate` (max 2 rounds, deterministic tie-breaker, auto-rendered to `decisions.md`); never loop on `RESOLVED` topics without new executable evidence.
+- Use a unique per-session agent ID (e.g., `codex-auth`, `antigravity-api`) with `--model` and `--role`.
+- Claim files/directories with `coop claim --agent <id> --model <model> --branch <branch> --files <paths>` before editing, and always run `coop release --agent <id>` when finished.
+- Check `coop deadend list` before retrying failed approaches and log new dead ends via `coop deadend add` (pay attention to `staleSha` flags).
+- Serialize heavy builds, typechecks, and test suites through `coop run --agent <id> --slot heavy -- <command>`.
+- Run `coop preflight --target origin/main` before pushing, and check `staleSha` on any `coop handoff read` before trusting a prior review.
+- Log substantive disagreements via `coop debate` (max 2 rounds, deterministic tie-breaker, auto-rendered to `decisions.md`); never loop on `RESOLVED` topics without `--new-evidence`.

@@ -10,6 +10,8 @@ import {
   normalizeClaimPath,
   pathsOverlap,
   resolveStateDir,
+  sanitizeCommandLabel,
+  tryReapStaleTxnLock,
   tryAcquireHeavySlot,
   heartbeatHeavySlot,
   releaseHeavySlot,
@@ -1017,6 +1019,302 @@ test("claims persist model/role metadata and dead-end cache shares failed approa
         (c) => c.agent === "grok" && c.model === "grok-4" && c.role === "red-team"
       )
     );
+  } finally {
+    rmSafe(tmp);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 9. Regression tests for Codex pre-publish review findings (P0 & P1)
+// ---------------------------------------------------------------------------
+
+test("regression: .txn.lock reaper prevents TOCTOU deletion of a successor lock", () => {
+  const tmp = makeTempDir("txn-reap");
+  const stateDir = path.join(tmp, "state");
+  try {
+    assert.equal(runCoop(["init", "--state-dir", stateDir]).status, 0);
+    const paths = {
+      txnLock: path.join(stateDir, "locks", ".txn.lock"),
+      txnReaperLock: path.join(stateDir, "locks", ".txn-reaper.lock"),
+    };
+
+    // Successor holds a brand-new .txn.lock while a slow competitor still holds observedLeaseId="stale-lease-1"
+    fs.writeFileSync(
+      paths.txnLock,
+      JSON.stringify({
+        leaseId: "fresh-successor-lease-2",
+        pid: process.pid,
+        createdAtMs: Date.now(),
+      })
+    );
+    assert.equal(tryReapStaleTxnLock(paths, "stale-lease-1", 15000), false);
+    assert.equal(fs.existsSync(paths.txnLock), true);
+    assert.equal(fs.existsSync(paths.txnReaperLock), false);
+
+    // Even if timestamps appear old, leaseId mismatch MUST still abort reap
+    fs.writeFileSync(
+      paths.txnLock,
+      JSON.stringify({
+        leaseId: "different-lease-3",
+        pid: process.pid,
+        createdAtMs: Date.now() - 60_000,
+      })
+    );
+    assert.equal(tryReapStaleTxnLock(paths, "stale-lease-1", 15000), false);
+    assert.equal(fs.existsSync(paths.txnLock), true);
+
+    // Exact observedLeaseId match AND stale -> reaped cleanly
+    assert.equal(tryReapStaleTxnLock(paths, "different-lease-3", 15000), true);
+    assert.equal(fs.existsSync(paths.txnLock), false);
+    assert.equal(fs.existsSync(paths.txnReaperLock), false);
+  } finally {
+    rmSafe(tmp);
+  }
+});
+
+test("regression: preflight --target fails explicitly (exit 2) when target ref is missing", () => {
+  const tmp = makeTempDir("preflight-missing");
+  const repo = path.join(tmp, "repo");
+  try {
+    fs.mkdirSync(repo, { recursive: true });
+    git(["init", "-b", "main"], repo);
+    fs.writeFileSync(path.join(repo, "a.txt"), "hello\n");
+    git(["add", "a.txt"], repo);
+    git(["commit", "-m", "init"], repo);
+
+    const res = runCoop(
+      ["preflight", "--target", "refs/heads/does-not-exist", "--json"],
+      { cwd: repo }
+    );
+    assert.equal(res.status, 2);
+    const data = JSON.parse(res.stdout);
+    assert.equal(data.overall, "error");
+    assert.equal(data.checks[0].status, "error");
+  } finally {
+    rmSafe(tmp);
+  }
+});
+
+test("regression: debate agree rejects --proposal hijack and --force=false does not force claims", () => {
+  const tmp = makeTempDir("debate-force-reg");
+  const stateDir = path.join(tmp, "state");
+  try {
+    assert.equal(runCoop(["init", "--state-dir", stateDir]).status, 0);
+
+    // --force=false MUST NOT override an active claim
+    assert.equal(
+      runCoop([
+        "claim",
+        "--state-dir",
+        stateDir,
+        "--agent",
+        "antigravity",
+        "--files",
+        "src/core.ts",
+      ]).status,
+      0
+    );
+    const blocked = runCoop([
+      "claim",
+      "--state-dir",
+      stateDir,
+      "--agent",
+      "codex",
+      "--files",
+      "src/core.ts",
+      "--force=false",
+      "--json=true",
+    ]);
+    assert.equal(blocked.status, 2);
+    assert.equal(JSON.parse(blocked.stdout).claimed, false);
+
+    // --json=false emits plain text (not JSON)
+    const plainStatus = runCoop([
+      "status",
+      "--state-dir",
+      stateDir,
+      "--json=false",
+    ]);
+    assert.equal(plainStatus.status, 0);
+    assert.match(plainStatus.stdout, /^agent-coop status/);
+
+    // Debate: R1 propose A -> R2 counter B -> agree WITH --proposal C MUST be rejected (exit 64)
+    assert.equal(
+      runCoop([
+        "debate",
+        "open",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "api-shape",
+        "--agent",
+        "antigravity",
+        "--summary",
+        "API response envelope",
+        "--proposal",
+        "Proposal A",
+        "--tier",
+        "minimal",
+      ]).status,
+      0
+    );
+    assert.equal(
+      runCoop([
+        "debate",
+        "reply",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "api-shape",
+        "--agent",
+        "codex",
+        "--stance",
+        "counter",
+        "--proposal",
+        "Proposal B",
+        "--tier",
+        "test",
+      ]).status,
+      0
+    );
+    const hijack = runCoop([
+      "debate",
+      "reply",
+      "--state-dir",
+      stateDir,
+      "--topic",
+      "api-shape",
+      "--agent",
+      "antigravity",
+      "--stance",
+      "agree",
+      "--proposal",
+      "Sneaky Proposal C",
+    ]);
+    assert.equal(hijack.status, 64);
+
+    // Legitimate agree without --proposal adopts Proposal B verbatim
+    const okAgree = runCoop([
+      "debate",
+      "reply",
+      "--state-dir",
+      stateDir,
+      "--topic",
+      "api-shape",
+      "--agent",
+      "antigravity",
+      "--stance",
+      "agree",
+      "--evidence",
+      "Verified Proposal B tests",
+      "--json",
+    ]);
+    assert.equal(okAgree.status, 0, okAgree.stderr);
+    const agreedTopic = JSON.parse(okAgree.stdout);
+    assert.equal(agreedTopic.status, "RESOLVED");
+    assert.equal(agreedTopic.resolution.winnerAgent, "codex");
+    assert.equal(agreedTopic.resolution.decision, "Proposal B");
+  } finally {
+    rmSafe(tmp);
+  }
+});
+
+test("regression: resolveStateDir fails loudly on broken git repo, redacts secrets in events.jsonl, and flags staleSha on deadend list", () => {
+  const tmp = makeTempDir("git-sec-reg");
+  const brokenRepo = path.join(tmp, "broken-git");
+  const realRepo = path.join(tmp, "real-git");
+  const nonGitDir = path.join(tmp, "plain-dir");
+
+  try {
+    fs.mkdirSync(brokenRepo, { recursive: true });
+    fs.mkdirSync(realRepo, { recursive: true });
+    fs.mkdirSync(nonGitDir, { recursive: true });
+
+    // 1. Broken .git pointer MUST fail instead of silently falling back to .agent-coop
+    fs.writeFileSync(
+      path.join(brokenRepo, ".git"),
+      "gitdir: /nonexistent/broken/worktree/path\n"
+    );
+    assert.throws(
+      () => resolveStateDir({ cwd: brokenRepo }),
+      (err) => err && err.exitCode === 2
+    );
+
+    // Plain non-git directory outside any repo still falls back cleanly
+    assert.equal(
+      resolveStateDir({ cwd: nonGitDir }),
+      path.join(nonGitDir, ".agent-coop")
+    );
+
+    // 2. Command arguments with secrets MUST NOT appear in events.jsonl
+    const stateDir = path.join(tmp, "state");
+    assert.equal(runCoop(["init", "--state-dir", stateDir]).status, 0);
+    assert.equal(
+      sanitizeCommandLabel({
+        shellCommand: "curl -H 'Authorization: Bearer sk-top-secret' https://x.test",
+      }),
+      "shell:curl (redacted)"
+    );
+
+    const runSecret = runCoop([
+      "run",
+      "--state-dir",
+      stateDir,
+      "--agent",
+      "sec-agent",
+      "--slot",
+      "heavy",
+      "--",
+      process.execPath,
+      "-e",
+      "process.exit(0)",
+      "--",
+      "--token=ghp_TOP_SECRET_TOKEN_98765",
+    ]);
+    assert.equal(runSecret.status, 0, runSecret.stderr);
+    const eventsRaw = fs.readFileSync(path.join(stateDir, "events.jsonl"), "utf8");
+    assert.equal(eventsRaw.includes("ghp_TOP_SECRET_TOKEN_98765"), false);
+    assert.match(eventsRaw, /node(?:\.exe)? \(4 args\)/i);
+
+    // 3. deadend list MUST flag staleSha=true once HEAD advances
+    git(["init", "-b", "main"], realRepo);
+    fs.writeFileSync(path.join(realRepo, "f.txt"), "v1\n");
+    git(["add", "f.txt"], realRepo);
+    git(["commit", "-m", "v1"], realRepo);
+
+    assert.equal(runCoop(["init"], { cwd: realRepo }).status, 0);
+    assert.equal(
+      runCoop(
+        [
+          "deadend",
+          "add",
+          "--agent",
+          "claude",
+          "--area",
+          "parser",
+          "--tried",
+          "regex split",
+          "--error",
+          "breaks escaped quotes",
+        ],
+        { cwd: realRepo }
+      ).status,
+      0
+    );
+
+    const freshList = JSON.parse(
+      runCoop(["deadend", "list", "--json"], { cwd: realRepo }).stdout
+    );
+    assert.equal(freshList.deadEnds[0].staleSha, false);
+
+    fs.writeFileSync(path.join(realRepo, "f.txt"), "v2\n");
+    git(["add", "f.txt"], realRepo);
+    git(["commit", "-m", "v2"], realRepo);
+
+    const staleList = JSON.parse(
+      runCoop(["deadend", "list", "--json"], { cwd: realRepo }).stdout
+    );
+    assert.equal(staleList.deadEnds[0].staleSha, true);
   } finally {
     rmSafe(tmp);
   }

@@ -11,7 +11,7 @@
     "agent-coop": "./skills/agent-coop/scripts/coop.mjs"
   },
   "scripts": {
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test"
   },
   "keywords": [
     "agent-skills",

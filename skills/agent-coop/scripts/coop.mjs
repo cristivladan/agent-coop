@@ -212,7 +212,32 @@ function resolveStateDir(opts = {}) {
   if (gitCommon.status === 0 && gitCommon.stdout) {
     return path.join(path.resolve(gitCommon.stdout), "agent-coop");
   }
-  return path.join(cwd, ".agent-coop");
+  if (gitCommon.error && gitCommon.error.code === "ENOENT") {
+    throw new CliError(
+      `Git executable not found while resolving shared state dir. Install git or pass --state-dir / AGENT_COOP_DIR.`,
+      2
+    );
+  }
+  const stderr = gitCommon.stderr || "";
+  if (/not a git repository \(or any /i.test(stderr)) {
+    return path.join(cwd, ".agent-coop");
+  }
+  throw new CliError(
+    `Failed to resolve Git common directory (refusing silent local fallback that could fragment worktrees): ${stderr || `git exited ${gitCommon.status}`}. Fix Git access (e.g., git config safe.directory) or pass --state-dir explicitly.`,
+    2
+  );
+}
+
+function sanitizeCommandLabel({ cmdArgs = [], shellCommand = "" }) {
+  if (shellCommand) {
+    const firstToken = shellCommand.trim().split(/\s+/)[0] || "shell";
+    const base = path.basename(firstToken.replace(/^["']|["']$/g, ""));
+    return `shell:${base} (redacted)`;
+  }
+  if (cmdArgs.length === 0) return "(empty)";
+  const base = path.basename(cmdArgs[0]);
+  const argCount = Math.max(0, cmdArgs.length - 1);
+  return argCount === 0 ? base : `${base} (${argCount} args)`;
 }
 
 function getPaths(stateDir) {
@@ -221,6 +246,7 @@ function getPaths(stateDir) {
     config: path.join(stateDir, "config.json"),
     locksDir: path.join(stateDir, "locks"),
     txnLock: path.join(stateDir, "locks", ".txn.lock"),
+    txnReaperLock: path.join(stateDir, "locks", ".txn-reaper.lock"),
     claimsDir: path.join(stateDir, "claims"),
     handoffsDir: path.join(stateDir, "handoffs"),
     debatesLog: path.join(stateDir, "debates.jsonl"),
@@ -252,6 +278,85 @@ function loadConfig(stateDir) {
 // Transactional Meta-Lock (serializes claims, lock acquisition/release, debates)
 // ---------------------------------------------------------------------------
 
+function tryReapStaleTxnLock(paths, observedLeaseId, staleMs) {
+  const reaperId = crypto.randomUUID();
+  let reaperAcquired = false;
+  try {
+    const fd = fs.openSync(paths.txnReaperLock, "wx");
+    try {
+      fs.writeFileSync(
+        fd,
+        JSON.stringify({ reaperId, pid: process.pid, createdAtMs: Date.now() }),
+        "utf8"
+      );
+    } finally {
+      fs.closeSync(fd);
+    }
+    reaperAcquired = true;
+  } catch (err) {
+    if (err.code !== "EEXIST" && !isTransientWinFsError(err)) {
+      throw err;
+    }
+    // Check if an older reaper itself crashed
+    try {
+      const rStat = fs.statSync(paths.txnReaperLock);
+      const rData = readJsonSafe(paths.txnReaperLock);
+      const rCreated =
+        rData && typeof rData.createdAtMs === "number"
+          ? rData.createdAtMs
+          : rStat.mtimeMs;
+      if (Date.now() - rCreated > staleMs) {
+        try {
+          retryFs(() => fs.unlinkSync(paths.txnReaperLock));
+        } catch {
+          // ignore
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return false;
+  }
+
+  try {
+    // Re-read .txn.lock exclusively while holding .txn-reaper.lock to eliminate TOCTOU.
+    const stat = fs.statSync(paths.txnLock);
+    const current = readJsonSafe(paths.txnLock);
+    const currentLeaseId =
+      current && typeof current.leaseId === "string" ? current.leaseId : null;
+    const createdMs =
+      current && typeof current.createdAtMs === "number"
+        ? current.createdAtMs
+        : stat.mtimeMs;
+
+    // Abort immediately if a fresh successor already replaced .txn.lock
+    if (Date.now() - createdMs <= staleMs) {
+      return false;
+    }
+    if (observedLeaseId !== null && currentLeaseId !== observedLeaseId) {
+      return false;
+    }
+    if (observedLeaseId === null && currentLeaseId !== null) {
+      return false;
+    }
+    retryFs(() => fs.unlinkSync(paths.txnLock));
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (reaperAcquired) {
+      try {
+        const rCur = readJsonSafe(paths.txnReaperLock);
+        if (rCur && rCur.reaperId === reaperId) {
+          retryFs(() => fs.unlinkSync(paths.txnReaperLock));
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
 function withTxnLock(stateDir, fn) {
   const p = ensureStateLayout(stateDir);
   const cfg = loadConfig(stateDir);
@@ -278,26 +383,20 @@ function withTxnLock(stateDir, fn) {
       if (err.code !== "EEXIST" && !isTransientWinFsError(err)) {
         throw err;
       }
-      // Check if existing txn lock is stale and reclaim safely via atomic rename
+      // Check if existing txn lock is stale and reclaim via serialized reaper lock (TOCTOU-safe)
       try {
         const stat = fs.statSync(p.txnLock);
         const existing = readJsonSafe(p.txnLock);
+        const observedLeaseId =
+          existing && typeof existing.leaseId === "string"
+            ? existing.leaseId
+            : null;
         const createdMs =
           existing && typeof existing.createdAtMs === "number"
             ? existing.createdAtMs
             : stat.mtimeMs;
         if (Date.now() - createdMs > staleMs) {
-          const reapPath = `${p.txnLock}.reap.${leaseId}`;
-          try {
-            fs.renameSync(p.txnLock, reapPath);
-            try {
-              fs.unlinkSync(reapPath);
-            } catch {
-              // ignore
-            }
-          } catch {
-            // another contender already reaped or released it
-          }
+          tryReapStaleTxnLock(p, observedLeaseId, staleMs);
           continue;
         }
       } catch {
@@ -650,7 +749,7 @@ function replayDebates(events) {
           round: t.round,
           agent: ev.agent,
           stance: "agree",
-          proposal: ev.proposal || "",
+          proposal: "",
           evidence: ev.evidence || "",
           tier: ev.tier || "minimal",
           ts: ev.ts,
@@ -660,7 +759,7 @@ function replayDebates(events) {
         t.resolution = {
           mode: "consensus",
           winnerAgent: winningEntry.agent,
-          decision: ev.proposal || winningEntry.proposal,
+          decision: winningEntry.proposal,
           rationale: ev.evidence || `Agreed by ${ev.agent}.`,
           resolvedBy: ev.agent,
           resolvedAt: ev.ts,
@@ -929,7 +1028,7 @@ function cmdInit(flags) {
     stateDir: getStringFlag(flags, "state-dir"),
     cwd: getStringFlag(flags, "cwd"),
   });
-  const asJson = Boolean(flags.json);
+  const asJson = parseBool(flags.json, false);
   const result = withTxnLock(stateDir, (paths, cfg) => {
     const updated = { ...cfg };
     if (flags["max-heavy-slots"] !== undefined) {
@@ -972,7 +1071,7 @@ function cmdStatus(flags) {
     stateDir: getStringFlag(flags, "state-dir"),
     cwd: getStringFlag(flags, "cwd"),
   });
-  const asJson = Boolean(flags.json);
+  const asJson = parseBool(flags.json, false);
   const paths = getPaths(stateDir);
   if (!fs.existsSync(paths.root)) {
     const empty = { initialized: false, stateDir };
@@ -1063,7 +1162,7 @@ function cmdClaim(flags) {
     stateDir: getStringFlag(flags, "state-dir"),
     cwd: getStringFlag(flags, "cwd"),
   });
-  const asJson = Boolean(flags.json);
+  const asJson = parseBool(flags.json, false);
   const agent = sanitizeId(getStringFlag(flags, "agent"), "--agent");
   const rawPaths = [
     ...getListFlag(flags, "files"),
@@ -1077,7 +1176,7 @@ function cmdClaim(flags) {
   const pr = getStringFlag(flags, "pr", "") || null;
   const model = getStringFlag(flags, "model", "") || null;
   const role = getStringFlag(flags, "role", "") || null;
-  const force = Boolean(flags.force);
+  const force = parseBool(flags.force, false);
   const ttlOverride = flags.ttl
     ? parsePositiveNumber(getStringFlag(flags, "ttl"), "--ttl")
     : null;
@@ -1170,7 +1269,7 @@ function cmdRelease(flags) {
     stateDir: getStringFlag(flags, "state-dir"),
     cwd: getStringFlag(flags, "cwd"),
   });
-  const asJson = Boolean(flags.json);
+  const asJson = parseBool(flags.json, false);
   const agent = sanitizeId(getStringFlag(flags, "agent"), "--agent");
   const removePaths = [
     ...getListFlag(flags, "files"),
@@ -1251,7 +1350,10 @@ async function cmdRun(flags, passthrough) {
       ? parsePositiveNumber(getStringFlag(flags, "ttl"), "--ttl")
       : undefined;
 
-  const cmdLabel = shellCommand || passthrough.join(" ");
+  const cmdLabel = sanitizeCommandLabel({
+    cmdArgs: passthrough,
+    shellCommand,
+  });
 
   if (slotKind === "light") {
     const code = await runChildProcess({
@@ -1383,7 +1485,7 @@ function cmdPreflight(flags) {
     stateDir: getStringFlag(flags, "state-dir"),
     cwd,
   });
-  const asJson = Boolean(flags.json);
+  const asJson = parseBool(flags.json, false);
   const includePeers = parseBool(flags.peers, true);
 
   const headRes = runGit(["rev-parse", "HEAD"], cwd);
@@ -1438,12 +1540,23 @@ function cmdPreflight(flags) {
   for (const t of targets) {
     const verify = runGit(["rev-parse", "--verify", "--quiet", t.ref], cwd);
     if (verify.status !== 0) {
-      checks.push({
-        ref: t.ref,
-        source: t.source,
-        status: "missing_ref",
-        conflicts: [],
-      });
+      if (t.source === "target") {
+        hasError = true;
+        checks.push({
+          ref: t.ref,
+          source: t.source,
+          status: "error",
+          error: `Explicit target ref "${t.ref}" does not exist locally (run git fetch first).`,
+          conflicts: [],
+        });
+      } else {
+        checks.push({
+          ref: t.ref,
+          source: t.source,
+          status: "missing_ref",
+          conflicts: [],
+        });
+      }
       continue;
     }
     const mt = runGit(["merge-tree", "--write-tree", "HEAD", t.ref], cwd);
@@ -1522,7 +1635,7 @@ function cmdHandoff(subcmd, flags) {
     stateDir: getStringFlag(flags, "state-dir"),
     cwd,
   });
-  const asJson = Boolean(flags.json);
+  const asJson = parseBool(flags.json, false);
 
   if (subcmd === "write") {
     const id = sanitizeId(
@@ -1638,7 +1751,7 @@ function cmdDeadend(subcmd, flags) {
     stateDir: getStringFlag(flags, "state-dir"),
     cwd,
   });
-  const asJson = Boolean(flags.json);
+  const asJson = parseBool(flags.json, false);
 
   if (subcmd === "add") {
     const agent = sanitizeId(getStringFlag(flags, "agent"), "--agent");
@@ -1690,18 +1803,26 @@ function cmdDeadend(subcmd, flags) {
   if (subcmd === "list" || !subcmd) {
     const paths = getPaths(stateDir);
     const areaFilter = (getStringFlag(flags, "area", "") || "").toLowerCase();
+    const headRes = runGit(["rev-parse", "HEAD"], cwd);
+    const currentHead = headRes.status === 0 ? headRes.stdout : null;
     const all = readJsonLines(paths.deadEndsLog);
-    const filtered = areaFilter
+    const filtered = (areaFilter
       ? all.filter((e) => (e.area || "").toLowerCase().includes(areaFilter))
-      : all;
+      : all
+    ).map((e) => ({
+      ...e,
+      staleSha: Boolean(
+        e.commitSha && currentHead && e.commitSha !== currentHead
+      ),
+    }));
     emit(
-      { deadEnds: filtered },
+      { currentHead, deadEnds: filtered },
       asJson,
       filtered.length === 0
         ? ["No matching dead-ends recorded."]
         : filtered.map(
             (e) =>
-              `  [${e.id}] ${e.area} (${e.agent}${e.model ? `/${e.model}` : ""}): tried "${e.tried}" -> ${e.error}`
+              `  [${e.id}] ${e.area} (${e.agent}${e.model ? `/${e.model}` : ""}${e.staleSha ? ", STALE_SHA" : ""}): tried "${e.tried}" -> ${e.error}`
           )
     );
     return;
@@ -1718,7 +1839,7 @@ function cmdDebate(subcmd, flags) {
     stateDir: getStringFlag(flags, "state-dir"),
     cwd: getStringFlag(flags, "cwd"),
   });
-  const asJson = Boolean(flags.json);
+  const asJson = parseBool(flags.json, false);
 
   if (subcmd === "render") {
     const res = withTxnLock(stateDir, (paths) => {
@@ -1815,6 +1936,12 @@ function cmdDebate(subcmd, flags) {
     if (!["agree", "counter"].includes(stance)) {
       throw new CliError(
         `debate reply requires --stance agree or --stance counter.`,
+        64
+      );
+    }
+    if (stance === "agree" && proposal) {
+      throw new CliError(
+        `debate reply --stance agree cannot include --proposal (cannot inject a new proposal under consensus). Use --evidence for an agreement note, or --stance counter for a counter-proposal.`,
         64
       );
     }
@@ -1941,7 +2068,7 @@ function cmdDebate(subcmd, flags) {
   if (subcmd === "timeout") {
     const topicId = sanitizeId(getStringFlag(flags, "topic"), "--topic");
     const agent = sanitizeId(getStringFlag(flags, "agent"), "--agent");
-    const force = Boolean(flags.force);
+    const force = parseBool(flags.force, false);
 
     const topic = withTxnLock(stateDir, (paths) => {
       const events = readJsonLines(paths.debatesLog);
@@ -2035,7 +2162,7 @@ async function main() {
   const { positional, flags, passthrough } = parseArgs(process.argv);
   const cmd = positional[0];
 
-  if (!cmd || cmd === "help" || flags.help) {
+  if (!cmd || cmd === "help" || parseBool(flags.help, false)) {
     printHelp();
     return;
   }
@@ -2077,8 +2204,11 @@ export {
   DEFAULT_CONFIG,
   TIER_RANK,
   resolveStateDir,
+  sanitizeCommandLabel,
   normalizeClaimPath,
   pathsOverlap,
+  tryReapStaleTxnLock,
+  withTxnLock,
   tryAcquireHeavySlot,
   heartbeatHeavySlot,
   releaseHeavySlot,
@@ -2086,6 +2216,7 @@ export {
   evaluateTieBreaker,
   renderDecisionsMarkdown,
   parseArgs,
+  parseBool,
 };
 
 const isMain =

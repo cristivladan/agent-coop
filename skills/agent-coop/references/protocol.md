@@ -9,7 +9,7 @@
 3. `<git-common-dir>/agent-coop/` from `git rev-parse --path-format=absolute --git-common-dir`
 4. Fallback (outside Git): `<cwd>/.agent-coop/`
 
-Using `<git-common-dir>/agent-coop/` guarantees that all `git worktree` checkouts of a repository share one state directory while keeping every coordination file outside tracked working trees.
+Using `<git-common-dir>/agent-coop/` guarantees that all `git worktree` checkouts of a repository share one state directory while keeping every coordination file outside tracked working trees. If `git rev-parse` fails with any error other than "not a git repository" (e.g., `dubious ownership` or a broken `.git` pointer), `coop.mjs` exits `2` rather than silently fragmenting state across worktrees.
 
 ## 2. Directory Layout
 
@@ -30,7 +30,8 @@ Using `<git-common-dir>/agent-coop/` guarantees that all `git worktree` checkout
 
 ## 3. Concurrency & Crash-Recovery Guarantees
 
-- **Transactional Meta-Lock (`.txn.lock`):** Acquired with `fs.openSync(path, "wx")` only for millisecond-scale JSON metadata updates (never held while running user commands). Stale `.txn.lock` files are reaped via atomic `renameSync` before unlink.
+- **Transactional Meta-Lock (`.txn.lock` + `.txn-reaper.lock`):** Acquired with `fs.openSync(path, "wx")` only for millisecond-scale JSON metadata updates (never held while running user commands). Stale `.txn.lock` recovery is serialized through `.txn-reaper.lock`, which re-verifies the observed `leaseId` and staleness before unlinking so a slow competitor can never delete a successor's fresh lock.
+- **Sanitized Command Logging:** `coop run` records only the executable basename and argument count (or `shell:<exe> (redacted)`) in lock files and `events.jsonl` so CLI flags containing tokens or passwords are never persisted to disk.
 - **Lease-Protected Slot Locks (`heavy-slot-N.lock`):** Every acquisition mints a random UUID `leaseId` and runs a background heartbeat (`ttlSec / 3`).
   - Stale takeover compares `Date.now() - heartbeatAtMs > ttlSec * 1000` inside `.txn.lock`.
   - Release verifies `current.leaseId === myLeaseId` inside `.txn.lock`. A stalled former owner waking up late **cannot** delete a successor's lock, and Windows PID reuse cannot misidentify ownership.

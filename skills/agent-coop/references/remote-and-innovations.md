@@ -34,37 +34,31 @@ The cleanest distributed design splits the protocol into two planes:
 +-------------------------------+       +-------------------------------+
 ```
 
-### Option A (Recommended): Cloudflare Workers + Durable Object + Remote MCP
+### Option A (Recommended for v2): Cloudflare Workers + Durable Object + Remote MCP
 
-One tiny Cloudflare Worker with **one SQLite-backed Durable Object per repository (`repoId`)**:
+One lightweight Cloudflare Worker with **one SQLite-backed Durable Object per repository (`repoId`)**:
 
-- **True strong consistency worldwide:** Durable Objects execute single-threaded per repo —
-  file claims, lease renewals, and `max_rounds = 2` debate transitions are 100% atomic with zero
-  distributed lock bugs.
-- **Real-time WebSocket push (Hibernation API):** No polling loops. When Codex on Laptop A pushes
-  a commit or opens a debate, Antigravity/Claude/Grok on Laptop B wakes up in <50ms.
-- **Native Remote MCP endpoint (`/mcp`):** Desktop and web clients *without shell access*
-  (ChatGPT Desktop, Claude Desktop, Grok MCP clients) connect directly via Streamable HTTP +
-  repo-scoped Bearer token.
-- **Zero source-code exposure:** The relay stores only coordination metadata (normalized file
-  paths, branch names, commit SHAs, short debate summaries, dead-end notes) — never your codebase.
-  Optional client-side E2E encryption protects payloads further.
+- **Strong per-repo serialization:** Durable Objects execute requests sequentially per repo over SQLite transactions — file claims, lease renewals, idempotent operations (via client `idempotencyKey`), and `max_rounds = 2` debate transitions stay consistent without race conditions.
+- **Monotonic fencing tokens:** Every acquired lease increments a monotonic `fencingToken` returned to the client and verified on guarded writes, protecting against delayed or partitioned clients.
+- **Per-agent authentication:** Issue repo-scoped, agent-scoped tokens (not one shared anonymous secret) so audit logs and claims are cryptographically attributable per agent.
+- **Real-time WebSocket push (Hibernation API):** Reduces polling overhead by waking connected clients promptly when a peer commits, releases a claim, or opens a debate.
+- **Native Remote MCP endpoint (`/mcp`):** Desktop and web clients *without shell access* (ChatGPT Desktop, Claude Desktop, Grok MCP clients) connect directly via Streamable HTTP.
+- **Metadata-only relay:** Stores coordination metadata (normalized paths, branch names, commit SHAs, short debate summaries, dead-end notes) — never your source code. Optional client-side encryption protects payloads further.
 
 ### Option B (Zero Infrastructure): GitHub-Native Sync
 
-For teams that want zero external hosting:
-- Sync `.coop` global metadata (`claims/`, `handoffs/`, `dead-ends.jsonl`, `debates.jsonl`) to a
-  hidden orphan Git ref (`refs/coop/state`) using optimistic compare-and-swap pushes
-  (`git push origin <commit>:refs/coop/state --force-with-lease`).
-- Mirror `decisions.md` and SHA-pinned cross-model reviews directly onto GitHub PR comments tagged
-  with `<!-- agent-coop:v1 -->` so humans see the full multi-LLM audit trail right on the PR.
+For teams that want zero external hosting and are comfortable with asynchronous sync:
+- Sync global metadata (`claims/`, `handoffs/`, `dead-ends.jsonl`, `debates.jsonl`) to a hidden orphan Git ref (`refs/coop/state`) using exact compare-and-swap pushes:
+  `git push origin <commit>:refs/coop/state --force-with-lease=refs/coop/state:<expectedSHA>`
+  with fetch -> reconcile -> retry on lease rejection.
+- Mirror `decisions.md` and SHA-pinned cross-model reviews onto GitHub PR comments tagged with `<!-- agent-coop:v1 -->` so humans see the multi-LLM audit trail right on the PR.
 
 ---
 
 ## 2. Innovative Collaboration Patterns for Heterogeneous LLMs
 
-### 1. The "Council of 4" Asymmetric Role Pairing
-Assign orthogonal roles aligned with uncorrelated model strengths rather than running 4 clones:
+### 1. The "Council of 4" Asymmetric Role Pairing (With Role Rotation)
+Assign orthogonal roles aligned with uncorrelated model strengths rather than running 4 clones — and **rotate roles periodically** across tasks so no single model family becomes an unchecked blind spot:
 
 | Role | Example Model | Primary Responsibility |
 | :--- | :--- | :--- |
@@ -72,6 +66,8 @@ Assign orthogonal roles aligned with uncorrelated model strengths rather than ru
 | **Precision Builder** | Codex (OpenAI) | Multi-file implementation, deterministic refactors, test execution |
 | **Blind Spec & Safety Reviewer** | Claude Code (Anthropic) | Edge-case derivation before reading diff, maintainability, subtle logic bugs |
 | **Adversarial Red-Teamer** | Grok (xAI) | Contrarian assumption breaking, security abuse cases, fast ecosystem/API sanity checks |
+
+> **Verification gate:** Model consensus alone is never sufficient to merge or ship — final approval must always be backed by passing executable checks (tests, typechecks, builds, and preflight).
 
 ### 2. Blind Spec-to-Test Tournament (Zero-Anchoring Synthesis)
 For high-stakes modules (auth, billing, parsers, state machines):
@@ -91,7 +87,7 @@ coop deadend add --agent codex --model gpt-6.3 --area "auth/jwt" \
 Every peer checks `coop deadend list` before retrying the same path — eliminating cross-model token waste.
 
 ### 4. Consensus Confidence Heatmap ("Disagreement = Signal")
-- When 2–3 distinct model families independently agree on a fix or review -> **high-confidence fast-track**.
+- When 2–3 distinct model families independently agree **and** executable tests/checks pass -> **high-confidence candidate for merge**.
 - When 2 model families still disagree after Round 2 -> that divergence is itself a high-value signal
   of ambiguous requirements or hidden risk; surface the exact 3-line fork in `decisions.md` for human review.
 

@@ -1,8 +1,6 @@
 {
   "name": "agent-coop",
   "version": "1.0.0",
-  "description": "Local multi-LLM coordination protocol for Codex, Antigravity, and Claude Code: exclusive heavy-job slots, worktree-shared file claims, git merge-tree preflight, SHA-pinned handoffs, and non-recursive 2-round debates.",
-  "skills": [
-    "skills/agent-coop"
-  ]
+  "description": "Local multi-LLM coordination protocol for OpenAI Codex/ChatGPT, Antigravity (Gemini), Claude Code, and Grok (xAI): exclusive heavy-job slots, worktree-shared file claims, git merge-tree preflight, dead-end cache, SHA-pinned handoffs, and non-recursive 2-round debates.",
+  "skills": "./skills/"
 }

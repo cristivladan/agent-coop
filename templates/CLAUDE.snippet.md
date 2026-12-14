@@ -4,5 +4,8 @@ When coordinating with another coding agent (Antigravity/Gemini, Codex/ChatGPT, 
 
 - Read and follow `.claude/skills/agent-coop/SKILL.md` (or `.agents/skills/agent-coop/SKILL.md`).
 - Work inside a dedicated `git worktree`; shared coordination state lives in `<git-common-dir>/agent-coop/`.
-- Claim your repo-relative paths before editing (`coop claim`), wrap heavy builds/tests in `coop run --slot heavy`, and run `coop preflight` before pushing.
-- Use `coop debate` (max 2 rounds) for substantive technical disagreements and record Context Capsules via `coop handoff` for cross-model reviews.
+- Use a unique per-session agent ID (e.g., `claude-sec`, `claude-ui`) with `--model` and `--role`.
+- Claim repo-relative paths with `coop claim` before editing and always run `coop release --agent <id>` when finished.
+- Check `coop deadend list` before debugging recurring failures and record failed approaches via `coop deadend add` (checking `staleSha`).
+- Wrap heavy builds/tests in `coop run --agent <id> --slot heavy -- <command>` and run `coop preflight --target origin/main` before pushing.
+- Verify `staleSha: false` when reading `coop handoff read` reviews; use `coop debate` (max 2 rounds) for substantive technical disagreements.
