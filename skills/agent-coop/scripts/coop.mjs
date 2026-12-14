@@ -2012,6 +2012,46 @@ function resolveReviewAuthor(explicitAuthor, paths, cwd) {
   );
 }
 
+const VALID_REVIEW_VERDICTS = new Set(["approve", "request-changes"]);
+
+function validateReviewEvent(ev, contextLabel = "review entry") {
+  if (!ev || typeof ev !== "object" || Array.isArray(ev)) {
+    throw new CliError(
+      `Invalid ${contextLabel} in reviews.jsonl (expected object, failing closed).`,
+      4
+    );
+  }
+  for (const field of ["author", "reviewer", "commitSha", "verdict"]) {
+    if (typeof ev[field] !== "string" || !ev[field].trim()) {
+      throw new CliError(
+        `Invalid ${contextLabel} in reviews.jsonl: missing or non-string "${field}" (failing closed).`,
+        4
+      );
+    }
+  }
+  if (!/^[0-9a-f]{40}$/i.test(ev.commitSha.trim())) {
+    throw new CliError(
+      `Invalid ${contextLabel} in reviews.jsonl: malformed commitSha "${ev.commitSha}" (failing closed).`,
+      4
+    );
+  }
+  if (!VALID_REVIEW_VERDICTS.has(ev.verdict)) {
+    throw new CliError(
+      `Invalid ${contextLabel} in reviews.jsonl: unknown verdict "${ev.verdict}" (failing closed).`,
+      4
+    );
+  }
+  return ev;
+}
+
+function readReviewsStrict(filePath) {
+  const items = readJsonLinesStrict(filePath);
+  for (let i = 0; i < items.length; i++) {
+    validateReviewEvent(items[i], `entry #${i + 1}`);
+  }
+  return items;
+}
+
 function evaluateReviews(events, targetSha, author) {
   const normSha = String(targetSha || "").toLowerCase();
   const normAuthor = String(author || "").toLowerCase();
@@ -2019,13 +2059,11 @@ function evaluateReviews(events, targetSha, author) {
   const latestMatchingAuthorOnSha = new Map();
   let lastApprovedSha = null;
 
-  for (const ev of events) {
-    if (!ev || !ev.reviewer || !ev.author || !ev.commitSha || !ev.verdict) {
-      continue;
-    }
-    const evReviewer = String(ev.reviewer).toLowerCase();
-    const evAuthor = String(ev.author).toLowerCase();
-    const evSha = String(ev.commitSha).toLowerCase();
+  for (let i = 0; i < events.length; i++) {
+    const ev = validateReviewEvent(events[i], `entry #${i + 1}`);
+    const evReviewer = ev.reviewer.toLowerCase();
+    const evAuthor = ev.author.toLowerCase();
+    const evSha = ev.commitSha.toLowerCase();
 
     // Always ignore recorded self-reviews regardless of who runs check
     if (evReviewer === evAuthor) continue;
@@ -2138,8 +2176,8 @@ function cmdReview(subcmd, flags) {
     const explicitAuthor = getStringFlag(flags, "author");
 
     const entry = withTxnLock(stateDir, (paths) => {
-      // Fail closed if reviews.jsonl is corrupted before appending new verdicts
-      readJsonLinesStrict(paths.reviewsLog);
+      // Fail closed if reviews.jsonl has corrupted JSON or schema before appending
+      readReviewsStrict(paths.reviewsLog);
       const author = resolveReviewAuthor(explicitAuthor, paths, cwd);
       if (reviewer.toLowerCase() === author.toLowerCase()) {
         throw new CliError(
@@ -2187,7 +2225,7 @@ function cmdReview(subcmd, flags) {
     const explicitAuthor = getStringFlag(flags, "author");
     const paths = getPaths(stateDir);
     const author = resolveReviewAuthor(explicitAuthor, paths, cwd);
-    const events = readJsonLinesStrict(paths.reviewsLog);
+    const events = readReviewsStrict(paths.reviewsLog);
     const result = evaluateReviews(events, commitSha, author);
 
     const statusRes = runGit(["status", "--porcelain"], cwd);
@@ -2237,7 +2275,7 @@ function cmdReview(subcmd, flags) {
     const headRes = runGit(["rev-parse", "--verify", "HEAD^{commit}"], cwd);
     const currentHead =
       headRes.status === 0 ? headRes.stdout.toLowerCase() : null;
-    const all = readJsonLinesStrict(paths.reviewsLog);
+    const all = readReviewsStrict(paths.reviewsLog);
     const filtered = (filterSha
       ? all.filter((r) => (r.commitSha || "").toLowerCase() === filterSha)
       : all

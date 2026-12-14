@@ -1616,8 +1616,32 @@ test("coop review gate enforces author identity, blocks self-approval, tracks pe
       64
     );
 
-    // 11. Regression: corrupted reviews.jsonl MUST fail closed (exit 4), never silently drop blocking verdicts
-    fs.appendFileSync(reviewsLog, "{truncated-json-line\n");
+    // 11. Regression: corrupted JSON, damaged verdict, or empty object in reviews.jsonl MUST fail closed (exit 4)
+    const validReviewsSnapshot = fs.readFileSync(reviewsLog, "utf8");
+
+    // 11a. Valid JSON with damaged verdict ("request-change" instead of "request-changes")
+    fs.writeFileSync(
+      reviewsLog,
+      validReviewsSnapshot.replace("request-changes", "request-change")
+    );
+    const damagedVerdict = runCoop(
+      ["review", "check", "--author", "antigravity"],
+      { cwd: repo }
+    );
+    assert.equal(damagedVerdict.status, 4);
+    assert.match(damagedVerdict.stderr, /unknown verdict/);
+
+    // 11b. Valid JSON empty object "{}"
+    fs.writeFileSync(reviewsLog, `${validReviewsSnapshot}{}\n`);
+    const emptyObj = runCoop(
+      ["review", "check", "--author", "antigravity"],
+      { cwd: repo }
+    );
+    assert.equal(emptyObj.status, 4);
+    assert.match(emptyObj.stderr, /missing or non-string/);
+
+    // 11c. Truncated/malformed JSON syntax
+    fs.writeFileSync(reviewsLog, `${validReviewsSnapshot}{truncated-json-line\n`);
     const corruptCheck = runCoop(
       ["review", "check", "--author", "antigravity"],
       { cwd: repo }
