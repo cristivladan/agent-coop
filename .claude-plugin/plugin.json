@@ -2,5 +2,6 @@
   "name": "agent-coop",
   "version": "1.1.0",
   "description": "Local multi-LLM coordination protocol for Claude Code, Antigravity (Gemini), OpenAI Codex/ChatGPT, and Grok (xAI): exclusive heavy-job slots, worktree-shared file claims, git merge-tree preflight, dead-end cache, SHA-pinned peer review gate, and non-recursive 2-round debates.",
+  "author": { "name": "cristivladan" },
   "skills": "./skills/"
 }

@@ -1,0 +1,8 @@
+{
+  "name": "agent-coop",
+  "version": "1.1.1",
+  "description": "Plan shared coding work, coordinate build queues, resolve scope conflicts and review a combined change. This edition provides instructions only.",
+  "author": {
+    "name": "cristivladan"
+  }
+}
