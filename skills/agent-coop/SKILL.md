@@ -1,19 +1,17 @@
 ---
 name: agent-coop
 description: >-
-  Coordinate two or more LLM coding agents (such as Antigravity/Gemini, OpenAI Codex/ChatGPT,
-  Claude Code, and Grok/xAI) sharing the same local repository or machine. Use this skill whenever
-  working in parallel with another agent/model, when `<git-common-dir>/agent-coop/` exists, or when
-  asked to prevent CPU/RAM contention, avoid PR merge conflicts, share failed dead ends, perform
-  cross-model reviews, or record non-recursive high-level decisions between agents.
+  Coordinate coding agents such as Codex, Antigravity, Claude Code and Grok Build
+  sharing a Git repository. Use for overlapping edits, local build contention,
+  merge checks, verified handoffs and short decision records across sessions.
 ---
 
 # Agent Coop — Cross-LLM Local Coordination
 
-Coordinate multiple AI coding agents safely on the same repository without CPU/RAM thrashing,
-branch clobbering, PR merge conflicts, or recursive agent debates.
+Coordinate coding agents on the same repository to reduce CPU and memory contention,
+overlapping edits and repeated debates.
 
-All coordination commands run through the zero-dependency Node.js CLI:
+Use this zero-dependency Node.js CLI for local work.
 [coop.mjs](./scripts/coop.mjs) (requires Node.js >= 20).
 
 ## Hard Rules (Always Follow)
@@ -47,6 +45,12 @@ All coordination commands run through the zero-dependency Node.js CLI:
      prior approval (`STALE_REVIEW`, exit `5`) and requires an incremental peer re-review. If no
      peer agent is available, stop and notify the user instead of shipping unreviewed changes.
 
+## Choose roles and share test results
+
+For several sessions, follow [the team guide](./references/team.md) to choose owners, protect capacity for integration and avoid duplicate full runs. Use [recommend.mjs](./scripts/recommend.mjs) for an offline recommendation. Exchange questions, capacity bands and agreed decisions through [mailbox.mjs](./scripts/mailbox.mjs) at job boundaries. Keep one integration owner. A recommendation never grants permission to start an agent, share data or publish.
+
+Use [voluntary help](./references/help.md) only for authorized, independently verified synthetic exercises. Keep at least one test private. The [helper](./scripts/help.mjs) suggests matches locally. Never share credentials, actual project context or provider allowances with external volunteers.
+
 ## Standard Workflow
 
 ### 1. Initialize & Inspect Shared State
@@ -61,7 +65,7 @@ script path accordingly.)*
 ```bash
 node skills/agent-coop/scripts/coop.mjs claim \
   --agent antigravity \
-  --model gemini-4 \
+  --model example-model \
   --role architect \
   --branch feat/auth-cookies \
   --files "src/auth,test/auth"
@@ -108,7 +112,7 @@ Check proven dead ends before debugging a tricky area, and log your own failed a
 ```bash
 node skills/agent-coop/scripts/coop.mjs deadend list --area "auth"
 node skills/agent-coop/scripts/coop.mjs deadend add \
-  --agent grok --model grok-4 \
+  --agent grok --model example-model \
   --area "auth/jwt" \
   --tried "Stateless refresh without DB lookup" \
   --error "Fails instant revocation integration test"
