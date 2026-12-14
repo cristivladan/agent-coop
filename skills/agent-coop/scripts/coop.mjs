@@ -230,9 +230,7 @@ function resolveStateDir(opts = {}) {
 
 function sanitizeCommandLabel({ cmdArgs = [], shellCommand = "" }) {
   if (shellCommand) {
-    const firstToken = shellCommand.trim().split(/\s+/)[0] || "shell";
-    const base = path.basename(firstToken.replace(/^["']|["']$/g, ""));
-    return `shell:${base} (redacted)`;
+    return "shell (redacted)";
   }
   if (cmdArgs.length === 0) return "(empty)";
   const base = path.basename(cmdArgs[0]);
@@ -246,7 +244,6 @@ function getPaths(stateDir) {
     config: path.join(stateDir, "config.json"),
     locksDir: path.join(stateDir, "locks"),
     txnLock: path.join(stateDir, "locks", ".txn.lock"),
-    txnReaperLock: path.join(stateDir, "locks", ".txn-reaper.lock"),
     claimsDir: path.join(stateDir, "claims"),
     handoffsDir: path.join(stateDir, "handoffs"),
     debatesLog: path.join(stateDir, "debates.jsonl"),
@@ -278,81 +275,121 @@ function loadConfig(stateDir) {
 // Transactional Meta-Lock (serializes claims, lock acquisition/release, debates)
 // ---------------------------------------------------------------------------
 
-function tryReapStaleTxnLock(paths, observedLeaseId, staleMs) {
-  const reaperId = crypto.randomUUID();
-  let reaperAcquired = false;
+// ---------------------------------------------------------------------------
+// Transactional Meta-Lock (populated-directory atomic lock — zero-TOCTOU reap)
+//
+// Invariants:
+// 1. A live `.txn.lock/` directory is installed atomically via `renameSync` from
+//    a pre-populated staging directory containing `lease-<UUID>.json`. Thus a
+//    valid lock directory is NEVER empty at any instant.
+// 2. `renameSync(stagingDir, .txn.lock)` fails atomically if `.txn.lock` already
+//    exists as a non-empty directory (POSIX: ENOTEMPTY/EEXIST; Windows: EPERM/EEXIST).
+// 3. Releasing or reaping lease L ONLY unlinks `.txn.lock/lease-<L>.json`, then
+//    calls `rmdirSync(.txn.lock)`. Because `unlinkSync` targets the unique UUID
+//    filename and `rmdirSync` atomically fails with ENOTEMPTY if any successor
+//    lease file is inside, a slow reaper or late owner can NEVER delete a
+//    successor's lock.
+// ---------------------------------------------------------------------------
+
+function txnLeaseFileName(leaseId) {
+  return `lease-${leaseId}.json`;
+}
+
+function inspectTxnLockDir(txnLockPath) {
+  let entries;
   try {
-    const fd = fs.openSync(paths.txnReaperLock, "wx");
-    try {
-      fs.writeFileSync(
-        fd,
-        JSON.stringify({ reaperId, pid: process.pid, createdAtMs: Date.now() }),
-        "utf8"
-      );
-    } finally {
-      fs.closeSync(fd);
-    }
-    reaperAcquired = true;
+    entries = fs.readdirSync(txnLockPath);
   } catch (err) {
-    if (err.code !== "EEXIST" && !isTransientWinFsError(err)) {
-      throw err;
-    }
-    // Check if an older reaper itself crashed
+    if (err && err.code === "ENOENT") return { exists: false };
+    return { exists: true, entries: [], error: err };
+  }
+  const leaseFiles = entries.filter(
+    (name) => name.startsWith("lease-") && name.endsWith(".json")
+  );
+  if (leaseFiles.length === 0) {
+    return { exists: true, empty: entries.length === 0, leaseId: null, leaseFile: null };
+  }
+  const leaseFile = leaseFiles[0];
+  const fullPath = path.join(txnLockPath, leaseFile);
+  const data = readJsonSafe(fullPath);
+  let createdAtMs =
+    data && typeof data.createdAtMs === "number" ? data.createdAtMs : null;
+  if (createdAtMs === null) {
     try {
-      const rStat = fs.statSync(paths.txnReaperLock);
-      const rData = readJsonSafe(paths.txnReaperLock);
-      const rCreated =
-        rData && typeof rData.createdAtMs === "number"
-          ? rData.createdAtMs
-          : rStat.mtimeMs;
-      if (Date.now() - rCreated > staleMs) {
-        try {
-          retryFs(() => fs.unlinkSync(paths.txnReaperLock));
-        } catch {
-          // ignore
-        }
-      }
+      createdAtMs = fs.statSync(fullPath).mtimeMs;
     } catch {
-      // ignore
+      return { exists: false };
     }
+  }
+  const leaseId =
+    data && typeof data.leaseId === "string"
+      ? data.leaseId
+      : leaseFile.slice("lease-".length, -".json".length);
+  return { exists: true, empty: false, leaseId, leaseFile, createdAtMs };
+}
+
+function tryReapStaleTxnLock(paths, observedLeaseId, staleMs) {
+  if (!observedLeaseId) {
+    // Only remove an already-empty abandoned directory; rmdirSync atomically fails
+    // with ENOTEMPTY if any live lease file is present.
+    try {
+      fs.rmdirSync(paths.txnLock);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  const targetLeasePath = path.join(
+    paths.txnLock,
+    txnLeaseFileName(observedLeaseId)
+  );
+  const data = readJsonSafe(targetLeasePath);
+  let createdAtMs =
+    data && typeof data.createdAtMs === "number" ? data.createdAtMs : null;
+  if (createdAtMs === null) {
+    try {
+      createdAtMs = fs.statSync(targetLeasePath).mtimeMs;
+    } catch {
+      return false;
+    }
+  }
+  if (Date.now() - createdAtMs <= staleMs) {
     return false;
   }
 
+  // Unlink ONLY the exact observed UUID lease file. If a successor replaced
+  // `.txn.lock` with a different lease UUID, this throws ENOENT and aborts.
   try {
-    // Re-read .txn.lock exclusively while holding .txn-reaper.lock to eliminate TOCTOU.
-    const stat = fs.statSync(paths.txnLock);
-    const current = readJsonSafe(paths.txnLock);
-    const currentLeaseId =
-      current && typeof current.leaseId === "string" ? current.leaseId : null;
-    const createdMs =
-      current && typeof current.createdAtMs === "number"
-        ? current.createdAtMs
-        : stat.mtimeMs;
-
-    // Abort immediately if a fresh successor already replaced .txn.lock
-    if (Date.now() - createdMs <= staleMs) {
-      return false;
-    }
-    if (observedLeaseId !== null && currentLeaseId !== observedLeaseId) {
-      return false;
-    }
-    if (observedLeaseId === null && currentLeaseId !== null) {
-      return false;
-    }
-    retryFs(() => fs.unlinkSync(paths.txnLock));
-    return true;
+    fs.unlinkSync(targetLeasePath);
   } catch {
     return false;
-  } finally {
-    if (reaperAcquired) {
-      try {
-        const rCur = readJsonSafe(paths.txnReaperLock);
-        if (rCur && rCur.reaperId === reaperId) {
-          retryFs(() => fs.unlinkSync(paths.txnReaperLock));
-        }
-      } catch {
-        // ignore
-      }
+  }
+
+  // Remove the directory ONLY if empty; if a successor already installed a new
+  // populated directory (POSIX), rmdirSync atomically fails with ENOTEMPTY.
+  try {
+    fs.rmdirSync(paths.txnLock);
+  } catch {
+    // ignore ENOTEMPTY / ENOENT
+  }
+  return true;
+}
+
+function releaseTxnLockDir(txnLockPath, leaseId) {
+  const leasePath = path.join(txnLockPath, txnLeaseFileName(leaseId));
+  let unlinked = false;
+  try {
+    retryFs(() => fs.unlinkSync(leasePath));
+    unlinked = true;
+  } catch {
+    // already reaped or missing; never touch another owner's directory
+  }
+  if (unlinked) {
+    try {
+      retryFs(() => fs.rmdirSync(txnLockPath));
+    } catch {
+      // ENOTEMPTY if successor already installed a new populated directory on POSIX
     }
   }
 }
@@ -362,48 +399,64 @@ function withTxnLock(stateDir, fn) {
   const cfg = loadConfig(stateDir);
   const staleMs = cfg.txnLockStaleMs || 15000;
   const leaseId = crypto.randomUUID();
+  const stagingDir = path.join(p.locksDir, `.txn.staging.${leaseId}`);
   const deadline = Date.now() + Math.max(staleMs * 2, 30000);
 
+  // Pre-populate staging directory with unique lease file BEFORE atomic rename
+  ensureDir(stagingDir);
+  fs.writeFileSync(
+    path.join(stagingDir, txnLeaseFileName(leaseId)),
+    JSON.stringify({ leaseId, pid: process.pid, createdAtMs: Date.now() }),
+    "utf8"
+  );
+
   let acquired = false;
-  while (Date.now() < deadline) {
-    try {
-      const fd = fs.openSync(p.txnLock, "wx");
+  try {
+    while (Date.now() < deadline) {
+      // Refresh createdAtMs in staging before attempting atomic acquire
+      fs.writeFileSync(
+        path.join(stagingDir, txnLeaseFileName(leaseId)),
+        JSON.stringify({ leaseId, pid: process.pid, createdAtMs: Date.now() }),
+        "utf8"
+      );
       try {
-        fs.writeFileSync(
-          fd,
-          JSON.stringify({ leaseId, pid: process.pid, createdAtMs: Date.now() }),
-          "utf8"
-        );
-      } finally {
-        fs.closeSync(fd);
-      }
-      acquired = true;
-      break;
-    } catch (err) {
-      if (err.code !== "EEXIST" && !isTransientWinFsError(err)) {
-        throw err;
-      }
-      // Check if existing txn lock is stale and reclaim via serialized reaper lock (TOCTOU-safe)
-      try {
-        const stat = fs.statSync(p.txnLock);
-        const existing = readJsonSafe(p.txnLock);
-        const observedLeaseId =
-          existing && typeof existing.leaseId === "string"
-            ? existing.leaseId
-            : null;
-        const createdMs =
-          existing && typeof existing.createdAtMs === "number"
-            ? existing.createdAtMs
-            : stat.mtimeMs;
-        if (Date.now() - createdMs > staleMs) {
-          tryReapStaleTxnLock(p, observedLeaseId, staleMs);
+        fs.renameSync(stagingDir, p.txnLock);
+        acquired = true;
+        break;
+      } catch (err) {
+        if (
+          err.code !== "EEXIST" &&
+          err.code !== "ENOTEMPTY" &&
+          !isTransientWinFsError(err)
+        ) {
+          throw err;
+        }
+        const info = inspectTxnLockDir(p.txnLock);
+        if (!info.exists) {
           continue;
         }
-      } catch {
-        // file disappeared between checks; retry immediately
-        continue;
+        if (info.empty) {
+          tryReapStaleTxnLock(p, null, staleMs);
+          continue;
+        }
+        if (
+          info.leaseId &&
+          typeof info.createdAtMs === "number" &&
+          Date.now() - info.createdAtMs > staleMs
+        ) {
+          tryReapStaleTxnLock(p, info.leaseId, staleMs);
+          continue;
+        }
+        sleepSync(12 + Math.floor(Math.random() * 25));
       }
-      sleepSync(12 + Math.floor(Math.random() * 25));
+    }
+  } finally {
+    if (!acquired) {
+      try {
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
     }
   }
 
@@ -417,15 +470,7 @@ function withTxnLock(stateDir, fn) {
   try {
     return fn(p, cfg);
   } finally {
-    // Only remove .txn.lock if it still belongs to our leaseId
-    try {
-      const current = readJsonSafe(p.txnLock);
-      if (current && current.leaseId === leaseId) {
-        retryFs(() => fs.unlinkSync(p.txnLock));
-      }
-    } catch {
-      // ignore if already gone
-    }
+    releaseTxnLockDir(p.txnLock, leaseId);
   }
 }
 
@@ -2207,7 +2252,9 @@ export {
   sanitizeCommandLabel,
   normalizeClaimPath,
   pathsOverlap,
+  txnLeaseFileName,
   tryReapStaleTxnLock,
+  releaseTxnLockDir,
   withTxnLock,
   tryAcquireHeavySlot,
   heartbeatHeavySlot,

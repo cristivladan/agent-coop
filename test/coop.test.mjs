@@ -11,7 +11,9 @@ import {
   pathsOverlap,
   resolveStateDir,
   sanitizeCommandLabel,
+  txnLeaseFileName,
   tryReapStaleTxnLock,
+  releaseTxnLockDir,
   tryAcquireHeavySlot,
   heartbeatHeavySlot,
   releaseHeavySlot,
@@ -1028,45 +1030,61 @@ test("claims persist model/role metadata and dead-end cache shares failed approa
 // 9. Regression tests for Codex pre-publish review findings (P0 & P1)
 // ---------------------------------------------------------------------------
 
-test("regression: .txn.lock reaper prevents TOCTOU deletion of a successor lock", () => {
+test("regression: populated-directory .txn.lock prevents TOCTOU deletion of a successor lock", () => {
   const tmp = makeTempDir("txn-reap");
   const stateDir = path.join(tmp, "state");
   try {
     assert.equal(runCoop(["init", "--state-dir", stateDir]).status, 0);
     const paths = {
       txnLock: path.join(stateDir, "locks", ".txn.lock"),
-      txnReaperLock: path.join(stateDir, "locks", ".txn-reaper.lock"),
     };
 
-    // Successor holds a brand-new .txn.lock while a slow competitor still holds observedLeaseId="stale-lease-1"
-    fs.writeFileSync(
+    // Simulate successor installing a populated .txn.lock/ with lease-new-2.json
+    // right before a slow reaper (which had observed stale lease-old-1) attempts to reap.
+    fs.mkdirSync(paths.txnLock);
+    const successorLeaseFile = path.join(
       paths.txnLock,
+      txnLeaseFileName("fresh-successor-lease-2")
+    );
+    fs.writeFileSync(
+      successorLeaseFile,
       JSON.stringify({
         leaseId: "fresh-successor-lease-2",
         pid: process.pid,
         createdAtMs: Date.now(),
       })
     );
-    assert.equal(tryReapStaleTxnLock(paths, "stale-lease-1", 15000), false);
-    assert.equal(fs.existsSync(paths.txnLock), true);
-    assert.equal(fs.existsSync(paths.txnReaperLock), false);
 
-    // Even if timestamps appear old, leaseId mismatch MUST still abort reap
+    // Slow reaper targeting old-1 MUST fail and leave successor intact
+    assert.equal(tryReapStaleTxnLock(paths, "stale-lease-1", 15000), false);
+    assert.equal(fs.existsSync(successorLeaseFile), true);
+
+    // Late release by former owner old-1 MUST NOT touch successor directory
+    releaseTxnLockDir(paths.txnLock, "stale-lease-1");
+    assert.equal(fs.existsSync(successorLeaseFile), true);
+
+    // Empty-dir reaper call against non-empty successor directory MUST fail (ENOTEMPTY)
+    assert.equal(tryReapStaleTxnLock(paths, null, 15000), false);
+    assert.equal(fs.existsSync(successorLeaseFile), true);
+
+    // Even if successor's timestamp looks old, reaping with wrong leaseId MUST abort
     fs.writeFileSync(
-      paths.txnLock,
+      successorLeaseFile,
       JSON.stringify({
-        leaseId: "different-lease-3",
+        leaseId: "fresh-successor-lease-2",
         pid: process.pid,
         createdAtMs: Date.now() - 60_000,
       })
     );
     assert.equal(tryReapStaleTxnLock(paths, "stale-lease-1", 15000), false);
-    assert.equal(fs.existsSync(paths.txnLock), true);
+    assert.equal(fs.existsSync(successorLeaseFile), true);
 
-    // Exact observedLeaseId match AND stale -> reaped cleanly
-    assert.equal(tryReapStaleTxnLock(paths, "different-lease-3", 15000), true);
+    // Exact observed leaseId match AND stale -> reaped cleanly
+    assert.equal(
+      tryReapStaleTxnLock(paths, "fresh-successor-lease-2", 15000),
+      true
+    );
     assert.equal(fs.existsSync(paths.txnLock), false);
-    assert.equal(fs.existsSync(paths.txnReaperLock), false);
   } finally {
     rmSafe(tmp);
   }
@@ -1246,15 +1264,38 @@ test("regression: resolveStateDir fails loudly on broken git repo, redacts secre
       path.join(nonGitDir, ".agent-coop")
     );
 
-    // 2. Command arguments with secrets MUST NOT appear in events.jsonl
+    // 2. Command arguments and --shell commands (including inline KEY=VALUE) MUST be fully redacted
     const stateDir = path.join(tmp, "state");
     assert.equal(runCoop(["init", "--state-dir", stateDir]).status, 0);
     assert.equal(
       sanitizeCommandLabel({
+        shellCommand: "TOKEN=demo npm test",
+      }),
+      "shell (redacted)"
+    );
+    assert.equal(
+      sanitizeCommandLabel({
         shellCommand: "curl -H 'Authorization: Bearer sk-top-secret' https://x.test",
       }),
-      "shell:curl (redacted)"
+      "shell (redacted)"
     );
+
+    const shellCmdWithSecret =
+      process.platform === "win32"
+        ? "set API_TOKEN=super_secret_shell_val && echo ok"
+        : "API_TOKEN=super_secret_shell_val echo ok";
+    const runShellSecret = runCoop([
+      "run",
+      "--state-dir",
+      stateDir,
+      "--agent",
+      "sec-agent",
+      "--slot",
+      "heavy",
+      "--shell",
+      shellCmdWithSecret,
+    ]);
+    assert.equal(runShellSecret.status, 0, runShellSecret.stderr);
 
     const runSecret = runCoop([
       "run",
@@ -1274,6 +1315,9 @@ test("regression: resolveStateDir fails loudly on broken git repo, redacts secre
     assert.equal(runSecret.status, 0, runSecret.stderr);
     const eventsRaw = fs.readFileSync(path.join(stateDir, "events.jsonl"), "utf8");
     assert.equal(eventsRaw.includes("ghp_TOP_SECRET_TOKEN_98765"), false);
+    assert.equal(eventsRaw.includes("super_secret_shell_val"), false);
+    assert.equal(eventsRaw.includes("API_TOKEN"), false);
+    assert.match(eventsRaw, /"command":"shell \(redacted\)"/);
     assert.match(eventsRaw, /node(?:\.exe)? \(4 args\)/i);
 
     // 3. deadend list MUST flag staleSha=true once HEAD advances

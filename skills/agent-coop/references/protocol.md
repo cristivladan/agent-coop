@@ -17,7 +17,7 @@ Using `<git-common-dir>/agent-coop/` guarantees that all `git worktree` checkout
 <state-dir>/
 ├── config.json          # Tuning parameters (slots, TTLs, maxDebateRounds)
 ├── locks/
-│   ├── .txn.lock        # Short-lived atomic meta-lock (O_CREAT|O_EXCL)
+│   ├── .txn.lock/       # Short-lived atomic populated-dir meta-lock (lease-<UUID>.json)
 │   └── heavy-slot-1.lock # Lease-protected heavy resource slot
 ├── claims/
 │   └── <agent>.json     # Active normalized repo-relative paths + branch + expiry
@@ -30,8 +30,8 @@ Using `<git-common-dir>/agent-coop/` guarantees that all `git worktree` checkout
 
 ## 3. Concurrency & Crash-Recovery Guarantees
 
-- **Transactional Meta-Lock (`.txn.lock` + `.txn-reaper.lock`):** Acquired with `fs.openSync(path, "wx")` only for millisecond-scale JSON metadata updates (never held while running user commands). Stale `.txn.lock` recovery is serialized through `.txn-reaper.lock`, which re-verifies the observed `leaseId` and staleness before unlinking so a slow competitor can never delete a successor's fresh lock.
-- **Sanitized Command Logging:** `coop run` records only the executable basename and argument count (or `shell:<exe> (redacted)`) in lock files and `events.jsonl` so CLI flags containing tokens or passwords are never persisted to disk.
+- **Transactional Meta-Lock (`.txn.lock/lease-<UUID>.json`):** Installed atomically by pre-populating a staging directory with `lease-<UUID>.json` and calling `renameSync` into `.txn.lock` (so a live lock directory is never empty). Both normal release and stale recovery only unlink the exact `lease-<UUID>.json` filename and then call `rmdirSync` (which the kernel atomically rejects with `ENOTEMPTY` if a successor's lease file exists), eliminating TOCTOU deletion of a successor's lock.
+- **Sanitized Command Logging:** `coop run` records only the executable basename and argument count (or `shell (redacted)` for `--shell` invocations) in lock files and `events.jsonl` so CLI flags, inline `KEY=VALUE` env assignments, and tokens are never persisted to disk.
 - **Lease-Protected Slot Locks (`heavy-slot-N.lock`):** Every acquisition mints a random UUID `leaseId` and runs a background heartbeat (`ttlSec / 3`).
   - Stale takeover compares `Date.now() - heartbeatAtMs > ttlSec * 1000` inside `.txn.lock`.
   - Release verifies `current.leaseId === myLeaseId` inside `.txn.lock`. A stalled former owner waking up late **cannot** delete a successor's lock, and Windows PID reuse cannot misidentify ownership.
