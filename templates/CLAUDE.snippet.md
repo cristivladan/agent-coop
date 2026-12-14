@@ -1,6 +1,6 @@
 ## Multi-LLM Collaboration (`agent-coop`)
 
-When coordinating with another coding agent (Antigravity/Gemini, Codex/ChatGPT, or another Claude Code instance) on this repository:
+When coordinating with another coding agent (Antigravity/Gemini, Codex/ChatGPT, Grok/xAI, or another Claude Code instance) on this repository:
 
 - Read and follow `.claude/skills/agent-coop/SKILL.md` (or `.agents/skills/agent-coop/SKILL.md`).
 - Work inside a dedicated `git worktree`; shared coordination state lives in `<git-common-dir>/agent-coop/`.

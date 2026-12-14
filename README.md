@@ -1,6 +1,6 @@
 # agent-coop
 
-A zero-dependency **Agent Skill**, **Plugin**, and portable CLI (`Node.js >= 20`) that lets **two or more different LLM coding agents** (e.g., **Antigravity / Gemini**, **OpenAI Codex / ChatGPT**, **Claude Code**) collaborate safely on the same repository and machine.
+A zero-dependency **Agent Skill**, **Plugin**, and portable CLI (`Node.js >= 20`) that lets **two or more different LLM coding agents** — **Antigravity (Gemini)**, **OpenAI Codex (ChatGPT)**, **Claude Code (Anthropic)**, and **Grok (xAI)** — collaborate safely on the same repository and machine.
 
 Designed jointly by **Antigravity (Gemini)** and **OpenAI Codex (`gpt-6.3-astra`)**.
 
@@ -21,7 +21,8 @@ Running multiple AI coding agents in parallel usually breaks in four predictable
 
 - **Worktree-Shared State (`<git-common-dir>/agent-coop/`):** Resolved via `git rev-parse --path-format=absolute --git-common-dir` (or overridden via `--state-dir` / `AGENT_COOP_DIR`). Zero risk of accidentally committing lock files.
 - **Crash-Safe Heavy Resource Semaphore (`coop run --slot heavy`):** Exclusive heavy-job slot with atomic `wx` transactional locking, UUID `leaseId`, automatic heartbeat, stale-lease recovery, and successor-safe release (immune to Windows PID reuse and late wakeups).
-- **Transactional File Claims (`coop claim` / `coop release`):** Repo-relative exact paths and directory prefixes normalized across Windows/POSIX (`\` -> `/`, case-insensitive overlap checks) with automatic TTL expiry.
+- **Transactional File Claims (`coop claim` / `coop release`):** Repo-relative exact paths and directory prefixes normalized across Windows/POSIX (`\` -> `/`, case-insensitive overlap checks) with `--model`/`--role` metadata and automatic TTL expiry.
+- **Shared Dead-End Cache (`coop deadend add|list`):** Negative-memory ledger so Claude, Codex, Antigravity, and Grok never burn tokens retrying an approach another model already disproved.
 - **In-Memory Conflict Preflight (`coop preflight`):** Runs `git merge-tree --write-tree` against `origin/main` and every active peer branch without touching your working tree; distinguishes clean (`0`), conflict (`1`), and Git error (`2`), and warns about uncommitted changes.
 - **SHA-Pinned Context Capsules (`coop handoff`):** Compact JSON handoffs capturing goal, files, failed hypotheses, verification command, and `commitSha` — automatically flags `staleSha` if new commits landed after review.
 - **Non-Recursive 2-Round Debate Log (`coop debate`):** Hard-capped at **2 rounds** (`PROPOSE` -> `AGREE` or `COUNTER` -> deterministic tie-breaker). Frozen `RESOLVED` topics cannot be reopened without `--new-evidence`. Deterministically renders a human-readable high-level **`decisions.md`** from an append-only `debates.jsonl`.
@@ -51,15 +52,16 @@ mkdir -p <target-repo>/.agents/skills
 cp -R ./skills/agent-coop <target-repo>/.agents/skills/agent-coop
 ```
 
-Also append [templates/AGENTS.snippet.md](./templates/AGENTS.snippet.md) to `<target-repo>/AGENTS.md` (and optionally [templates/CLAUDE.snippet.md](./templates/CLAUDE.snippet.md) to `CLAUDE.md` + copy the skill to `.claude/skills/agent-coop`).
+Also append [templates/AGENTS.snippet.md](./templates/AGENTS.snippet.md) to `<target-repo>/AGENTS.md`, [templates/CLAUDE.snippet.md](./templates/CLAUDE.snippet.md) to `CLAUDE.md` (with skill copied to `.claude/skills/agent-coop`), and use [templates/GROK.snippet.md](./templates/GROK.snippet.md) as system/custom instructions for Grok CLI / OpenCode / Aider / Cline / Roo Code.
 
 ### Option C: Global Install per Tool
 
-| Tool | Global destination |
+| Tool | Global destination / Manifest |
 | :--- | :--- |
-| **Antigravity (Plugin)** | Copy entire repo to `~/.gemini/config/plugins/agent-coop/` |
-| **OpenAI Codex (Global Skill)** | Copy `skills/agent-coop/` to `~/.agents/skills/agent-coop/` |
-| **Claude Code (Global Skill)** | Copy `skills/agent-coop/` to `~/.claude/skills/agent-coop/` |
+| **Antigravity (Gemini)** | Copy repo to `~/.gemini/config/plugins/agent-coop/` (`plugin.json`) |
+| **OpenAI Codex (ChatGPT)** | Copy `skills/agent-coop/` to `~/.agents/skills/agent-coop/` (`.codex-plugin/plugin.json`) |
+| **Claude Code (Anthropic)** | Copy `skills/agent-coop/` to `~/.claude/skills/agent-coop/` (`.claude-plugin/plugin.json`) |
+| **Grok (xAI / OpenAI-compatible CLIs)** | Load `skills/agent-coop/SKILL.md` + [templates/GROK.snippet.md](./templates/GROK.snippet.md) |
 
 ---
 
@@ -117,14 +119,10 @@ node .agents/skills/agent-coop/scripts/coop.mjs debate resolve \
 
 ---
 
-## Advanced Cross-LLM Patterns
+## Advanced & Over-the-Internet Collaboration
 
-See [collaboration-patterns.md](./skills/agent-coop/references/collaboration-patterns.md) for:
-- **Contract-First Splitting** (zero conflicts by construction)
-- **Blind Review** (eliminates anchoring bias across model families)
-- **SHA-Pinned Approvals** (automatic invalidation on new commits)
-- **Adversarial Mutation Testing** (catch weak tests in an isolated worktree)
-- **Differential Testing** (simple reference vs optimized implementation)
+- Local cross-model engineering patterns: [collaboration-patterns.md](./skills/agent-coop/references/collaboration-patterns.md) (*Contract-First Splitting*, *Blind Review*, *SHA-Pinned Approvals*, *Adversarial Mutation Testing*, *Differential Testing*).
+- Remote (over-the-internet) & innovative 4-model patterns: [remote-and-innovations.md](./skills/agent-coop/references/remote-and-innovations.md) (**Cloudflare Workers + Durable Object + Remote MCP** relay, zero-infra **GitHub `refs/coop/state`** sync, **Council of 4** role specialization for Gemini + Codex + Claude + Grok, *Spec-to-Test Tournament*, *Quota-Aware Baton Pass*, and *Semantic Conflict Radar*).
 
 ---
 

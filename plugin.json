@@ -2,7 +2,7 @@
   "name": "agent-coop",
   "displayName": "Agent Coop",
   "version": "1.0.0",
-  "description": "Coordinate multiple LLM coding agents (Antigravity, Codex/ChatGPT, Claude Code) on one machine: serialized CPU/RAM slots, worktree-shared file claims, Git conflict preflight, Context Capsules, and non-recursive 2-round decision logs.",
+  "description": "Coordinate multiple LLM coding agents (Antigravity/Gemini, OpenAI Codex/ChatGPT, Claude Code, and Grok/xAI) on one machine or across worktrees: serialized CPU/RAM slots, file claims, dead-end cache, Git conflict preflight, SHA-pinned Context Capsules, and non-recursive 2-round decision logs.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Initialize agent-coop for parallel multi-LLM work in this repository",

@@ -901,3 +901,123 @@ test("debate enforces max 2 rounds, frozen topics, deterministic tie-breaker, an
     rmSafe(tmp);
   }
 });
+
+// ---------------------------------------------------------------------------
+// 8. Multi-model metadata (--model/--role) and Shared Dead-End Cache
+// ---------------------------------------------------------------------------
+
+test("claims persist model/role metadata and dead-end cache shares failed approaches across Claude and Grok", () => {
+  const tmp = makeTempDir("deadends");
+  const stateDir = path.join(tmp, "state");
+  try {
+    assert.equal(runCoop(["init", "--state-dir", stateDir]).status, 0);
+
+    // Claude and Grok claim disjoint modules with explicit model/role tags
+    const claudeClaim = runCoop([
+      "claim",
+      "--state-dir",
+      stateDir,
+      "--agent",
+      "claude",
+      "--model",
+      "claude-sonnet-4",
+      "--role",
+      "reviewer",
+      "--branch",
+      "review/security",
+      "--files",
+      "src/security",
+      "--json",
+    ]);
+    assert.equal(claudeClaim.status, 0, claudeClaim.stderr);
+    const claudeJson = JSON.parse(claudeClaim.stdout);
+    assert.equal(claudeJson.record.model, "claude-sonnet-4");
+    assert.equal(claudeJson.record.role, "reviewer");
+
+    const grokClaim = runCoop([
+      "claim",
+      "--state-dir",
+      stateDir,
+      "--agent",
+      "grok",
+      "--model",
+      "grok-4",
+      "--role",
+      "red-team",
+      "--branch",
+      "audit/fuzz",
+      "--files",
+      "test/fuzz",
+      "--json",
+    ]);
+    assert.equal(grokClaim.status, 0, grokClaim.stderr);
+
+    // Grok logs a dead-end in auth/jwt; Claude logs one in billing
+    const d1 = runCoop([
+      "deadend",
+      "add",
+      "--state-dir",
+      stateDir,
+      "--agent",
+      "grok",
+      "--model",
+      "grok-4",
+      "--area",
+      "auth/jwt",
+      "--tried",
+      "Stateless refresh without DB lookup",
+      "--error",
+      "Fails instant revocation test",
+      "--json",
+    ]);
+    assert.equal(d1.status, 0, d1.stderr);
+
+    const d2 = runCoop([
+      "deadend",
+      "add",
+      "--state-dir",
+      stateDir,
+      "--agent",
+      "claude",
+      "--model",
+      "claude-sonnet-4",
+      "--area",
+      "billing/stripe",
+      "--tried",
+      "Idempotency key without request hash",
+      "--error",
+      "Rejected on payload retry mismatch",
+      "--json",
+    ]);
+    assert.equal(d2.status, 0, d2.stderr);
+
+    // Area-filtered query returns only auth/jwt dead-end
+    const authList = JSON.parse(
+      runCoop([
+        "deadend",
+        "list",
+        "--state-dir",
+        stateDir,
+        "--area",
+        "auth",
+        "--json",
+      ]).stdout
+    );
+    assert.equal(authList.deadEnds.length, 1);
+    assert.equal(authList.deadEnds[0].agent, "grok");
+    assert.equal(authList.deadEnds[0].model, "grok-4");
+
+    // Status exposes deadEndCount and model/role metadata
+    const statusJson = JSON.parse(
+      runCoop(["status", "--state-dir", stateDir, "--json"]).stdout
+    );
+    assert.equal(statusJson.deadEndCount, 2);
+    assert.ok(
+      statusJson.claims.some(
+        (c) => c.agent === "grok" && c.model === "grok-4" && c.role === "red-team"
+      )
+    );
+  } finally {
+    rmSafe(tmp);
+  }
+});

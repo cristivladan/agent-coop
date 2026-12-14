@@ -1,6 +1,6 @@
 ## Multi-LLM Collaboration (`agent-coop`)
 
-If `<git-common-dir>/agent-coop/` exists (or another agent such as Antigravity/Gemini, Codex/ChatGPT, or Claude Code is active on this repo):
+If `<git-common-dir>/agent-coop/` exists (or another agent such as Antigravity/Gemini, Codex/ChatGPT, Claude Code, or Grok/xAI is active on this repo):
 
 - Follow the `agent-coop` skill (`.agents/skills/agent-coop/SKILL.md`).
 - Use an isolated `git worktree` per agent — never share a working checkout.

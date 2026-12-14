@@ -1,7 +1,7 @@
 {
   "name": "agent-coop",
   "version": "1.0.0",
-  "description": "Local multi-LLM coordination skill and zero-dependency CLI for Antigravity, OpenAI Codex/ChatGPT, and Claude Code.",
+  "description": "Local multi-LLM coordination skill and zero-dependency CLI for Antigravity (Gemini), OpenAI Codex/ChatGPT, Claude Code, and Grok (xAI).",
   "type": "module",
   "license": "MIT",
   "engines": {
@@ -19,6 +19,8 @@
     "antigravity",
     "codex",
     "claude-code",
+    "grok",
+    "xai",
     "git-worktree",
     "coordination"
   ]

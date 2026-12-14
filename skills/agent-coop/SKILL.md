@@ -2,10 +2,10 @@
 name: agent-coop
 description: >-
   Coordinate two or more LLM coding agents (such as Antigravity/Gemini, OpenAI Codex/ChatGPT,
-  and Claude Code) sharing the same local repository or machine. Use this skill whenever working
-  in parallel with another agent/model, when `<git-common-dir>/agent-coop/` exists, or when
-  asked to prevent CPU/RAM contention, avoid PR merge conflicts, perform cross-model reviews,
-  or record non-recursive high-level decisions between agents.
+  Claude Code, and Grok/xAI) sharing the same local repository or machine. Use this skill whenever
+  working in parallel with another agent/model, when `<git-common-dir>/agent-coop/` exists, or when
+  asked to prevent CPU/RAM contention, avoid PR merge conflicts, share failed dead ends, perform
+  cross-model reviews, or record non-recursive high-level decisions between agents.
 ---
 
 # Agent Coop — Cross-LLM Local Coordination
@@ -49,10 +49,13 @@ script path accordingly.)*
 ```bash
 node skills/agent-coop/scripts/coop.mjs claim \
   --agent antigravity \
+  --model gemini-4 \
+  --role architect \
   --branch feat/auth-cookies \
   --files "src/auth,test/auth"
 ```
 - Use exact file paths or directory prefixes (no arbitrary glob intersections).
+- Optional `--model` and `--role` (`architect`, `builder`, `reviewer`, `red-team`) identify which LLM family owns the scope.
 - Release when done or merged:
 ```bash
 node skills/agent-coop/scripts/coop.mjs release --agent antigravity
@@ -88,7 +91,18 @@ node skills/agent-coop/scripts/coop.mjs handoff write \
 ```
 The peer reads it with `handoff read --id pr42-review`, which flags `staleSha` if `HEAD` changed.
 
-### 6. Non-Recursive Debate & High-Level `decisions.md`
+### 6. Shared Dead-End Cache (Avoid Repeating Peer Failures)
+Check proven dead ends before debugging a tricky area, and log your own failed attempts:
+```bash
+node skills/agent-coop/scripts/coop.mjs deadend list --area "auth"
+node skills/agent-coop/scripts/coop.mjs deadend add \
+  --agent grok --model grok-4 \
+  --area "auth/jwt" \
+  --tried "Stateless refresh without DB lookup" \
+  --error "Fails instant revocation integration test"
+```
+
+### 7. Non-Recursive Debate & High-Level `decisions.md`
 Only open a debate for substantive disagreements (never formatting or style):
 ```bash
 # Round 1: Propose
@@ -127,3 +141,5 @@ Once `RESOLVED`, a topic is frozen and cannot be reopened without `--new-evidenc
 - Exact JSON/JSONL schemas, exit codes, and crash recovery: [protocol.md](./references/protocol.md)
 - Advanced cross-LLM patterns (Blind Review, SHA-pinned Review, Mutation Testing, Differential Testing):
   [collaboration-patterns.md](./references/collaboration-patterns.md)
+- Over-the-internet coordination (Cloudflare Durable Objects + Remote MCP / GitHub Relay) & Council of 4 patterns:
+  [remote-and-innovations.md](./references/remote-and-innovations.md)

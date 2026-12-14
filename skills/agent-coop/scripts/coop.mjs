@@ -224,6 +224,7 @@ function getPaths(stateDir) {
     claimsDir: path.join(stateDir, "claims"),
     handoffsDir: path.join(stateDir, "handoffs"),
     debatesLog: path.join(stateDir, "debates.jsonl"),
+    deadEndsLog: path.join(stateDir, "dead-ends.jsonl"),
     eventsLog: path.join(stateDir, "events.jsonl"),
     decisionsMd: path.join(stateDir, "decisions.md"),
   };
@@ -991,6 +992,7 @@ function cmdStatus(flags) {
   const debates = Array.from(
     replayDebates(readJsonLines(paths.debatesLog)).values()
   );
+  const deadEnds = readJsonLines(paths.deadEndsLog);
 
   const summary = {
     initialized: true,
@@ -999,6 +1001,7 @@ function cmdStatus(flags) {
     slots,
     claims: activeClaims.map((c) => c.claim),
     expiredClaimCount: expiredClaims.length,
+    deadEndCount: deadEnds.length,
     debates: debates.map((d) => ({
       topicId: d.topicId,
       revision: d.revision,
@@ -1030,11 +1033,17 @@ function cmdStatus(flags) {
     lines.push("  (none)");
   } else {
     for (const { claim } of activeClaims) {
-      lines.push(
-        `  ${claim.agent} [branch=${claim.branch || "-"}]: ${claim.paths.join(", ")}`
-      );
+      const meta = [
+        claim.model ? `model=${claim.model}` : null,
+        claim.role ? `role=${claim.role}` : null,
+        `branch=${claim.branch || "-"}`,
+      ]
+        .filter(Boolean)
+        .join(", ");
+      lines.push(`  ${claim.agent} [${meta}]: ${claim.paths.join(", ")}`);
     }
   }
+  lines.push(`Dead-ends logged: ${deadEnds.length}`);
   lines.push(`Debates (${debates.length}):`);
   if (debates.length === 0) {
     lines.push("  (none)");
@@ -1066,6 +1075,8 @@ function cmdClaim(flags) {
   const normalizedPaths = Array.from(new Set(rawPaths.map(normalizeClaimPath)));
   const branch = getStringFlag(flags, "branch", "") || null;
   const pr = getStringFlag(flags, "pr", "") || null;
+  const model = getStringFlag(flags, "model", "") || null;
+  const role = getStringFlag(flags, "role", "") || null;
   const force = Boolean(flags.force);
   const ttlOverride = flags.ttl
     ? parsePositiveNumber(getStringFlag(flags, "ttl"), "--ttl")
@@ -1110,6 +1121,8 @@ function cmdClaim(flags) {
     const ttlSec = ttlOverride || cfg.claimTtlSec || DEFAULT_CONFIG.claimTtlSec;
     const record = {
       agent,
+      model,
+      role,
       branch,
       pr,
       paths: normalizedPaths,
@@ -1617,6 +1630,89 @@ function cmdHandoff(subcmd, flags) {
   );
 }
 
+function cmdDeadend(subcmd, flags) {
+  const cwd = getStringFlag(flags, "cwd")
+    ? path.resolve(getStringFlag(flags, "cwd"))
+    : process.cwd();
+  const stateDir = resolveStateDir({
+    stateDir: getStringFlag(flags, "state-dir"),
+    cwd,
+  });
+  const asJson = Boolean(flags.json);
+
+  if (subcmd === "add") {
+    const agent = sanitizeId(getStringFlag(flags, "agent"), "--agent");
+    const model = getStringFlag(flags, "model", "") || null;
+    const area = getStringFlag(flags, "area", "");
+    const tried = getStringFlag(flags, "tried", "");
+    const error = getStringFlag(flags, "error", "");
+    if (!area || !tried || !error) {
+      throw new CliError(
+        "deadend add requires --agent, --area, --tried, and --error.",
+        64
+      );
+    }
+    const headRes = runGit(["rev-parse", "HEAD"], cwd);
+    const commitSha =
+      getStringFlag(flags, "sha") ||
+      (headRes.status === 0 ? headRes.stdout : null);
+
+    const entry = withTxnLock(stateDir, (paths) => {
+      const rec = {
+        schemaVersion: 1,
+        id: crypto.randomUUID().slice(0, 8),
+        ts: nowIso(),
+        agent,
+        model,
+        area: area.trim(),
+        tried: tried.trim(),
+        error: error.trim(),
+        commitSha,
+      };
+      appendJsonLine(paths.deadEndsLog, rec);
+      logEvent(paths, "deadend_logged", {
+        id: rec.id,
+        agent,
+        model,
+        area: rec.area,
+      });
+      return rec;
+    });
+
+    emit(entry, asJson, [
+      `Logged dead-end [${entry.id}] by ${entry.agent}${entry.model ? ` (${entry.model})` : ""} on "${entry.area}"`,
+      `  tried: ${entry.tried}`,
+      `  error: ${entry.error}`,
+    ]);
+    return;
+  }
+
+  if (subcmd === "list" || !subcmd) {
+    const paths = getPaths(stateDir);
+    const areaFilter = (getStringFlag(flags, "area", "") || "").toLowerCase();
+    const all = readJsonLines(paths.deadEndsLog);
+    const filtered = areaFilter
+      ? all.filter((e) => (e.area || "").toLowerCase().includes(areaFilter))
+      : all;
+    emit(
+      { deadEnds: filtered },
+      asJson,
+      filtered.length === 0
+        ? ["No matching dead-ends recorded."]
+        : filtered.map(
+            (e) =>
+              `  [${e.id}] ${e.area} (${e.agent}${e.model ? `/${e.model}` : ""}): tried "${e.tried}" -> ${e.error}`
+          )
+    );
+    return;
+  }
+
+  throw new CliError(
+    `Unknown deadend subcommand "${subcmd}". Use: add, list.`,
+    64
+  );
+}
+
 function cmdDebate(subcmd, flags) {
   const stateDir = resolveStateDir({
     stateDir: getStringFlag(flags, "state-dir"),
@@ -1921,6 +2017,7 @@ Commands:
   run        Run a command under the heavy-slot lock (-- <cmd> [args...] or --shell "<cmd>")
   preflight  Run git merge-tree conflict checks against target and peer branches
   handoff    Write/read/list versioned Context Capsules (SHA-pinned)
+  deadend    Log/query shared negative memory (add|list) so peers skip proven dead ends
   debate     Anti-recursive 2-round debate log -> decisions.md (open|reply|resolve|timeout|render)
 
 Global options:
@@ -1964,6 +2061,9 @@ async function main() {
       break;
     case "handoff":
       cmdHandoff(positional[1], flags);
+      break;
+    case "deadend":
+      cmdDeadend(positional[1], flags);
       break;
     case "debate":
       cmdDebate(positional[1], flags);
