@@ -4,5 +4,6 @@
   "description": "Plan shared coding work, coordinate build queues, resolve scope conflicts and review a combined change. This edition provides instructions only.",
   "author": {
     "name": "cristivladan"
-  }
+  },
+  "icon": "./.claude-plugin/icon.png"
 }
