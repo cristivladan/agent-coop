@@ -1363,3 +1363,180 @@ test("regression: resolveStateDir fails loudly on broken git repo, redacts secre
     rmSafe(tmp);
   }
 });
+
+// ---------------------------------------------------------------------------
+// 10. SHA-pinned peer review gate (coop review record|check|list)
+// ---------------------------------------------------------------------------
+
+test("coop review gate enforces author identity, blocks self-approval, tracks per-reviewer verdicts, and invalidates on new commit", () => {
+  const tmp = makeTempDir("review-gate");
+  const repo = path.join(tmp, "repo");
+  try {
+    fs.mkdirSync(repo, { recursive: true });
+    git(["init", "-b", "feat/review-test"], repo);
+    fs.writeFileSync(path.join(repo, "app.js"), "export const x = 1;\n");
+    git(["add", "app.js"], repo);
+    git(["commit", "-m", "v1"], repo);
+    const sha1 = git(["rev-parse", "HEAD"], repo);
+    const shortSha1 = sha1.slice(0, 7);
+
+    assert.equal(runCoop(["init"], { cwd: repo }).status, 0);
+
+    // 1. Omitting --author without an active branch claim MUST fail loudly (exit 64)
+    const noAuthor = runCoop(["review", "check", "--json"], { cwd: repo });
+    assert.equal(noAuthor.status, 64);
+
+    // 2. Claim branch unambiguously -> author inferred as antigravity; missing review -> exit 5 (REVIEW_REQUIRED)
+    assert.equal(
+      runCoop(
+        [
+          "claim",
+          "--agent",
+          "antigravity",
+          "--branch",
+          "feat/review-test",
+          "--files",
+          "app.js",
+        ],
+        { cwd: repo }
+      ).status,
+      0
+    );
+    const reqCheck = runCoop(["review", "check", "--json"], { cwd: repo });
+    assert.equal(reqCheck.status, 5);
+    assert.equal(JSON.parse(reqCheck.stdout).status, "REVIEW_REQUIRED");
+
+    // 3. Self-approval (including case-insensitive match) MUST fail with exit 4
+    const selfRev = runCoop(
+      [
+        "review",
+        "record",
+        "--agent",
+        "Antigravity",
+        "--verdict",
+        "approve",
+        "--summary",
+        "Looks great to me",
+      ],
+      { cwd: repo }
+    );
+    assert.equal(selfRev.status, 4);
+    assert.match(selfRev.stderr, /SELF_REVIEW_FORBIDDEN/);
+
+    // 4. Codex requests changes (using short SHA -> resolves to full 40-char SHA) -> exit 5 (CHANGES_REQUESTED)
+    const rc = runCoop(
+      [
+        "review",
+        "record",
+        "--agent",
+        "codex",
+        "--model",
+        "gpt-6.3",
+        "--sha",
+        shortSha1,
+        "--verdict",
+        "request-changes",
+        "--summary",
+        "Fix edge case before shipping",
+        "--json",
+      ],
+      { cwd: repo }
+    );
+    assert.equal(rc.status, 0, rc.stderr);
+    assert.equal(JSON.parse(rc.stdout).commitSha, sha1);
+
+    const blockedCheck = runCoop(["review", "check", "--json"], { cwd: repo });
+    assert.equal(blockedCheck.status, 5);
+    assert.equal(JSON.parse(blockedCheck.stdout).status, "CHANGES_REQUESTED");
+
+    // 5. Claude approves, but Codex's unresolved request-changes STILL blocks gate (exit 5)!
+    assert.equal(
+      runCoop(
+        [
+          "review",
+          "record",
+          "--agent",
+          "claude",
+          "--model",
+          "claude-sonnet-4",
+          "--verdict",
+          "approve",
+          "--summary",
+          "No issues found",
+        ],
+        { cwd: repo }
+      ).status,
+      0
+    );
+    const stillBlocked = runCoop(["review", "check", "--json"], { cwd: repo });
+    assert.equal(stillBlocked.status, 5);
+    const sbData = JSON.parse(stillBlocked.stdout);
+    assert.equal(sbData.status, "CHANGES_REQUESTED");
+    assert.deepEqual(sbData.blockingReviewers, ["codex"]);
+    assert.deepEqual(sbData.approvingReviewers, ["claude"]);
+
+    // 6. Codex subsequently records approve on same SHA -> gate now PASSES (exit 0)!
+    assert.equal(
+      runCoop(
+        [
+          "review",
+          "record",
+          "--agent",
+          "codex",
+          "--model",
+          "gpt-6.3",
+          "--verdict",
+          "approve",
+          "--summary",
+          "Edge case verified",
+        ],
+        { cwd: repo }
+      ).status,
+      0
+    );
+    const passCheck = runCoop(["review", "check", "--json"], { cwd: repo });
+    assert.equal(passCheck.status, 0, passCheck.stderr);
+    const passData = JSON.parse(passCheck.stdout);
+    assert.equal(passData.status, "APPROVED");
+    assert.equal(passData.passed, true);
+
+    // 7. New commit invalidates approval -> STALE_REVIEW (exit 5) & list flags staleSha=true!
+    fs.writeFileSync(path.join(repo, "app.js"), "export const x = 2;\n");
+    git(["add", "app.js"], repo);
+    git(["commit", "-m", "v2"], repo);
+    const sha2 = git(["rev-parse", "HEAD"], repo);
+
+    const staleCheck = runCoop(["review", "check", "--json"], { cwd: repo });
+    assert.equal(staleCheck.status, 5);
+    const staleData = JSON.parse(staleCheck.stdout);
+    assert.equal(staleData.status, "STALE_REVIEW");
+    assert.equal(staleData.lastApprovedSha, sha1);
+    assert.equal(staleData.targetSha, sha2);
+
+    const listData = JSON.parse(
+      runCoop(["review", "list", "--json"], { cwd: repo }).stdout
+    );
+    assert.equal(listData.reviews.every((r) => r.staleSha === true), true);
+
+    // 8. Defense-in-depth: manually injecting self-approval into reviews.jsonl is STILL ignored
+    const reviewsLog = path.join(resolveStateDir({ cwd: repo }), "reviews.jsonl");
+    fs.appendFileSync(
+      reviewsLog,
+      JSON.stringify({
+        schemaVersion: 1,
+        reviewId: "tampered",
+        ts: new Date().toISOString(),
+        commitSha: sha2,
+        author: "antigravity",
+        reviewer: "antigravity",
+        verdict: "approve",
+        summary: "tampered self-approve",
+      }) + "\n"
+    );
+    const afterTamper = runCoop(["review", "check", "--json"], { cwd: repo });
+    assert.equal(afterTamper.status, 5);
+    assert.equal(JSON.parse(afterTamper.stdout).status, "STALE_REVIEW");
+  } finally {
+    rmSafe(tmp);
+  }
+});

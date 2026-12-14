@@ -17,9 +17,10 @@ Running multiple AI coding agents in parallel usually breaks in four predictable
 
 ---
 
-## Key Features (v1)
+## Key Features (v1.1)
 
 - **Worktree-Shared State (`<git-common-dir>/agent-coop/`):** Resolved via `git rev-parse --path-format=absolute --git-common-dir` (or overridden via `--state-dir` / `AGENT_COOP_DIR`). Zero risk of accidentally committing lock files.
+- **Step-by-Step Continuous Collaboration & SHA-Pinned Peer Review Gate (`coop review record|check|list`):** Agents sync at every stage (plan/contract -> claim & dead-ends -> checkpoints -> peer review). `coop review check` requires an explicit peer `approve` pinned to the exact full `HEAD` SHA, blocks self-approval (`exit 4`), blocks unresolved `request-changes` even when another peer approves, and invalidates approval on every new commit (`STALE_REVIEW`, `exit 5`). *(Wire into a Git `pre-push` hook or branch protection to physically block direct raw `git push`.)*
 - **Crash-Safe Heavy Resource Semaphore (`coop run --slot heavy`):** Exclusive heavy-job slot with atomic `wx` transactional locking, UUID `leaseId`, automatic heartbeat, stale-lease recovery, and successor-safe release (immune to Windows PID reuse and late wakeups).
 - **Transactional File Claims (`coop claim` / `coop release`):** Repo-relative exact paths and directory prefixes normalized across Windows/POSIX (`\` -> `/`, case-insensitive overlap checks) with `--model`/`--role` metadata and automatic TTL expiry.
 - **Shared Dead-End Cache (`coop deadend add|list`):** Negative-memory ledger so Claude, Codex, Antigravity, and Grok never burn tokens retrying an approach another model already disproved.
@@ -94,6 +95,17 @@ node .agents/skills/agent-coop/scripts/coop.mjs preflight --target origin/main
 node .agents/skills/agent-coop/scripts/coop.mjs claim --agent codex --branch feat/codex-task --files "src/billing,test/billing"
 node .agents/skills/agent-coop/scripts/coop.mjs run --agent codex --slot heavy -- npm test
 node .agents/skills/agent-coop/scripts/coop.mjs status
+```
+
+**Mandatory SHA-Pinned Peer Review Gate (before push / merge / release):**
+```bash
+# Peer reviews exact HEAD commit and records verdict (self-approval is rejected with exit 4):
+node .agents/skills/agent-coop/scripts/coop.mjs review record \
+  --agent codex --model gpt-6.3 --author antigravity \
+  --verdict approve --summary "Verified diff, locks, and passing tests"
+
+# Author verifies gate passes (exit 0 = APPROVED; exit 5 = REVIEW_REQUIRED / STALE_REVIEW / CHANGES_REQUESTED):
+node .agents/skills/agent-coop/scripts/coop.mjs review check --author antigravity
 ```
 
 **Non-Recursive Debate (max 2 rounds -> `decisions.md`):**

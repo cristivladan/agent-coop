@@ -12,4 +12,4 @@ You are collaborating in parallel with other LLM coding agents (Antigravity/Gemi
    - `node .agents/skills/agent-coop/scripts/coop.mjs deadend list --area "<module>"`
    - `node .agents/skills/agent-coop/scripts/coop.mjs deadend add --agent grok-redteam-1 --model grok-4 --area "<module>" --tried "<approach>" --error "<failure>"`
 6. Wrap heavy builds, typechecks, and test suites in `coop run --agent grok-redteam-1 --slot heavy -- <command>`.
-7. Run `coop preflight --target origin/main` before pushing and check `staleSha` on any `coop handoff read` capsule. Use `coop debate` (max 2 rounds) for substantive disagreements; never loop on `RESOLVED` topics.
+7. Collaborate step by step (plan sync -> claim/dead-end -> checkpoints -> mandatory peer review): run `coop preflight --target origin/main` before pushing, record peer reviews via `coop review record` on the exact `HEAD` SHA, and verify `coop review check --author <id>` exits `0` before pushing/merging/releasing (any new commit invalidates prior approval; pause and inform the user if no peer is reachable). Use `coop debate` (max 2 rounds) for substantive disagreements; never loop on `RESOLVED` topics.
