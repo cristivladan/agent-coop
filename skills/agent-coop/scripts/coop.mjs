@@ -2022,14 +2022,18 @@ function validateReviewEvent(ev, contextLabel = "review entry") {
     );
   }
   for (const field of ["author", "reviewer", "commitSha", "verdict"]) {
-    if (typeof ev[field] !== "string" || !ev[field].trim()) {
+    if (
+      typeof ev[field] !== "string" ||
+      !ev[field].trim() ||
+      ev[field] !== ev[field].trim()
+    ) {
       throw new CliError(
-        `Invalid ${contextLabel} in reviews.jsonl: missing or non-string "${field}" (failing closed).`,
+        `Invalid ${contextLabel} in reviews.jsonl: missing, non-string, or untrimmed "${field}" (failing closed).`,
         4
       );
     }
   }
-  if (!/^[0-9a-f]{40}$/i.test(ev.commitSha.trim())) {
+  if (!/^[0-9a-f]{40}$/i.test(ev.commitSha)) {
     throw new CliError(
       `Invalid ${contextLabel} in reviews.jsonl: malformed commitSha "${ev.commitSha}" (failing closed).`,
       4

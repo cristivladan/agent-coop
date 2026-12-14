@@ -1638,9 +1638,44 @@ test("coop review gate enforces author identity, blocks self-approval, tracks pe
       { cwd: repo }
     );
     assert.equal(emptyObj.status, 4);
-    assert.match(emptyObj.stderr, /missing or non-string/);
+    assert.match(emptyObj.stderr, /missing, non-string, or untrimmed/);
 
-    // 11c. Truncated/malformed JSON syntax
+    // 11c. Valid JSON missing only "author"
+    fs.writeFileSync(
+      reviewsLog,
+      `${validReviewsSnapshot}${JSON.stringify({ reviewer: "codex", commitSha: sha2, verdict: "request-changes" })}\n`
+    );
+    const missingAuthorField = runCoop(
+      ["review", "check", "--author", "antigravity"],
+      { cwd: repo }
+    );
+    assert.equal(missingAuthorField.status, 4);
+    assert.match(missingAuthorField.stderr, /"author"/);
+
+    // 11d. Malformed commitSha (short SHA) and trailing-space commitSha MUST both fail closed (exit 4)
+    fs.writeFileSync(
+      reviewsLog,
+      `${validReviewsSnapshot}${JSON.stringify({ author: "antigravity", reviewer: "codex", commitSha: sha2.slice(1), verdict: "request-changes" })}\n`
+    );
+    const shortShaLog = runCoop(
+      ["review", "check", "--author", "antigravity"],
+      { cwd: repo }
+    );
+    assert.equal(shortShaLog.status, 4);
+    assert.match(shortShaLog.stderr, /malformed commitSha/);
+
+    fs.writeFileSync(
+      reviewsLog,
+      `${validReviewsSnapshot}${JSON.stringify({ author: "antigravity", reviewer: "codex", commitSha: `${sha2} `, verdict: "request-changes" })}\n`
+    );
+    const trailingSpaceSha = runCoop(
+      ["review", "check", "--author", "antigravity"],
+      { cwd: repo }
+    );
+    assert.equal(trailingSpaceSha.status, 4);
+    assert.match(trailingSpaceSha.stderr, /untrimmed "commitSha"/);
+
+    // 11e. Truncated/malformed JSON syntax
     fs.writeFileSync(reviewsLog, `${validReviewsSnapshot}{truncated-json-line\n`);
     const corruptCheck = runCoop(
       ["review", "check", "--author", "antigravity"],
