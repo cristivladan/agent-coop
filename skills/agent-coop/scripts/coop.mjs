@@ -118,6 +118,43 @@ function appendJsonLine(filePath, obj) {
   retryFs(() => fs.appendFileSync(filePath, JSON.stringify(obj) + "\n", "utf8"));
 }
 
+function readJsonLinesStrict(filePath) {
+  let raw;
+  try {
+    raw = retryFs(() => fs.readFileSync(filePath, "utf8"));
+  } catch (err) {
+    if (err && err.code === "ENOENT") return [];
+    throw err;
+  }
+  const items = [];
+  const lines = raw.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) continue;
+    try {
+      items.push(JSON.parse(trimmed));
+    } catch (err) {
+      throw new CliError(
+        `Corrupted JSONL in ${path.basename(filePath)} at line ${i + 1} (failing closed): ${err.message}`,
+        4
+      );
+    }
+  }
+  return items;
+}
+
+function appendJsonLineAtomic(filePath, obj) {
+  let existing = "";
+  try {
+    existing = retryFs(() => fs.readFileSync(filePath, "utf8"));
+  } catch (err) {
+    if (!err || err.code !== "ENOENT") throw err;
+  }
+  const prefix =
+    existing.length > 0 && !existing.endsWith("\n") ? `${existing}\n` : existing;
+  atomicWriteFile(filePath, `${prefix}${JSON.stringify(obj)}\n`);
+}
+
 function readJsonLines(filePath) {
   try {
     const raw = retryFs(() => fs.readFileSync(filePath, "utf8"));
@@ -1888,11 +1925,18 @@ function cmdDeadend(subcmd, flags) {
 // SHA-Pinned Peer Review Gate (`coop review record|check|list`)
 // ---------------------------------------------------------------------------
 
-function resolveCommitSha(rawSha, cwd) {
+function resolveCommitSha(rawSha, cwd, shaFlagProvided = false) {
   const inGit = runGit(["rev-parse", "--is-inside-work-tree"], cwd);
   const isGitRepo = inGit.status === 0 && inGit.stdout === "true";
 
-  if (!rawSha) {
+  if (shaFlagProvided && (!rawSha || !String(rawSha).trim())) {
+    throw new CliError(
+      "--sha was provided with an empty value. Pass a valid commit SHA/ref or omit --sha to use HEAD.",
+      64
+    );
+  }
+
+  if (rawSha === undefined || rawSha === null) {
     if (!isGitRepo) {
       throw new CliError(
         "Not inside a Git worktree; pass a full 40-character --sha explicitly.",
@@ -1909,9 +1953,17 @@ function resolveCommitSha(rawSha, cwd) {
     return head.stdout.toLowerCase();
   }
 
+  const trimmed = String(rawSha).trim();
+  if (!trimmed) {
+    throw new CliError(
+      "--sha cannot be empty. Pass a valid commit SHA/ref or omit --sha to use HEAD.",
+      64
+    );
+  }
+
   if (isGitRepo) {
     const resolved = runGit(
-      ["rev-parse", "--verify", `${rawSha}^{commit}`],
+      ["rev-parse", "--verify", `${trimmed}^{commit}`],
       cwd
     );
     if (resolved.status !== 0 || !/^[0-9a-f]{40}$/i.test(resolved.stdout)) {
@@ -1923,7 +1975,6 @@ function resolveCommitSha(rawSha, cwd) {
     return resolved.stdout.toLowerCase();
   }
 
-  const trimmed = String(rawSha).trim();
   if (!/^[0-9a-f]{40}$/i.test(trimmed)) {
     throw new CliError(
       `Outside Git, --sha must be a full 40-character hexadecimal commit SHA (got "${rawSha}").`,
@@ -1964,26 +2015,44 @@ function resolveReviewAuthor(explicitAuthor, paths, cwd) {
 function evaluateReviews(events, targetSha, author) {
   const normSha = String(targetSha || "").toLowerCase();
   const normAuthor = String(author || "").toLowerCase();
-  const latestByReviewer = new Map();
+  const latestAnyReviewerOnSha = new Map();
+  const latestMatchingAuthorOnSha = new Map();
   let lastApprovedSha = null;
 
   for (const ev of events) {
-    if (!ev || !ev.reviewer || !ev.commitSha || !ev.verdict) continue;
+    if (!ev || !ev.reviewer || !ev.author || !ev.commitSha || !ev.verdict) {
+      continue;
+    }
     const evReviewer = String(ev.reviewer).toLowerCase();
+    const evAuthor = String(ev.author).toLowerCase();
     const evSha = String(ev.commitSha).toLowerCase();
-    // Ignore self-reviews even if reviews.jsonl was manually tampered
-    if (evReviewer === normAuthor) continue;
+
+    // Always ignore recorded self-reviews regardless of who runs check
+    if (evReviewer === evAuthor) continue;
 
     if (evSha === normSha) {
-      latestByReviewer.set(evReviewer, ev);
-    } else if (ev.verdict === "approve") {
+      // Track latest non-self verdict per reviewer across the commit SHA so
+      // changing --author to a blocking reviewer can never hide CHANGES_REQUESTED
+      latestAnyReviewerOnSha.set(evReviewer, ev);
+      // Only approvals whose recorded author matches the checked author AND
+      // whose reviewer is not the checked author can approve this gate
+      if (evAuthor === normAuthor && evReviewer !== normAuthor) {
+        latestMatchingAuthorOnSha.set(evReviewer, ev);
+      }
+    } else if (
+      ev.verdict === "approve" &&
+      evAuthor === normAuthor &&
+      evReviewer !== normAuthor
+    ) {
       lastApprovedSha = evSha;
     }
   }
 
-  const latestEntries = Array.from(latestByReviewer.values());
-  const blocking = latestEntries.filter((e) => e.verdict === "request-changes");
-  const approving = latestEntries.filter((e) => e.verdict === "approve");
+  const allOnSha = Array.from(latestAnyReviewerOnSha.values());
+  const blocking = allOnSha.filter((e) => e.verdict === "request-changes");
+  const approving = Array.from(latestMatchingAuthorOnSha.values()).filter(
+    (e) => e.verdict === "approve"
+  );
 
   if (blocking.length > 0) {
     return {
@@ -1994,7 +2063,7 @@ function evaluateReviews(events, targetSha, author) {
       approvingReviewers: approving.map((e) => e.reviewer),
       blockingReviewers: blocking.map((e) => e.reviewer),
       lastApprovedSha,
-      reviews: latestEntries,
+      reviews: allOnSha,
     };
   }
   if (approving.length > 0) {
@@ -2006,7 +2075,7 @@ function evaluateReviews(events, targetSha, author) {
       approvingReviewers: approving.map((e) => e.reviewer),
       blockingReviewers: [],
       lastApprovedSha: normSha,
-      reviews: latestEntries,
+      reviews: allOnSha,
     };
   }
   if (lastApprovedSha) {
@@ -2018,7 +2087,7 @@ function evaluateReviews(events, targetSha, author) {
       approvingReviewers: [],
       blockingReviewers: [],
       lastApprovedSha,
-      reviews: [],
+      reviews: allOnSha,
     };
   }
   return {
@@ -2029,7 +2098,7 @@ function evaluateReviews(events, targetSha, author) {
     approvingReviewers: [],
     blockingReviewers: [],
     lastApprovedSha: null,
-    reviews: [],
+    reviews: allOnSha,
   };
 }
 
@@ -2060,10 +2129,17 @@ function cmdReview(subcmd, flags) {
     if (!summary) {
       throw new CliError(`review record requires --summary "<notes>".`, 64);
     }
-    const commitSha = resolveCommitSha(getStringFlag(flags, "sha"), cwd);
+    const hasShaFlag = Object.prototype.hasOwnProperty.call(flags, "sha");
+    const commitSha = resolveCommitSha(
+      getStringFlag(flags, "sha"),
+      cwd,
+      hasShaFlag
+    );
     const explicitAuthor = getStringFlag(flags, "author");
 
     const entry = withTxnLock(stateDir, (paths) => {
+      // Fail closed if reviews.jsonl is corrupted before appending new verdicts
+      readJsonLinesStrict(paths.reviewsLog);
       const author = resolveReviewAuthor(explicitAuthor, paths, cwd);
       if (reviewer.toLowerCase() === author.toLowerCase()) {
         throw new CliError(
@@ -2082,7 +2158,7 @@ function cmdReview(subcmd, flags) {
         verdict,
         summary,
       };
-      appendJsonLine(paths.reviewsLog, rec);
+      appendJsonLineAtomic(paths.reviewsLog, rec);
       logEvent(paths, "review_recorded", {
         reviewId: rec.reviewId,
         commitSha,
@@ -2102,11 +2178,16 @@ function cmdReview(subcmd, flags) {
   }
 
   if (subcmd === "check") {
-    const commitSha = resolveCommitSha(getStringFlag(flags, "sha"), cwd);
+    const hasShaFlag = Object.prototype.hasOwnProperty.call(flags, "sha");
+    const commitSha = resolveCommitSha(
+      getStringFlag(flags, "sha"),
+      cwd,
+      hasShaFlag
+    );
     const explicitAuthor = getStringFlag(flags, "author");
     const paths = getPaths(stateDir);
     const author = resolveReviewAuthor(explicitAuthor, paths, cwd);
-    const events = readJsonLines(paths.reviewsLog);
+    const events = readJsonLinesStrict(paths.reviewsLog);
     const result = evaluateReviews(events, commitSha, author);
 
     const statusRes = runGit(["status", "--porcelain"], cwd);
@@ -2149,12 +2230,14 @@ function cmdReview(subcmd, flags) {
 
   if (subcmd === "list" || !subcmd) {
     const paths = getPaths(stateDir);
-    const rawSha = getStringFlag(flags, "sha");
-    const filterSha = rawSha ? resolveCommitSha(rawSha, cwd) : null;
+    const hasShaFlag = Object.prototype.hasOwnProperty.call(flags, "sha");
+    const filterSha = hasShaFlag
+      ? resolveCommitSha(getStringFlag(flags, "sha"), cwd, true)
+      : null;
     const headRes = runGit(["rev-parse", "--verify", "HEAD^{commit}"], cwd);
     const currentHead =
       headRes.status === 0 ? headRes.stdout.toLowerCase() : null;
-    const all = readJsonLines(paths.reviewsLog);
+    const all = readJsonLinesStrict(paths.reviewsLog);
     const filtered = (filterSha
       ? all.filter((r) => (r.commitSha || "").toLowerCase() === filterSha)
       : all

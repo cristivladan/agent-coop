@@ -1536,6 +1536,94 @@ test("coop review gate enforces author identity, blocks self-approval, tracks pe
     const afterTamper = runCoop(["review", "check", "--json"], { cwd: repo });
     assert.equal(afterTamper.status, 5);
     assert.equal(JSON.parse(afterTamper.stdout).status, "STALE_REVIEW");
+
+    // 9. Regression: changing --author to a blocking reviewer or other agent MUST NOT bypass CHANGES_REQUESTED
+    assert.equal(
+      runCoop(
+        [
+          "review",
+          "record",
+          "--agent",
+          "claude",
+          "--author",
+          "antigravity",
+          "--verdict",
+          "approve",
+          "--summary",
+          "Approved sha2",
+        ],
+        { cwd: repo }
+      ).status,
+      0
+    );
+    assert.equal(
+      runCoop(
+        [
+          "review",
+          "record",
+          "--agent",
+          "codex",
+          "--author",
+          "antigravity",
+          "--verdict",
+          "request-changes",
+          "--summary",
+          "Blocking issue on sha2",
+        ],
+        { cwd: repo }
+      ).status,
+      0
+    );
+    // Checking as --author codex (the blocker) MUST still fail (CHANGES_REQUESTED, exit 5)
+    const spoofAuthor = runCoop(
+      ["review", "check", "--author", "codex", "--json"],
+      { cwd: repo }
+    );
+    assert.equal(spoofAuthor.status, 5);
+    assert.equal(JSON.parse(spoofAuthor.stdout).status, "CHANGES_REQUESTED");
+
+    // Recorded self-review {author: claude, reviewer: claude} MUST NOT approve for another --author
+    fs.appendFileSync(
+      reviewsLog,
+      JSON.stringify({
+        schemaVersion: 1,
+        reviewId: "tampered-self",
+        ts: new Date().toISOString(),
+        commitSha: sha2,
+        author: "claude",
+        reviewer: "claude",
+        verdict: "approve",
+        summary: "self approve under claude",
+      }) + "\n"
+    );
+    const otherAuthor = runCoop(
+      ["review", "check", "--author", "other", "--json"],
+      { cwd: repo }
+    );
+    assert.equal(otherAuthor.status, 5);
+
+    // 10. Regression: explicit empty --sha "" MUST fail with exit 64 (not fall back to HEAD)
+    assert.equal(
+      runCoop(["review", "check", "--author", "antigravity", "--sha", ""], {
+        cwd: repo,
+      }).status,
+      64
+    );
+    assert.equal(
+      runCoop(["review", "check", "--author", "antigravity", "--sha="], {
+        cwd: repo,
+      }).status,
+      64
+    );
+
+    // 11. Regression: corrupted reviews.jsonl MUST fail closed (exit 4), never silently drop blocking verdicts
+    fs.appendFileSync(reviewsLog, "{truncated-json-line\n");
+    const corruptCheck = runCoop(
+      ["review", "check", "--author", "antigravity"],
+      { cwd: repo }
+    );
+    assert.equal(corruptCheck.status, 4);
+    assert.match(corruptCheck.stderr, /Corrupted JSONL/);
   } finally {
     rmSafe(tmp);
   }
