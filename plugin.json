@@ -2,6 +2,12 @@
   "name": "agent-coop",
   "displayName": "Agent Coop",
   "version": "1.0.0",
+  "author": {
+    "name": "cristivladan",
+    "url": "https://github.com/cristivladan"
+  },
+  "homepage": "https://github.com/cristivladan/agent-coop",
+  "repository": "https://github.com/cristivladan/agent-coop",
   "description": "Coordinate multiple LLM coding agents (Antigravity/Gemini, OpenAI Codex/ChatGPT, Claude Code, and Grok/xAI) on one machine or across worktrees: serialized CPU/RAM slots, file claims, dead-end cache, Git conflict preflight, SHA-pinned Context Capsules, and non-recursive 2-round decision logs.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

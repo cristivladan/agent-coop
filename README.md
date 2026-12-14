@@ -36,7 +36,7 @@ All installation methods below use plain file copies (no symlinks required on Wi
 ### Option A: Open Agent Skills CLI (Antigravity, Codex, Claude Code, Cursor)
 
 ```bash
-npx skills add <your-github-user>/agent-coop
+npx skills add cristivladan/agent-coop
 ```
 
 ### Option B: Workspace Copy (Shared Across Antigravity & Codex)
@@ -62,6 +62,8 @@ Also append [templates/AGENTS.snippet.md](./templates/AGENTS.snippet.md) to `<ta
 | **OpenAI Codex (ChatGPT)** | Copy `skills/agent-coop/` to `~/.agents/skills/agent-coop/` (`.codex-plugin/plugin.json`) |
 | **Claude Code (Anthropic)** | Copy `skills/agent-coop/` to `~/.claude/skills/agent-coop/` (`.claude-plugin/plugin.json`) |
 | **Grok (xAI / OpenAI-compatible CLIs)** | Load `skills/agent-coop/SKILL.md` + [templates/GROK.snippet.md](./templates/GROK.snippet.md) |
+
+> **Windows Codex Sandbox Tip:** On Windows, Codex's `workspace-write` sandbox protects `.git/` as a read-only carveout. If Codex cannot write to `<git-common-dir>/agent-coop/`, point both agents to an external shared folder via `AGENT_COOP_DIR` (e.g., `$env:LOCALAPPDATA\agent-coop\<repo-name>`) and pass `--add-dir` to Codex.
 
 ---
 
