@@ -2587,6 +2587,131 @@ test("regressions round 4: council read enforces artifact binding, empty-heading
     ]);
     assert.equal(badCfgRes.status, 64);
     assert.match(badCfgRes.stderr, /councilTtlSec/i);
+
+    // 4. Symlinked/aliased stateDir (models macOS /var -> /private/var and Windows 8.3 RUNNER~1 -> runneradmin) MUST work while internal symlink escapes remain blocked
+    const realState = path.join(tmp, "real-state-dir");
+    const linkState = path.join(tmp, "linked-state-dir");
+    fs.mkdirSync(realState, { recursive: true });
+    fs.symlinkSync(
+      realState,
+      linkState,
+      process.platform === "win32" ? "junction" : "dir"
+    );
+    assert.equal(runCoop(["init", "--state-dir", linkState]).status, 0);
+    const openViaLink = runCoop([
+      "council",
+      "open",
+      "--state-dir",
+      linkState,
+      "--topic",
+      "link-ok",
+      "--agent",
+      "a",
+      "--summary",
+      "Symlinked stateDir",
+      "--proposal",
+      "Proposal under aliased stateDir",
+      "--peers",
+      "b",
+    ]);
+    assert.equal(openViaLink.status, 0, openViaLink.stderr);
+    assert.equal(
+      runCoop([
+        "council",
+        "critique",
+        "--state-dir",
+        linkState,
+        "--topic",
+        "link-ok",
+        "--agent",
+        "b",
+        "--body",
+        "Looks good",
+      ]).status,
+      0
+    );
+    assert.equal(
+      runCoop([
+        "council",
+        "vote",
+        "--state-dir",
+        linkState,
+        "--topic",
+        "link-ok",
+        "--agent",
+        "a",
+        "--verdict",
+        "approve",
+      ]).status,
+      0
+    );
+    assert.equal(
+      runCoop([
+        "council",
+        "vote",
+        "--state-dir",
+        linkState,
+        "--topic",
+        "link-ok",
+        "--agent",
+        "b",
+        "--verdict",
+        "approve",
+      ]).status,
+      0
+    );
+    assert.equal(
+      runCoop([
+        "council",
+        "resolve",
+        "--state-dir",
+        linkState,
+        "--topic",
+        "link-ok",
+        "--agent",
+        "a",
+      ]).status,
+      0
+    );
+    assert.equal(
+      runCoop([
+        "council",
+        "read",
+        "--state-dir",
+        linkState,
+        "--topic",
+        "link-ok",
+      ]).status,
+      0
+    );
+    // Internal symlink escape inside aliased stateDir MUST STILL fail closed (exit 4)
+    const outsideEscape = path.join(tmp, "outside-escape");
+    fs.mkdirSync(outsideEscape, { recursive: true });
+    const escapeTopicDir = path.join(realState, "councils", "esc-topic");
+    fs.mkdirSync(path.dirname(escapeTopicDir), { recursive: true });
+    fs.symlinkSync(
+      outsideEscape,
+      escapeTopicDir,
+      process.platform === "win32" ? "junction" : "dir"
+    );
+    const escRes = runCoop([
+      "council",
+      "open",
+      "--state-dir",
+      linkState,
+      "--topic",
+      "esc-topic",
+      "--agent",
+      "a",
+      "--summary",
+      "Escape test",
+      "--proposal",
+      "Should fail",
+      "--peers",
+      "b",
+    ]);
+    assert.equal(escRes.status, 4);
+    assert.match(escRes.stderr, /STORAGE_SYMLINK_ESCAPE/);
   } finally {
     rmSafe(tmp);
   }

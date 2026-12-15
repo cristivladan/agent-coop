@@ -225,10 +225,12 @@ function assertNotInsideStateDir(rawOrResolvedPath, stateDir, label, CliError) {
 }
 
 function assertSafeStorageWritePath(stateDir, relPath, CliError) {
-  const full = path.resolve(stateDir, relPath);
-  const rootReal = normalizePathForCompare(safeRealpath(stateDir));
+  const realStateDir = safeRealpath(stateDir);
+  const full = path.resolve(realStateDir, relPath);
+  const rootReal = normalizePathForCompare(realStateDir);
+  const rootPrefix = rootReal.endsWith(path.sep) ? rootReal : rootReal + path.sep;
   const fullLex = normalizePathForCompare(full);
-  if (fullLex !== rootReal && !fullLex.startsWith(rootReal + path.sep)) {
+  if (!fullLex.startsWith(rootPrefix)) {
     throw new CliError(
       `STORAGE_PATH_ESCAPE: Artifact path "${relPath}" escapes stateDir.`,
       4
@@ -238,10 +240,7 @@ function assertSafeStorageWritePath(stateDir, relPath, CliError) {
   while (cursor && cursor !== path.dirname(cursor)) {
     if (fs.existsSync(cursor)) {
       const realCursor = normalizePathForCompare(safeRealpath(cursor));
-      if (
-        realCursor !== rootReal &&
-        !realCursor.startsWith(rootReal + path.sep)
-      ) {
+      if (realCursor !== rootReal && !realCursor.startsWith(rootPrefix)) {
         throw new CliError(
           `STORAGE_SYMLINK_ESCAPE: Artifact directory resolves outside stateDir.`,
           4
@@ -253,7 +252,7 @@ function assertSafeStorageWritePath(stateDir, relPath, CliError) {
   }
   if (fs.existsSync(full)) {
     const lstat = fs.lstatSync(full);
-    if (lstat.isSymbolicLink() || !isPathInsideDir(full, stateDir)) {
+    if (lstat.isSymbolicLink() || !isPathInsideDir(full, realStateDir)) {
       throw new CliError(
         `STORAGE_SYMLINK_ESCAPE: Existing artifact path is a symlink or escapes stateDir.`,
         4
@@ -374,8 +373,9 @@ function getCouncilPaths(stateDir) {
 
 function resolveArtifactPath(stateDir, relPath) {
   if (!relPath || typeof relPath !== "string") return null;
-  const full = path.resolve(stateDir, relPath);
-  if (!isPathInsideDir(full, stateDir)) {
+  const realStateDir = safeRealpath(stateDir);
+  const full = path.resolve(realStateDir, relPath);
+  if (!isPathInsideDir(full, realStateDir)) {
     return null;
   }
   try {
