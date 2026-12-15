@@ -456,7 +456,8 @@ process.stdout.write(JSON.stringify({ stdin }));
     );
 
     // 6. Critique prompt includes --revision 1; vote prompt includes BOTH original & revised body + --revision 1
-    const critDry = runCoop([
+    // Inspect full stdin prompt via mockpeer so assertions are independent of 600-char promptPreview truncation on long temp paths (e.g. macOS /var/folders/...)
+    const critExec = runCoop([
       "summon",
       "--state-dir",
       stateDir,
@@ -468,10 +469,12 @@ process.stdout.write(JSON.stringify({ stdin }));
       "critique",
       "--topic",
       "sec-topic",
+      "--execute",
       "--json",
     ]);
-    assert.equal(critDry.status, 0, critDry.stderr);
-    assert.match(JSON.parse(critDry.stdout).promptPreview, /--revision 1/);
+    assert.equal(critExec.status, 0, critExec.stderr);
+    const critPrompt = JSON.parse(JSON.parse(critExec.stdout).stdout).stdin;
+    assert.match(critPrompt, /--revision 1/);
 
     assert.equal(
       runCoop([
@@ -591,7 +594,7 @@ process.stdout.write(JSON.stringify({ stdin }));
 
     // 7. Review prompt includes --state-dir (run with --cwd tmp outside git so synthetic 40-hex SHA is accepted)
     const fakeSha = "a".repeat(40);
-    const revDry = runCoop([
+    const revExec = runCoop([
       "summon",
       "--state-dir",
       stateDir,
@@ -605,10 +608,12 @@ process.stdout.write(JSON.stringify({ stdin }));
       fakeSha,
       "--author",
       "antigravity",
+      "--execute",
       "--json",
     ]);
-    assert.equal(revDry.status, 0, revDry.stderr);
-    assert.match(JSON.parse(revDry.stdout).promptPreview, /--state-dir/);
+    assert.equal(revExec.status, 0, revExec.stderr);
+    const revPrompt = JSON.parse(JSON.parse(revExec.stdout).stdout).stdin;
+    assert.match(revPrompt, /--state-dir/);
 
     // 8. Process-tree timeout terminates parent AND spawned grandchild holding stdio cleanly within bounded time
     const treeParent = path.join(tmp, "tree-parent.mjs");
