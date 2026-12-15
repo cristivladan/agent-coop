@@ -123,20 +123,26 @@ function normalizePathForCompare(p) {
     : resolved;
 }
 
+function nativeRealpath(p) {
+  return typeof fs.realpathSync.native === "function"
+    ? fs.realpathSync.native(p)
+    : fs.realpathSync(p);
+}
+
 function safeRealpath(p) {
   const stripped = stripWindowsExtendedPrefix(p);
   const resolved = path.resolve(stripped);
   try {
-    return stripWindowsExtendedPrefix(fs.realpathSync(resolved));
+    return stripWindowsExtendedPrefix(nativeRealpath(resolved));
   } catch {
-    // Walk up ancestors so non-existent paths under a symlink/junction still resolve the link!
+    // Walk up ancestors so non-existent paths under a symlink/junction/8.3 short name still canonicalize!
     const missingSegments = [];
     let cursor = resolved;
     while (cursor && cursor !== path.dirname(cursor)) {
       if (fs.existsSync(cursor)) {
         try {
           const realAncestor = stripWindowsExtendedPrefix(
-            fs.realpathSync(cursor)
+            nativeRealpath(cursor)
           );
           return path.join(realAncestor, ...missingSegments.reverse());
         } catch {
@@ -516,6 +522,17 @@ function validateCouncilEvent(ev, contextLabel, CliError) {
         4
       );
     }
+    if (
+      ev.ttlSec !== undefined &&
+      (typeof ev.ttlSec !== "number" ||
+        !Number.isFinite(ev.ttlSec) ||
+        ev.ttlSec <= 0)
+    ) {
+      throw new CliError(
+        `Invalid ${contextLabel} in councils.jsonl: ttlSec must be a finite positive number (failing closed).`,
+        4
+      );
+    }
     if (ev.expectedPeers !== undefined) {
       if (!Array.isArray(ev.expectedPeers)) {
         throw new CliError(
@@ -523,8 +540,17 @@ function validateCouncilEvent(ev, contextLabel, CliError) {
           4
         );
       }
+      const seenLower = new Set();
       for (const p of ev.expectedPeers) {
         assertValidIdentifier(p, "expectedPeers[]", contextLabel, CliError);
+        const low = p.toLowerCase();
+        if (seenLower.has(low)) {
+          throw new CliError(
+            `Invalid ${contextLabel} in councils.jsonl: duplicate case-insensitive peer "${p}" in expectedPeers (failing closed).`,
+            4
+          );
+        }
+        seenLower.add(low);
       }
     }
     assertPairedArtifact(
@@ -586,6 +612,12 @@ function validateCouncilEvent(ev, contextLabel, CliError) {
       contextLabel,
       CliError
     );
+    if (!ev.revisedRelPath && ev.revisedSummary !== null && ev.revisedSummary !== undefined) {
+      throw new CliError(
+        `Invalid ${contextLabel} in councils.jsonl: revisedSummary cannot be set without revisedRelPath and revisedSha256 (failing closed).`,
+        4
+      );
+    }
   } else if (ev.action === "vote") {
     if (!VALID_VERDICTS.has(ev.verdict)) {
       throw new CliError(
@@ -623,6 +655,15 @@ function validateCouncilEvent(ev, contextLabel, CliError) {
     }
     assertNonEmptyString(ev.mode, "mode", contextLabel, CliError);
     assertNonEmptyString(ev.decision, "decision", contextLabel, CliError);
+    if (
+      ev.forcedIncompleteRoster !== undefined &&
+      typeof ev.forcedIncompleteRoster !== "boolean"
+    ) {
+      throw new CliError(
+        `Invalid ${contextLabel} in councils.jsonl: forcedIncompleteRoster must be a strict boolean (failing closed).`,
+        4
+      );
+    }
     assertPairedArtifact(
       ev.bodyRelPath,
       ev.bodySha256,
@@ -941,45 +982,54 @@ function replayCouncils(events, CliError = null) {
           `Corrupted council log at ${label}: "${ev.status}" recorded while critiques sealed (failing closed).`
         );
       }
-      // Independently cross-check terminal approval outcomes, decision, digest, and dissents against actual votes
-      if (ev.status === "CONSENSUS" || ev.status === "MAJORITY_WITH_DISSENT") {
-        const evaluated = evaluateCouncilVotes(
-          t,
-          ev.status === "CONSENSUS" ? "consensus" : "majority-with-dissent",
-          Err,
-          { allowIncompleteRoster: Boolean(ev.forcedIncompleteRoster) }
+      // Independently cross-check EVERY terminal outcome (including NEEDS_HUMAN & DEFERRED) against actual votes
+      const replayEvalMode =
+        ev.status === "CONSENSUS"
+          ? "consensus"
+          : ev.status === "MAJORITY_WITH_DISSENT"
+            ? "majority-with-dissent"
+            : ev.status === "DEFERRED"
+              ? "deferred"
+              : "needs-human";
+      const evaluated = evaluateCouncilVotes(t, replayEvalMode, Err, {
+        allowIncompleteRoster: ev.forcedIncompleteRoster === true,
+      });
+      if (evaluated.status !== ev.status) {
+        fail(
+          `Corrupted council log at ${label}: recorded status "${ev.status}" contradicts actual votes (failing closed).`
         );
-        if (evaluated.status !== ev.status) {
-          fail(
-            `Corrupted council log at ${label}: recorded status "${ev.status}" contradicts actual votes (failing closed).`
-          );
-        }
-        if (ev.decision !== evaluated.decision) {
-          fail(
-            `Corrupted council log at ${label}: recorded decision does not match voted proposal "${evaluated.decision}" (failing closed).`
-          );
-        }
-        if (ev.targetSha256 !== t.activeTargetSha256) {
-          fail(
-            `Corrupted council log at ${label}: resolution targetSha256 does not match active voting target (failing closed).`
-          );
-        }
-        if (
-          JSON.stringify(ev.minorityDissents || []) !==
-            JSON.stringify(evaluated.minorityDissents) ||
-          JSON.stringify(ev.caveats || []) !== JSON.stringify(evaluated.caveats) ||
-          JSON.stringify(ev.absentPeers || []) !==
-            JSON.stringify(evaluated.absentPeers)
-        ) {
-          fail(
-            `Corrupted council log at ${label}: resolution dissents/caveats/absentPeers do not match recorded votes (failing closed).`
-          );
-        }
-        if (ev.tally && JSON.stringify(ev.tally) !== JSON.stringify(evaluated.tally)) {
-          fail(
-            `Corrupted council log at ${label}: resolution tally does not match recorded votes (failing closed).`
-          );
-        }
+      }
+      if (
+        (ev.status === "CONSENSUS" || ev.status === "MAJORITY_WITH_DISSENT") &&
+        ev.decision !== evaluated.decision
+      ) {
+        fail(
+          `Corrupted council log at ${label}: recorded decision does not match voted proposal "${evaluated.decision}" (failing closed).`
+        );
+      }
+      if (ev.targetSha256 !== t.activeTargetSha256) {
+        fail(
+          `Corrupted council log at ${label}: resolution targetSha256 does not match active voting target (failing closed).`
+        );
+      }
+      if (
+        JSON.stringify(ev.minorityDissents || []) !==
+          JSON.stringify(evaluated.minorityDissents) ||
+        JSON.stringify(ev.caveats || []) !== JSON.stringify(evaluated.caveats) ||
+        JSON.stringify(ev.absentPeers || []) !==
+          JSON.stringify(evaluated.absentPeers)
+      ) {
+        fail(
+          `Corrupted council log at ${label}: resolution dissents/caveats/absentPeers do not match recorded votes (failing closed).`
+        );
+      }
+      if (
+        !ev.tally ||
+        JSON.stringify(ev.tally) !== JSON.stringify(evaluated.tally)
+      ) {
+        fail(
+          `Corrupted council log at ${label}: resolution tally is missing or contradicts recorded votes (failing closed).`
+        );
       }
       assertArtifactBinding(
         ev.bodyRelPath,

@@ -2083,17 +2083,21 @@ test("regressions round 3: open-roster resolve --force stays replay-valid, paire
         { schemaVersion: 1, ts: now, action: "open", topicId: "t4", agent: "a", summary: "s", proposal: "p", quorum: 2, expectedPeers: [] },
         { schemaVersion: 1, ts: now, action: "reveal", topicId: "t4", agent: "a", reason: "invented_reason" },
       ],
-      // (e) altered approval decision / erased minorityDissents
-      (() => {
-        const propSha = "21a396a217a153a6e6f924f0c526bf4d4d13e1192f6c74a22325f8b41c139469"; // sha256("p") placeholder checked via actual helper below
-        return [
-          { schemaVersion: 1, ts: now, action: "open", topicId: "t5", agent: "a", summary: "s", proposal: "p", quorum: 2, expectedPeers: ["b", "c"] },
-          { schemaVersion: 1, ts: now, action: "critique", topicId: "t5", agent: "b", stance: "support", summary: "ok" },
-          { schemaVersion: 1, ts: now, action: "critique", topicId: "t5", agent: "c", stance: "counter", summary: "no" },
-          { schemaVersion: 1, ts: now, action: "reveal", topicId: "t5", agent: "system", reason: "quorum_met" },
-          { schemaVersion: 1, ts: now, action: "resolve", topicId: "t5", agent: "a", status: "CONSENSUS", mode: "unanimous-consensus", decision: "Altered decision", targetSha256: propSha },
-        ];
-      })(),
+      // (e) revisedSummary set without revisedRelPath/revisedSha256
+      [
+        { schemaVersion: 1, ts: now, action: "open", topicId: "t5", agent: "a", summary: "s", proposal: "p", quorum: 1, expectedPeers: ["b"] },
+        { schemaVersion: 1, ts: now, action: "critique", topicId: "t5", agent: "b", stance: "concern", summary: "c" },
+        { schemaVersion: 1, ts: now, action: "reveal", topicId: "t5", agent: "system", reason: "quorum_met" },
+        { schemaVersion: 1, ts: now, action: "rebut", topicId: "t5", agent: "a", summary: "r", revisedRelPath: null, revisedSha256: null, revisedSummary: "Hijacked decision" },
+      ],
+      // (f) duplicate case-insensitive expectedPeers ["b", "B"]
+      [
+        { schemaVersion: 1, ts: now, action: "open", topicId: "t6", agent: "a", summary: "s", proposal: "p", quorum: 2, expectedPeers: ["b", "B"] },
+      ],
+      // (g) non-positive ttlSec
+      [
+        { schemaVersion: 1, ts: now, action: "open", topicId: "t7", agent: "a", summary: "s", proposal: "p", quorum: 2, ttlSec: -1, expectedPeers: [] },
+      ],
     ];
 
     for (let idx = 0; idx < cases.length; idx++) {
@@ -2106,6 +2110,53 @@ test("regressions round 3: open-roster resolve --force stays replay-valid, paire
       );
       const listRes = runCoop(["council", "list", "--state-dir", dir]);
       assert.equal(listRes.status, 4, `Expected forged case #${idx} to fail closed with exit 4`);
+    }
+
+    // 4. Independent mutation of EVERY terminal field on a REAL valid voting history (both MAJORITY_WITH_DISSENT and NEEDS_HUMAN)
+    const validBase = path.join(tmp, "valid-base");
+    assert.equal(runCoop(["init", "--state-dir", validBase]).status, 0);
+    assert.equal(
+      runCoop(["council", "open", "--state-dir", validBase, "--topic", "m1", "--agent", "a", "--summary", "s", "--proposal", "p", "--peers", "b,c"]).status,
+      0
+    );
+    assert.equal(runCoop(["council", "critique", "--state-dir", validBase, "--topic", "m1", "--agent", "b", "--body", "ok"]).status, 0);
+    assert.equal(runCoop(["council", "critique", "--state-dir", validBase, "--topic", "m1", "--agent", "c", "--body", "no"]).status, 0);
+    assert.equal(runCoop(["council", "vote", "--state-dir", validBase, "--topic", "m1", "--agent", "a", "--verdict", "approve"]).status, 0);
+    assert.equal(runCoop(["council", "vote", "--state-dir", validBase, "--topic", "m1", "--agent", "b", "--verdict", "approve"]).status, 0);
+    assert.equal(runCoop(["council", "vote", "--state-dir", validBase, "--topic", "m1", "--agent", "c", "--verdict", "dissent", "--note", "keep me"]).status, 0);
+    assert.equal(runCoop(["council", "resolve", "--state-dir", validBase, "--topic", "m1", "--agent", "a"]).status, 0);
+
+    const validEvents = fs
+      .readFileSync(path.join(validBase, "councils.jsonl"), "utf8")
+      .trim()
+      .split(/\r?\n/)
+      .map((l) => JSON.parse(l));
+    const validResolve = validEvents[validEvents.length - 1];
+    const prefix = validEvents.slice(0, -1);
+
+    const mutations = [
+      { ...validResolve, decision: "Altered decision" },
+      { ...validResolve, targetSha256: "b".repeat(64) },
+      { ...validResolve, minorityDissents: [] },
+      { ...validResolve, tally: undefined },
+      { ...validResolve, forcedIncompleteRoster: "false" },
+      // Also mutate NEEDS_HUMAN escalation with erased minorityDissents / wrong digest
+      { ...validResolve, status: "NEEDS_HUMAN", mode: "explicit-human-escalation", minorityDissents: [] },
+      { ...validResolve, status: "NEEDS_HUMAN", mode: "explicit-human-escalation", targetSha256: "c".repeat(64) },
+    ];
+    for (let m = 0; m < mutations.length; m++) {
+      const mDir = path.join(tmp, `mut-${m}`);
+      assert.equal(runCoop(["init", "--state-dir", mDir]).status, 0);
+      fs.writeFileSync(
+        path.join(mDir, "councils.jsonl"),
+        [...prefix, mutations[m]].map((x) => JSON.stringify(x)).join("\n") + "\n",
+        "utf8"
+      );
+      assert.equal(
+        runCoop(["council", "list", "--state-dir", mDir]).status,
+        4,
+        `Expected terminal mutation #${m} to fail closed`
+      );
     }
   } finally {
     rmSafe(tmp);
