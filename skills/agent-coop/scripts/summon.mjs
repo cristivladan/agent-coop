@@ -276,7 +276,7 @@ function buildSummonPrompt({
     readJsonLinesStrict,
     CliError
   );
-  const topics = replayCouncils(events, CliError);
+  const topics = replayCouncils(events, CliError, stateDir);
   const topic = topics.get(canonicalTopicKey(topicId));
   if (!topic) {
     throw new CliError(`Council "${topicId}" does not exist.`, 4);

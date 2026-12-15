@@ -1070,7 +1070,7 @@ function loadCouncilsMapSafely(stateDir) {
   }
   try {
     const events = readCouncilsStrict(cp.councilsLog, readJsonLinesStrict, CliError);
-    return { map: replayCouncils(events, CliError), error: null };
+    return { map: replayCouncils(events, CliError, stateDir), error: null };
   } catch (err) {
     return { map: new Map(), error: err.message };
   }

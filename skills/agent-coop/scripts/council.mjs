@@ -64,6 +64,16 @@ const VALID_CATEGORIES = new Set([
   "security",
   "general",
 ]);
+const VALID_RESOLUTION_MODES = new Set([
+  "unanimous-consensus",
+  "majority-with-dissent",
+  "majority-with-absent-peers",
+  "human-escalation",
+  "deadlock-needs-human",
+  "explicit-human-escalation",
+  "deferred",
+]);
+
 const TERMINAL_STATUSES = new Set([
   "CONSENSUS",
   "MAJORITY_WITH_DISSENT",
@@ -618,6 +628,9 @@ function validateCouncilEvent(ev, contextLabel, CliError) {
         4
       );
     }
+    if (ev.revisedRelPath) {
+      assertNonEmptyString(ev.revisedSummary, "revisedSummary", contextLabel, CliError);
+    }
   } else if (ev.action === "vote") {
     if (!VALID_VERDICTS.has(ev.verdict)) {
       throw new CliError(
@@ -653,7 +666,12 @@ function validateCouncilEvent(ev, contextLabel, CliError) {
         4
       );
     }
-    assertNonEmptyString(ev.mode, "mode", contextLabel, CliError);
+    if (!VALID_RESOLUTION_MODES.has(ev.mode)) {
+      throw new CliError(
+        `Invalid ${contextLabel} in councils.jsonl: unknown resolution mode "${ev.mode}" (failing closed).`,
+        4
+      );
+    }
     assertNonEmptyString(ev.decision, "decision", contextLabel, CliError);
     if (
       ev.forcedIncompleteRoster !== undefined &&
@@ -695,7 +713,7 @@ function makeErrCtor(CliError) {
   );
 }
 
-function replayCouncils(events, CliError = null) {
+function replayCouncils(events, CliError = null, stateDir = null) {
   const Err = makeErrCtor(CliError);
   const fail = (msg) => {
     throw new Err(msg, 4);
@@ -728,6 +746,21 @@ function replayCouncils(events, CliError = null) {
         "proposal",
         Err
       );
+      if (stateDir && ev.bodyRelPath) {
+        const verifiedText = readArtifactTextVerified(
+          stateDir,
+          ev.bodyRelPath,
+          ev.bodySha256,
+          Err
+        );
+        const derivedProposal =
+          firstMeaningfulLine(verifiedText, 220) || ev.summary;
+        if (ev.proposal !== derivedProposal) {
+          fail(
+            `Corrupted council log at ${label}: proposal text does not match verified artifact "${ev.bodyRelPath}" (failing closed).`
+          );
+        }
+      }
       const expectedPeers = Array.isArray(ev.expectedPeers)
         ? [...ev.expectedPeers]
         : [];
@@ -891,6 +924,20 @@ function replayCouncils(events, CliError = null) {
         "revised proposal",
         Err
       );
+      if (stateDir && ev.revisedRelPath) {
+        const verifiedRevText = readArtifactTextVerified(
+          stateDir,
+          ev.revisedRelPath,
+          ev.revisedSha256,
+          Err
+        );
+        const derivedRev = firstMeaningfulLine(verifiedRevText, 220);
+        if (!derivedRev || ev.revisedSummary !== derivedRev) {
+          fail(
+            `Corrupted council log at ${label}: revisedSummary does not match verified artifact "${ev.revisedRelPath}" (failing closed).`
+          );
+        }
+      }
       t.rebuttal = {
         agent: ev.agent,
         model: ev.model || null,
@@ -982,21 +1029,35 @@ function replayCouncils(events, CliError = null) {
           `Corrupted council log at ${label}: "${ev.status}" recorded while critiques sealed (failing closed).`
         );
       }
-      // Independently cross-check EVERY terminal outcome (including NEEDS_HUMAN & DEFERRED) against actual votes
-      const replayEvalMode =
-        ev.status === "CONSENSUS"
-          ? "consensus"
-          : ev.status === "MAJORITY_WITH_DISSENT"
-            ? "majority-with-dissent"
-            : ev.status === "DEFERRED"
-              ? "deferred"
-              : "needs-human";
+      // Derive replay evaluation strictly from recorded ev.mode (not ev.status) and verify BOTH status AND mode match!
+      let replayEvalMode;
+      if (ev.mode === "unanimous-consensus") {
+        replayEvalMode = "consensus";
+      } else if (
+        ev.mode === "majority-with-dissent" ||
+        ev.mode === "majority-with-absent-peers"
+      ) {
+        replayEvalMode = "majority-with-dissent";
+      } else if (
+        ev.mode === "human-escalation" ||
+        ev.mode === "deadlock-needs-human"
+      ) {
+        replayEvalMode = "auto";
+      } else if (ev.mode === "explicit-human-escalation") {
+        replayEvalMode = "needs-human";
+      } else if (ev.mode === "deferred") {
+        replayEvalMode = "deferred";
+      } else {
+        fail(
+          `Corrupted council log at ${label}: unknown resolution mode "${ev.mode}" (failing closed).`
+        );
+      }
       const evaluated = evaluateCouncilVotes(t, replayEvalMode, Err, {
         allowIncompleteRoster: ev.forcedIncompleteRoster === true,
       });
-      if (evaluated.status !== ev.status) {
+      if (evaluated.status !== ev.status || evaluated.mode !== ev.mode) {
         fail(
-          `Corrupted council log at ${label}: recorded status "${ev.status}" contradicts actual votes (failing closed).`
+          `Corrupted council log at ${label}: recorded status/mode (${ev.status}/${ev.mode}) contradicts evaluated outcome (${evaluated.status}/${evaluated.mode}) (failing closed).`
         );
       }
       if (
@@ -1156,7 +1217,21 @@ function evaluateCouncilVotes(
     absentPeerCount: absentPeers.length,
   };
   const minorityDissents = [...dissents, ...needsHuman];
-  const votedTargetProposal = topic.rebuttal?.revisedSummary || topic.proposal;
+  let votedTargetProposal;
+  if (topic.rebuttal?.revisedRelPath) {
+    if (
+      typeof topic.rebuttal.revisedSummary !== "string" ||
+      !topic.rebuttal.revisedSummary.trim()
+    ) {
+      throw new CliError(
+        `Corrupted council state on "${topic.topicId}": revised proposal exists without bound revisedSummary (failing closed).`,
+        4
+      );
+    }
+    votedTargetProposal = topic.rebuttal.revisedSummary;
+  } else {
+    votedTargetProposal = topic.proposal;
+  }
 
   if (mode === "deferred") {
     return {
@@ -1911,7 +1986,7 @@ function createCouncilHandler(ctx) {
           readJsonLinesStrict,
           CliError
         );
-        const topics = replayCouncils(events, CliError);
+        const topics = replayCouncils(events, CliError, stateDir);
         const existing = topics.get(topicKey);
 
         if (existing && !isTerminalCouncilStatus(existing.status)) {
@@ -2045,7 +2120,7 @@ function createCouncilHandler(ctx) {
           readJsonLinesStrict,
           CliError
         );
-        const topics = replayCouncils(events, CliError);
+        const topics = replayCouncils(events, CliError, stateDir);
         const existing = topics.get(topicKey);
 
         if (!existing) {
@@ -2176,7 +2251,7 @@ function createCouncilHandler(ctx) {
           readJsonLinesStrict,
           CliError
         );
-        const topics = replayCouncils(events, CliError);
+        const topics = replayCouncils(events, CliError, stateDir);
         const existing = topics.get(topicKey);
 
         if (!existing) {
@@ -2362,7 +2437,7 @@ function createCouncilHandler(ctx) {
           readJsonLinesStrict,
           CliError
         );
-        const topics = replayCouncils(events, CliError);
+        const topics = replayCouncils(events, CliError, stateDir);
         const existing = topics.get(topicKey);
 
         if (!existing) {
@@ -2528,7 +2603,7 @@ function createCouncilHandler(ctx) {
           readJsonLinesStrict,
           CliError
         );
-        const topics = replayCouncils(events, CliError);
+        const topics = replayCouncils(events, CliError, stateDir);
         const existing = topics.get(topicKey);
 
         if (!existing) {
@@ -2676,7 +2751,7 @@ function createCouncilHandler(ctx) {
           readJsonLinesStrict,
           CliError
         );
-        const topics = replayCouncils(events, CliError);
+        const topics = replayCouncils(events, CliError, stateDir);
         const existing = topics.get(topicKey);
 
         if (!existing) {
@@ -2820,7 +2895,7 @@ function createCouncilHandler(ctx) {
         readJsonLinesStrict,
         CliError
       );
-      const all = Array.from(replayCouncils(events, CliError).values()).sort(
+      const all = Array.from(replayCouncils(events, CliError, stateDir).values()).sort(
         (a, b) => (a.openedAt || "").localeCompare(b.openedAt || "")
       );
       const filtered = statusFilter
@@ -2863,7 +2938,7 @@ function createCouncilHandler(ctx) {
           readJsonLinesStrict,
           CliError
         );
-        const topics = replayCouncils(events, CliError);
+        const topics = replayCouncils(events, CliError, stateDir);
         const boardMd = syncCouncilOutputs(
           stateDir,
           paths,

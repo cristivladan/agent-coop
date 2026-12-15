@@ -2140,13 +2140,17 @@ test("regressions round 3: open-roster resolve --force stays replay-valid, paire
       { ...validResolve, minorityDissents: [] },
       { ...validResolve, tally: undefined },
       { ...validResolve, forcedIncompleteRoster: "false" },
-      // Also mutate NEEDS_HUMAN escalation with erased minorityDissents / wrong digest
+      // Also mutate NEEDS_HUMAN escalation with erased minorityDissents / wrong digest / contradictory status->DEFERRED
       { ...validResolve, status: "NEEDS_HUMAN", mode: "explicit-human-escalation", minorityDissents: [] },
       { ...validResolve, status: "NEEDS_HUMAN", mode: "explicit-human-escalation", targetSha256: "c".repeat(64) },
+      { ...validResolve, status: "DEFERRED", mode: "human-escalation" },
+      { ...validResolve, status: "DEFERRED", mode: "deferred", targetSha256: "d".repeat(64) },
+      { ...validResolve, status: "DEFERRED", mode: "deferred", tally: undefined },
     ];
     for (let m = 0; m < mutations.length; m++) {
       const mDir = path.join(tmp, `mut-${m}`);
       assert.equal(runCoop(["init", "--state-dir", mDir]).status, 0);
+      fs.cpSync(path.join(validBase, "councils"), path.join(mDir, "councils"), { recursive: true });
       fs.writeFileSync(
         path.join(mDir, "councils.jsonl"),
         [...prefix, mutations[m]].map((x) => JSON.stringify(x)).join("\n") + "\n",
@@ -2156,6 +2160,45 @@ test("regressions round 3: open-roster resolve --force stays replay-valid, paire
         runCoop(["council", "list", "--state-dir", mDir]).status,
         4,
         `Expected terminal mutation #${m} to fail closed`
+      );
+    }
+
+    // 5. Revised proposal decision binding: missing or altered revisedSummary with valid revised artifact MUST fail closed
+    const revBase = path.join(tmp, "rev-bind-base");
+    assert.equal(runCoop(["init", "--state-dir", revBase]).status, 0);
+    assert.equal(
+      runCoop(["council", "open", "--state-dir", revBase, "--topic", "rb1", "--agent", "a", "--summary", "s", "--proposal", "Keep A", "--peers", "b"]).status,
+      0
+    );
+    assert.equal(runCoop(["council", "critique", "--state-dir", revBase, "--topic", "rb1", "--agent", "b", "--body", "needs B"]).status, 0);
+    const revBodyFile = path.join(tmp, "rb1-rev.md");
+    fs.writeFileSync(revBodyFile, "Replace A with B\n\nDetails.\n", "utf8");
+    assert.equal(
+      runCoop(["council", "rebut", "--state-dir", revBase, "--topic", "rb1", "--agent", "a", "--body", "ok", "--revised-file", revBodyFile]).status,
+      0
+    );
+    const rbEvents = fs
+      .readFileSync(path.join(revBase, "councils.jsonl"), "utf8")
+      .trim()
+      .split(/\r?\n/)
+      .map((l) => JSON.parse(l));
+    const rebIdx = rbEvents.findIndex((e) => e.action === "rebut");
+    for (const badSummary of [null, "", "Unrelated C"]) {
+      const copyDir = path.join(tmp, `rb-mut-${String(badSummary)}`);
+      assert.equal(runCoop(["init", "--state-dir", copyDir]).status, 0);
+      fs.cpSync(path.join(revBase, "councils"), path.join(copyDir, "councils"), { recursive: true });
+      const mutated = rbEvents.map((e, i) =>
+        i === rebIdx ? { ...e, revisedSummary: badSummary } : e
+      );
+      fs.writeFileSync(
+        path.join(copyDir, "councils.jsonl"),
+        mutated.map((x) => JSON.stringify(x)).join("\n") + "\n",
+        "utf8"
+      );
+      assert.equal(
+        runCoop(["council", "list", "--state-dir", copyDir]).status,
+        4,
+        `Expected revisedSummary=${JSON.stringify(badSummary)} to fail closed`
       );
     }
   } finally {
