@@ -300,3 +300,290 @@ test("summon rejects unsafe shell adapters, enforces hard timeout (exit 3), and 
     rmSafe(tmp);
   }
 });
+
+test("summon regressions: --execute false stays dry-run, blocks internal prompt-file & unsafe options, pins --revision, includes full proposals in vote prompt, includes --state-dir in review prompt, and redacts adapter args in status/events", () => {
+  const tmp = makeTempDir("summon-regressions");
+  const stateDir = path.join(tmp, "state");
+  try {
+    assert.equal(runCoop(["init", "--state-dir", stateDir]).status, 0);
+
+    const markerFile = path.join(tmp, "should-not-exist.txt");
+    const mockPeer = path.join(tmp, "mock-peer.mjs");
+    fs.writeFileSync(
+      mockPeer,
+      `
+import fs from "node:fs";
+const stdin = fs.readFileSync(0, "utf8");
+fs.writeFileSync(${JSON.stringify(markerFile)}, "EXECUTED", "utf8");
+process.stdout.write(JSON.stringify({ stdin }));
+`,
+      "utf8"
+    );
+
+    // Configure adapter with a secret-like arg to verify redaction in status & init events
+    const cfgPath = path.join(stateDir, "config.json");
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+    cfg.summonAdapters = {
+      mockpeer: {
+        cmd: process.execPath,
+        args: [mockPeer, "--token=SECRET_ADAPTER_ARG_999"],
+        modelFlag: "--model",
+        effortFlag: "--effort",
+      },
+    };
+    fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), "utf8");
+
+    // 1. --execute false MUST stay dry-run and NEVER spawn the child!
+    const dryFalse = runCoop([
+      "summon",
+      "--state-dir",
+      stateDir,
+      "--peer",
+      "mockpeer",
+      "--task",
+      "custom",
+      "--prompt",
+      "Should not run",
+      "--execute",
+      "false",
+      "--json",
+    ]);
+    assert.equal(dryFalse.status, 0, dryFalse.stderr);
+    const dryJson = JSON.parse(dryFalse.stdout);
+    assert.equal(dryJson.dryRun, true);
+    assert.equal(dryJson.executed, false);
+    assert.equal(fs.existsSync(markerFile), false);
+
+    // 2. Extra unexpected positional argument rejected (exit 64)
+    assert.equal(
+      runCoop([
+        "summon",
+        "stray-arg",
+        "--state-dir",
+        stateDir,
+        "--peer",
+        "mockpeer",
+        "--task",
+        "custom",
+        "--prompt",
+        "hi",
+      ]).status,
+      64
+    );
+
+    // 3. Disallowed metacharacters in --model or --effort rejected (exit 64)
+    assert.equal(
+      runCoop([
+        "summon",
+        "--state-dir",
+        stateDir,
+        "--peer",
+        "mockpeer",
+        "--task",
+        "custom",
+        "--prompt",
+        "hi",
+        "--model",
+        'gpt"&whoami',
+      ]).status,
+      64
+    );
+
+    // 4. status & init events MUST redact custom adapter arguments
+    assert.equal(runCoop(["init", "--state-dir", stateDir]).status, 0);
+    const st = runCoop(["status", "--state-dir", stateDir, "--json"]);
+    assert.equal(st.status, 0, st.stderr);
+    assert.doesNotMatch(st.stdout, /SECRET_ADAPTER_ARG_999/);
+    const evs = fs.readFileSync(path.join(stateDir, "events.jsonl"), "utf8");
+    assert.doesNotMatch(evs, /SECRET_ADAPTER_ARG_999/);
+
+    // 5. Internal council critique path blocked as --prompt-file (exit 64)
+    assert.equal(
+      runCoop([
+        "council",
+        "open",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "sec-topic",
+        "--agent",
+        "antigravity",
+        "--summary",
+        "Security review",
+        "--proposal",
+        "ORIGINAL_BODY_TEXT_111",
+        "--peers",
+        "claude,codex",
+      ]).status,
+      0
+    );
+    assert.equal(
+      runCoop([
+        "council",
+        "critique",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "sec-topic",
+        "--agent",
+        "claude",
+        "--body",
+        "SEALED_SECRET_PROMPT_222",
+      ]).status,
+      0
+    );
+    const sealedPath = path.join(
+      stateDir,
+      "councils",
+      "sec-topic",
+      "rev-1",
+      "critiques",
+      "claude.md"
+    );
+    assert.equal(
+      runCoop([
+        "summon",
+        "--state-dir",
+        stateDir,
+        "--peer",
+        "mockpeer",
+        "--task",
+        "custom",
+        "--prompt-file",
+        sealedPath,
+      ]).status,
+      64
+    );
+
+    // 6. Critique prompt includes --revision 1; vote prompt includes BOTH original & revised body + --revision 1
+    const critDry = runCoop([
+      "summon",
+      "--state-dir",
+      stateDir,
+      "--peer",
+      "codex",
+      "--adapter",
+      "mockpeer",
+      "--task",
+      "critique",
+      "--topic",
+      "sec-topic",
+      "--json",
+    ]);
+    assert.equal(critDry.status, 0, critDry.stderr);
+    assert.match(JSON.parse(critDry.stdout).promptPreview, /--revision 1/);
+
+    assert.equal(
+      runCoop([
+        "council",
+        "critique",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "sec-topic",
+        "--agent",
+        "codex",
+        "--body",
+        "Codex critique",
+      ]).status,
+      0
+    );
+    const revFile = path.join(tmp, "rev.md");
+    fs.writeFileSync(revFile, "REVISED_BODY_TEXT_333", "utf8");
+    assert.equal(
+      runCoop([
+        "council",
+        "rebut",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "sec-topic",
+        "--agent",
+        "antigravity",
+        "--body",
+        "Rebuttal text",
+        "--revised-file",
+        revFile,
+      ]).status,
+      0
+    );
+
+    const voteExec = runCoop([
+      "summon",
+      "--state-dir",
+      stateDir,
+      "--peer",
+      "codex",
+      "--adapter",
+      "mockpeer",
+      "--task",
+      "vote",
+      "--topic",
+      "sec-topic",
+      "--execute",
+      "--json",
+    ]);
+    assert.equal(voteExec.status, 0, voteExec.stderr);
+    const votePrompt = JSON.parse(JSON.parse(voteExec.stdout).stdout).stdin;
+    assert.match(votePrompt, /ORIGINAL_BODY_TEXT_111/);
+    assert.match(votePrompt, /REVISED_BODY_TEXT_333/);
+    assert.match(votePrompt, /--revision 1/);
+
+    // 7. Review prompt includes --state-dir (run with --cwd tmp outside git so synthetic 40-hex SHA is accepted)
+    const fakeSha = "a".repeat(40);
+    const revDry = runCoop([
+      "summon",
+      "--state-dir",
+      stateDir,
+      "--cwd",
+      tmp,
+      "--peer",
+      "mockpeer",
+      "--task",
+      "review",
+      "--sha",
+      fakeSha,
+      "--author",
+      "antigravity",
+      "--json",
+    ]);
+    assert.equal(revDry.status, 0, revDry.stderr);
+    assert.match(JSON.parse(revDry.stdout).promptPreview, /--state-dir/);
+
+    // 8. Process-tree timeout terminates parent AND spawned grandchild holding stdio cleanly within bounded time
+    const treeParent = path.join(tmp, "tree-parent.mjs");
+    fs.writeFileSync(
+      treeParent,
+      `
+import { spawn } from "node:child_process";
+spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { stdio: "inherit" });
+setTimeout(() => {}, 30000);
+`,
+      "utf8"
+    );
+    cfg.summonAdapters.tree = { cmd: process.execPath, args: [treeParent] };
+    fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), "utf8");
+    const tStart = Date.now();
+    const treeRes = runCoop([
+      "summon",
+      "--state-dir",
+      stateDir,
+      "--peer",
+      "tree",
+      "--task",
+      "custom",
+      "--prompt",
+      "timeout tree test",
+      "--timeout",
+      "1",
+      "--execute",
+      "--json",
+    ]);
+    const elapsedMs = Date.now() - tStart;
+    assert.equal(treeRes.status, 3, treeRes.stderr);
+    assert.equal(JSON.parse(treeRes.stdout).timedOut, true);
+    assert.ok(elapsedMs < 10000, `Expected bounded timeout termination, took ${elapsedMs}ms`);
+  } finally {
+    rmSafe(tmp);
+  }
+});

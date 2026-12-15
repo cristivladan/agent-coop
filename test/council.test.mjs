@@ -389,7 +389,39 @@ test("council enforces protocol-level blind sealing until quorum, 1-round rebutt
       4
     );
 
-    // Auto resolve records MAJORITY_WITH_DISSENT and preserves dissent verbatim
+    // Cannot override a voted MAJORITY_WITH_DISSENT decision text (exit 64)
+    assert.equal(
+      runCoop([
+        "council",
+        "resolve",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "pricing-v2",
+        "--agent",
+        "antigravity",
+        "--decision",
+        "Arbitrary replacement text nobody voted on",
+      ]).status,
+      64
+    );
+
+    // Non-participant cannot resolve when roster is explicit (exit 4)
+    assert.equal(
+      runCoop([
+        "council",
+        "resolve",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "pricing-v2",
+        "--agent",
+        "outsider",
+      ]).status,
+      4
+    );
+
+    // Auto resolve records MAJORITY_WITH_DISSENT bound to voted revised proposal and preserves dissent verbatim
     const res = runCoop([
       "council",
       "resolve",
@@ -399,13 +431,14 @@ test("council enforces protocol-level blind sealing until quorum, 1-round rebutt
       "pricing-v2",
       "--agent",
       "antigravity",
-      "--decision",
-      "Launch 99/149 RON tiers with 1-click migration",
+      "--rationale",
+      "Validated after 2 peer critiques and 1 rebuttal.",
       "--json",
     ]);
     assert.equal(res.status, 0, res.stderr);
     const resolved = JSON.parse(res.stdout);
     assert.equal(resolved.status, "MAJORITY_WITH_DISSENT");
+    assert.match(resolved.resolution.decision, /Pricing Redesign v2/);
     assert.equal(resolved.resolution.minorityDissents.length, 1);
     assert.equal(resolved.resolution.minorityDissents[0].agent, "claude");
     assert.equal(resolved.resolution.caveats.length, 1);
@@ -437,7 +470,7 @@ test("council enforces protocol-level blind sealing until quorum, 1-round rebutt
       4
     );
 
-    // Reopening WITH --new-evidence increments revision cleanly
+    // Reopening WITH --new-evidence increments revision cleanly and preserves prior history in board.md & decisions.md
     const reopen = runCoop([
       "council",
       "open",
@@ -462,6 +495,32 @@ test("council enforces protocol-level blind sealing until quorum, 1-round rebutt
     assert.equal(rev2.revision, 2);
     assert.equal(rev2.phase, "CRITIQUE");
     assert.equal(rev2.critiques.length, 0);
+
+    const rev2Board = fs.readFileSync(path.join(stateDir, "board.md"), "utf8");
+    const rev2Decisions = fs.readFileSync(path.join(stateDir, "decisions.md"), "utf8");
+    assert.match(rev2Board, /Prior Revisions/);
+    assert.match(rev2Board, /Prefers 199 RON\/mo B2B cabinet subscription/);
+    assert.match(rev2Decisions, /Prior Revisions/);
+    assert.match(rev2Decisions, /Prefers 199 RON\/mo B2B cabinet subscription/);
+
+    // Stale --revision 1 critique MUST be rejected against rev 2 (exit 4)
+    assert.equal(
+      runCoop([
+        "council",
+        "critique",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "pricing-v2",
+        "--revision",
+        "1",
+        "--agent",
+        "claude",
+        "--body",
+        "Stale critique from rev 1",
+      ]).status,
+      4
+    );
   } finally {
     rmSafe(tmp);
   }
@@ -1094,6 +1153,383 @@ test("multiprocess concurrent blind critiques serialize safely and trigger auto-
     const view = JSON.parse(readRes.stdout);
     assert.equal(view.blindStatus, "REVEALED");
     assert.equal(view.critiques.length, 3);
+  } finally {
+    rmSafe(tmp);
+  }
+});
+
+test("regressions: case-insensitive topic collision, SHA-256 verification, internal path blocking, voting freeze, needs-human precedence, --no-* flags, verbatim dissent, and corrupt-council isolation", () => {
+  const tmp = makeTempDir("council-regressions");
+  const stateDir = path.join(tmp, "state");
+  try {
+    assert.equal(runCoop(["init", "--state-dir", stateDir]).status, 0);
+
+    // 1. Case-insensitive topic canonicalization: opening ABC while abc is open MUST fail (exit 4)
+    assert.equal(
+      runCoop([
+        "council",
+        "open",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "abc",
+        "--agent",
+        "antigravity",
+        "--summary",
+        "Case test",
+        "--proposal",
+        "Original proposal",
+        "--peers",
+        "claude,codex,grok,gemini",
+        "--quorum",
+        "2",
+      ]).status,
+      0
+    );
+    assert.equal(
+      runCoop([
+        "council",
+        "open",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "ABC",
+        "--agent",
+        "antigravity",
+        "--summary",
+        "Colliding uppercase topic",
+        "--proposal",
+        "Must fail",
+        "--peers",
+        "claude,codex",
+      ]).status,
+      4
+    );
+
+    // 2. Sealed critique cannot be leaked via --body-file on council open OR debate open
+    assert.equal(
+      runCoop([
+        "council",
+        "critique",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "abc",
+        "--agent",
+        "claude",
+        "--body",
+        "SEALED_INTERNAL_SECRET_777",
+      ]).status,
+      0
+    );
+    const internalCritiquePath = path.join(
+      stateDir,
+      "councils",
+      "abc",
+      "rev-1",
+      "critiques",
+      "claude.md"
+    );
+    assert.equal(
+      runCoop([
+        "council",
+        "open",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "exfil-council",
+        "--agent",
+        "codex",
+        "--summary",
+        "Attempt exfil",
+        "--body-file",
+        internalCritiquePath,
+      ]).status,
+      64
+    );
+    assert.equal(
+      runCoop([
+        "debate",
+        "open",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "exfil-debate",
+        "--agent",
+        "codex",
+        "--summary",
+        "Attempt exfil",
+        "--body-file",
+        internalCritiquePath,
+      ]).status,
+      64
+    );
+
+    // Second critique reaches quorum -> auto-reveal
+    assert.equal(
+      runCoop([
+        "council",
+        "critique",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "abc",
+        "--agent",
+        "codex",
+        "--body",
+        "Codex critique",
+      ]).status,
+      0
+    );
+
+    // 3. Once voting starts, proposer CANNOT submit late rebuttal (exit 4)
+    assert.equal(
+      runCoop([
+        "council",
+        "vote",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "abc",
+        "--revision",
+        "1",
+        "--agent",
+        "antigravity",
+        "--verdict",
+        "approve",
+      ]).status,
+      0
+    );
+    assert.equal(
+      runCoop([
+        "council",
+        "rebut",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "abc",
+        "--agent",
+        "antigravity",
+        "--body",
+        "Late rebuttal after vote started",
+      ]).status,
+      4
+    );
+
+    // 4. --no-note MUST NOT satisfy mandatory dissent reasoning (exit 64)
+    assert.equal(
+      runCoop([
+        "council",
+        "vote",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "abc",
+        "--agent",
+        "claude",
+        "--verdict",
+        "dissent",
+        "--no-note",
+      ]).status,
+      64
+    );
+
+    // 5. Multiline file-based dissent preserved verbatim + mandatory needs-human overrides --mode majority-with-dissent
+    const dissentFile = path.join(tmp, "claude-dissent.md");
+    fs.writeFileSync(
+      dissentFile,
+      "Line 1 summary of dissent.\n\nLine 2 FULL_VERBATIM_DISSENT_DETAIL_999 beyond first line.\n",
+      "utf8"
+    );
+    assert.equal(
+      runCoop([
+        "council",
+        "vote",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "abc",
+        "--agent",
+        "claude",
+        "--verdict",
+        "dissent",
+        "--body-file",
+        dissentFile,
+      ]).status,
+      0
+    );
+    assert.equal(
+      runCoop([
+        "council",
+        "vote",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "abc",
+        "--agent",
+        "codex",
+        "--verdict",
+        "approve",
+      ]).status,
+      0
+    );
+    assert.equal(
+      runCoop([
+        "council",
+        "vote",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "abc",
+        "--agent",
+        "grok",
+        "--verdict",
+        "approve",
+      ]).status,
+      0
+    );
+    assert.equal(
+      runCoop([
+        "council",
+        "vote",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "abc",
+        "--agent",
+        "gemini",
+        "--verdict",
+        "needs-human",
+        "--note",
+        "Founder must weigh brand risk.",
+      ]).status,
+      0
+    );
+
+    // Explicit majority-with-dissent MUST be rejected when a needs-human vote exists (exit 4)
+    assert.equal(
+      runCoop([
+        "council",
+        "resolve",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "abc",
+        "--agent",
+        "antigravity",
+        "--mode",
+        "majority-with-dissent",
+      ]).status,
+      4
+    );
+
+    // Auto resolve yields NEEDS_HUMAN and preserves FULL verbatim dissent in BOTH board.md & decisions.md
+    const rEsc = runCoop([
+      "council",
+      "resolve",
+      "--state-dir",
+      stateDir,
+      "--topic",
+      "abc",
+      "--agent",
+      "antigravity",
+      "--json",
+    ]);
+    assert.equal(rEsc.status, 0, rEsc.stderr);
+    assert.equal(JSON.parse(rEsc.stdout).status, "NEEDS_HUMAN");
+    const boardTxt = fs.readFileSync(path.join(stateDir, "board.md"), "utf8");
+    const decTxt = fs.readFileSync(path.join(stateDir, "decisions.md"), "utf8");
+    assert.match(boardTxt, /FULL_VERBATIM_DISSENT_DETAIL_999/);
+    assert.match(decTxt, /FULL_VERBATIM_DISSENT_DETAIL_999/);
+
+    // 6. --no-new-evidence MUST NOT reopen frozen topic (exit 4)
+    assert.equal(
+      runCoop([
+        "council",
+        "open",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "abc",
+        "--agent",
+        "antigravity",
+        "--summary",
+        "Bypass with --no-new-evidence",
+        "--proposal",
+        "Should fail",
+        "--no-new-evidence",
+      ]).status,
+      4
+    );
+
+    // 7. SHA-256 artifact integrity verification fails closed when artifact is tampered on disk (exit 4)
+    fs.writeFileSync(internalCritiquePath, "TAMPERED_CONTENT", "utf8");
+    assert.equal(
+      runCoop([
+        "council",
+        "read",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "abc",
+      ]).status,
+      4
+    );
+
+    // 8. Valid-JSON schema corruption (bad vote verdict / incomplete reveal) fails closed on council
+    //    WITHOUT breaking legacy debate open or status!
+    const badEvent = JSON.stringify({
+      schemaVersion: 1,
+      ts: new Date().toISOString(),
+      action: "vote",
+      topicId: "abc",
+      agent: "codex",
+      verdict: "corrupted-verdict",
+    });
+    fs.appendFileSync(path.join(stateDir, "councils.jsonl"), badEvent + "\n", "utf8");
+    assert.equal(
+      runCoop(["council", "list", "--state-dir", stateDir]).status,
+      4
+    );
+
+    // Legacy debate & status remain functional and report councilError cleanly
+    const legacyDebate = runCoop([
+      "debate",
+      "open",
+      "--state-dir",
+      stateDir,
+      "--topic",
+      "legacy-d",
+      "--agent",
+      "ABC",
+      "--summary",
+      "Legacy debate still works",
+      "--proposal",
+      "Keep working",
+    ]);
+    assert.equal(legacyDebate.status, 0, legacyDebate.stderr);
+
+    // Case-insensitive self-reply on debate MUST be blocked (exit 4)
+    assert.equal(
+      runCoop([
+        "debate",
+        "reply",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "legacy-d",
+        "--agent",
+        "abc",
+        "--stance",
+        "agree",
+      ]).status,
+      4
+    );
+
+    const stRes = runCoop(["status", "--state-dir", stateDir, "--json"]);
+    assert.equal(stRes.status, 0, stRes.stderr);
+    const stJson = JSON.parse(stRes.stdout);
+    assert.ok(stJson.councilError);
   } finally {
     rmSafe(tmp);
   }

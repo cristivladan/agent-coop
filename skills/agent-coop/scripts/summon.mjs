@@ -1,20 +1,30 @@
 /**
  * agent-coop Safe CLI Peer Summoner (zero dependencies).
  *
- * Opt-in, explicit peer invocation with bank-grade safety guarantees:
+ * Opt-in, explicit peer invocation with safety guarantees:
  * 1. Dry-run by default: NEVER spawns a subprocess unless `--execute` is explicitly passed.
- * 2. No shell interpolation: always spawns allowlisted executables with `shell: false`
- *    (or Windows `.cmd` safe wrapper) and delivers the assembled prompt exclusively via stdin.
- * 3. Blind-critique preserving: when summoning for `--task critique --topic <id>`, reads the
- *    council through `buildCouncilView(..., peer)` so sealed critiques are NEVER leaked into
- *    the summoned peer's prompt!
- * 4. Hard timeout guard + sanitized audit logging (no prompt text or secrets in `events.jsonl`).
+ * 2. Safe argument validation & stdin delivery:
+ *    - Rejects `shell: true` adapters (`exit 64`).
+ *    - Validates `--model` and `--effort` against safe identifier patterns.
+ *    - On Windows, rejects `.cmd`/`.bat` adapters when any argument contains cmd.exe
+ *      metacharacters (`"&|<>^()%!\r\n`) so batch wrappers cannot be command-injected.
+ *    - Delivers prompts exclusively via stdin; rejects internal `<stateDir>/councils/`
+ *      paths as `--prompt-file`.
+ * 3. Blind-critique & revision preserving:
+ *    - Builds critique prompts through `buildCouncilView(..., peer)` so sealed critiques
+ *      are never leaked, and includes `--revision <N>` in every generated command.
+ *    - Includes full proposal & revised proposal in `--task vote` prompts, and `--state-dir`
+ *      in `--task review` prompts.
+ * 4. Process-tree timeout termination (`taskkill /T /F` on Windows, process group kill on POSIX)
+ *    + bounded pipe close + redacted audit logging.
  */
 
 import fs from "node:fs";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
+  canonicalTopicKey,
+  assertExternalInputPath,
   getCouncilPaths,
   readCouncilsStrict,
   replayCouncils,
@@ -25,6 +35,8 @@ const MAX_PROMPT_BYTES = 512 * 1024;
 const MAX_OUTPUT_BYTES = 10 * 1024 * 1024;
 const DEFAULT_TIMEOUT_SEC = 300;
 const MAX_TIMEOUT_SEC = 3600;
+const SAFE_OPTION_RE = /^[a-zA-Z0-9._:/@-]{1,128}$/;
+const UNSAFE_BATCH_META_RE = /["&|<>^()%!\r\n]/;
 
 const VALID_TASKS = new Set(["critique", "rebut", "vote", "review", "custom"]);
 
@@ -42,6 +54,17 @@ const BUILTIN_ADAPTERS = {
     effortConfigKey: "model_reasoning_effort",
   },
 };
+
+function validateSafeOptionValue(val, label, CliError) {
+  if (!val) return null;
+  if (!SAFE_OPTION_RE.test(val)) {
+    throw new CliError(
+      `Invalid ${label} "${val}": contains disallowed characters (allowed: letters, digits, . _ : / @ -).`,
+      64
+    );
+  }
+  return val;
+}
 
 function validateAdapter(name, adapter, CliError) {
   if (!adapter || typeof adapter !== "object" || Array.isArray(adapter)) {
@@ -97,7 +120,6 @@ function resolveAdapter(peer, adapterName, cfg, CliError) {
       adapter: validateAdapter(requested, customMap[requested], CliError),
     };
   }
-  // Match builtin by exact name or prefix (e.g. "claude-opus" -> "claude")
   for (const key of Object.keys(BUILTIN_ADAPTERS)) {
     if (requested === key || requested.startsWith(`${key}-`)) {
       return {
@@ -112,10 +134,26 @@ function resolveAdapter(peer, adapterName, cfg, CliError) {
   );
 }
 
-function buildAdapterArgv(adapter, { model, effort }) {
+function buildAdapterArgv(adapter, { model, effort, CliError }) {
+  const errCtor =
+    CliError ||
+    class FallbackCliError extends Error {
+      constructor(m, code) {
+        super(m);
+        this.exitCode = code;
+      }
+    };
   const args = [...adapter.args];
-  const effectiveModel = model || adapter.defaultModel;
-  const effectiveEffort = effort || adapter.defaultEffort;
+  const effectiveModel = validateSafeOptionValue(
+    model || adapter.defaultModel,
+    "--model",
+    errCtor
+  );
+  const effectiveEffort = validateSafeOptionValue(
+    effort || adapter.defaultEffort,
+    "--effort",
+    errCtor
+  );
   if (effectiveModel && adapter.modelFlag) {
     args.push(adapter.modelFlag, effectiveModel);
   }
@@ -143,25 +181,48 @@ function isRunnableFile(filePath) {
   }
 }
 
-function executableExists(rawCmd, resolveWindowsExecutable) {
-  const resolved = resolveWindowsExecutable(rawCmd);
+function resolveExecutableForCwd(rawCmd, cwd, resolveWindowsExecutable) {
+  const hasSep = rawCmd.includes("\\") || rawCmd.includes("/");
+  const candidate =
+    hasSep && !path.isAbsolute(rawCmd) ? path.resolve(cwd, rawCmd) : rawCmd;
+  const resolved = resolveWindowsExecutable(candidate);
   if (resolved.cmd.includes(path.sep) || resolved.cmd.includes("/")) {
-    return isRunnableFile(resolved.cmd);
+    return {
+      cmd: resolved.cmd,
+      isBatch: resolved.isBatch,
+      found: isRunnableFile(resolved.cmd),
+    };
   }
   const pathEnv = process.env.PATH || process.env.Path || "";
   const dirs = pathEnv.split(path.delimiter).filter(Boolean);
-  const candidates =
-    process.platform === "win32"
-      ? [resolved.cmd, `${resolved.cmd}.exe`, `${resolved.cmd}.cmd`, `${resolved.cmd}.bat`]
-      : [resolved.cmd];
+  const exts =
+    process.platform === "win32" ? ["", ".exe", ".com", ".cmd", ".bat"] : [""];
   for (const dir of dirs) {
-    for (const c of candidates) {
-      if (isRunnableFile(path.join(dir, c))) {
-        return true;
+    for (const ext of exts) {
+      const full = path.join(dir, resolved.cmd + ext);
+      if (isRunnableFile(full)) {
+        const lower = full.toLowerCase();
+        return {
+          cmd: full,
+          isBatch: lower.endsWith(".cmd") || lower.endsWith(".bat"),
+          found: true,
+        };
       }
     }
   }
-  return false;
+  return { cmd: resolved.cmd, isBatch: resolved.isBatch, found: false };
+}
+
+function assertBatchSafeArgs(resolvedCmd, args, CliError) {
+  if (process.platform !== "win32" || !resolvedCmd.isBatch) return;
+  for (const part of [resolvedCmd.cmd, ...args]) {
+    if (UNSAFE_BATCH_META_RE.test(String(part))) {
+      throw new CliError(
+        `UNSAFE_BATCH_ARG: Windows batch (.cmd/.bat) adapter refuses unsafe cmd.exe metacharacters in argument "${String(part).slice(0, 40)}". Use a native .exe executable instead.`,
+        64
+      );
+    }
+  }
 }
 
 function buildSummonPrompt({
@@ -195,7 +256,7 @@ function buildSummonPrompt({
       "Instructions:",
       "1. Independently inspect the diff and tests for the target commit SHA.",
       "2. Record your real verdict via:",
-      `   coop review record --agent ${peer}${author ? ` --author ${author}` : ""} --sha ${commitSha || "<HEAD>"} --verdict approve|request-changes --summary "<findings>"`,
+      `   coop review record --state-dir "${stateDir}" --agent ${peer}${author ? ` --author ${author}` : ""} --sha ${commitSha || "<HEAD>"} --verdict approve|request-changes --summary "<findings>"`,
       extraPrompt ? `\nAdditional context:\n${extraPrompt}` : null,
     ].filter((l) => l !== null);
     return lines.join("\n") + "\n";
@@ -214,14 +275,14 @@ function buildSummonPrompt({
     readJsonLinesStrict,
     CliError
   );
-  const topics = replayCouncils(events);
-  const topic = topics.get(topicId);
+  const topics = replayCouncils(events, CliError);
+  const topic = topics.get(canonicalTopicKey(topicId));
   if (!topic) {
     throw new CliError(`Council "${topicId}" does not exist.`, 4);
   }
 
   // Build caller-scoped view so sealed peer critiques are NEVER exposed!
-  const view = buildCouncilView(stateDir, topic, peer, true);
+  const view = buildCouncilView(stateDir, topic, peer, true, CliError);
 
   if (task === "critique") {
     const lines = [
@@ -237,8 +298,8 @@ function buildSummonPrompt({
       "",
       "## Your Task",
       "Provide an independent, adversarial critique with concrete evidence and counter-proposals.",
-      `Submit your critique via:`,
-      `  coop council critique --state-dir "${stateDir}" --topic ${view.topicId} --agent ${peer} --stance support|concern|counter --body-file <your-critique.md>`,
+      `Submit your critique pinned to revision ${view.revision} via:`,
+      `  coop council critique --state-dir "${stateDir}" --topic ${view.topicId} --revision ${view.revision} --agent ${peer} --stance support|concern|counter --body-file <your-critique.md>`,
       extraPrompt ? `\nAdditional instructions:\n${extraPrompt}` : null,
     ].filter((l) => l !== null);
     return lines.join("\n") + "\n";
@@ -247,7 +308,7 @@ function buildSummonPrompt({
   if (task === "rebut") {
     if (!view.revealed) {
       throw new CliError(
-        `CRITIQUES_SEALED: Cannot summon rebuttal on "${topicId}" before critiques are revealed.`,
+        `CRITIQUES_SEALED: Cannot summon rebuttal on "${topic.topicId}" before critiques are revealed.`,
         4
       );
     }
@@ -258,7 +319,7 @@ function buildSummonPrompt({
       )
       .join("\n\n");
     const lines = [
-      `You are "${peer}" (proposer) writing the single allowed rebuttal for council "${view.topicId}".`,
+      `You are "${peer}" (proposer) writing the single allowed rebuttal for council "${view.topicId}" (rev ${view.revision}).`,
       "",
       "## Original Proposal",
       view.body || view.proposal,
@@ -268,57 +329,104 @@ function buildSummonPrompt({
       "",
       "## Your Task",
       "Address each critique honestly, accept stronger points, rebut weak ones with evidence, and submit via:",
-      `  coop council rebut --state-dir "${stateDir}" --topic ${view.topicId} --agent ${peer} --body-file <your-rebuttal.md>`,
+      `  coop council rebut --state-dir "${stateDir}" --topic ${view.topicId} --revision ${view.revision} --agent ${peer} --body-file <your-rebuttal.md>`,
       extraPrompt ? `\nAdditional instructions:\n${extraPrompt}` : null,
     ].filter((l) => l !== null);
     return lines.join("\n") + "\n";
   }
 
-  // task === "vote"
+  // task === "vote" — include FULL proposal, revised proposal (if any), critiques & rebuttal!
   if (!view.revealed) {
     throw new CliError(
-      `CRITIQUES_SEALED: Cannot summon vote on "${topicId}" before critiques are revealed.`,
+      `CRITIQUES_SEALED: Cannot summon vote on "${topic.topicId}" before critiques are revealed.`,
       4
     );
   }
   const critiqueSummary = view.critiques
-    .map((c) => `- ${c.agent} [${c.stance}]: ${c.summary}`)
-    .join("\n");
+    .map((c) => `### ${c.agent} [${c.stance}]\n${c.body || c.summary}`)
+    .join("\n\n");
   const lines = [
-    `You are "${peer}" casting your final council vote on "${view.topicId}" (rev ${view.revision}).`,
+    `You are "${peer}" casting your final council vote on "${view.topicId}" (rev ${view.revision}, target digest ${view.activeTargetSha256.slice(0, 12)}).`,
     "",
     "## Proposal Summary",
     view.summary,
     "",
-    "## Critiques",
+    "## Original Proposal Body",
+    view.body || view.proposal,
+    view.rebuttal?.revisedBody
+      ? `\n## Revised Proposal Body (Voting Target)\n${view.rebuttal.revisedBody}`
+      : null,
+    "",
+    "## Revealed Critiques",
     critiqueSummary || "(none)",
     view.rebuttal
       ? `\n## Proposer Rebuttal\n${view.rebuttal.body || view.rebuttal.summary}`
-      : "",
+      : null,
     "",
     "## Your Task",
-    "Cast one verdict (`approve`, `approve-with-caveat`, `dissent`, or `needs-human`) via:",
-    `  coop council vote --state-dir "${stateDir}" --topic ${view.topicId} --agent ${peer} --verdict <verdict> --note "<reason>"`,
+    `Cast one verdict (\`approve\`, \`approve-with-caveat\`, \`dissent\`, or \`needs-human\`) pinned to revision ${view.revision} via:`,
+    `  coop council vote --state-dir "${stateDir}" --topic ${view.topicId} --revision ${view.revision} --agent ${peer} --verdict <verdict> --note "<reason>"`,
     extraPrompt ? `\nAdditional instructions:\n${extraPrompt}` : null,
   ].filter((l) => l !== null);
   return lines.join("\n") + "\n";
 }
 
+function killProcessTree(child) {
+  if (!child || !child.pid) return;
+  if (process.platform === "win32") {
+    try {
+      spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+        stdio: "ignore",
+        windowsHide: true,
+        timeout: 5000,
+      });
+    } catch {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+    }
+    return;
+  }
+  try {
+    process.kill(-child.pid, "SIGTERM");
+  } catch {
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      // ignore
+    }
+  }
+  setTimeout(() => {
+    try {
+      process.kill(-child.pid, "SIGKILL");
+    } catch {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+    }
+  }, 500).unref();
+}
+
 function spawnWithStdinTimeout({
-  argv,
+  resolvedExec,
+  args,
   cwd,
   stdinText,
   timeoutSec,
-  resolveWindowsExecutable,
   quoteForCmdExe,
 }) {
   return new Promise((resolve, reject) => {
-    const [rawCmd, ...args] = argv;
-    const resolved = resolveWindowsExecutable(rawCmd);
+    const useProcessGroup = process.platform !== "win32";
     let child;
-    if (process.platform === "win32" && resolved.isBatch) {
+    if (process.platform === "win32" && resolvedExec.isBatch) {
       const comspec = process.env.ComSpec || "cmd.exe";
-      const fullCmdLine = [resolved.cmd, ...args].map(quoteForCmdExe).join(" ");
+      const fullCmdLine = [resolvedExec.cmd, ...args]
+        .map(quoteForCmdExe)
+        .join(" ");
       child = spawn(comspec, ["/d", "/s", "/c", `"${fullCmdLine}"`], {
         cwd,
         stdio: ["pipe", "pipe", "pipe"],
@@ -326,10 +434,11 @@ function spawnWithStdinTimeout({
         windowsHide: true,
       });
     } else {
-      child = spawn(resolved.cmd, args, {
+      child = spawn(resolvedExec.cmd, args, {
         cwd,
         stdio: ["pipe", "pipe", "pipe"],
         shell: false,
+        detached: useProcessGroup,
         windowsHide: true,
       });
     }
@@ -340,22 +449,39 @@ function spawnWithStdinTimeout({
     let stderrBytes = 0;
     let truncated = false;
     let timedOut = false;
+    let settled = false;
+    let postTimeoutTimer = null;
     const startMs = Date.now();
 
-    const timer = setTimeout(() => {
-      timedOut = true;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (postTimeoutTimer) clearTimeout(postTimeoutTimer);
       try {
-        child.kill("SIGTERM");
+        child.stdout?.destroy();
+        child.stderr?.destroy();
       } catch {
         // ignore
       }
-      setTimeout(() => {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // ignore
-        }
-      }, 2000).unref();
+      resolve(result);
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killProcessTree(child);
+      // Bound completion even if an orphaned descendant inherited stdio handles
+      postTimeoutTimer = setTimeout(() => {
+        finish({
+          exitCode: 3,
+          timedOut: true,
+          truncated,
+          durationMs: Date.now() - startMs,
+          stdout,
+          stderr,
+        });
+      }, 1500);
+      postTimeoutTimer.unref();
     }, timeoutSec * 1000);
     timer.unref();
 
@@ -377,13 +503,15 @@ function spawnWithStdinTimeout({
     });
 
     child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
+      if (postTimeoutTimer) clearTimeout(postTimeoutTimer);
       reject(err);
     });
 
     child.on("close", (code, signal) => {
-      clearTimeout(timer);
-      resolve({
+      finish({
         exitCode: timedOut ? 3 : signal ? 128 : (code ?? 1),
         timedOut,
         truncated,
@@ -420,7 +548,14 @@ function createSummonHandler(ctx) {
     quoteForCmdExe,
   } = ctx;
 
-  return async function handleSummon(flags) {
+  return async function handleSummon(flags, extraPositionals = []) {
+    if (extraPositionals.length > 0) {
+      throw new CliError(
+        `Unexpected positional argument(s) for summon: ${extraPositionals.join(", ")}. Pass boolean flags as --execute or --execute=false.`,
+        64
+      );
+    }
+
     const cwd = getStringFlag(flags, "cwd")
       ? path.resolve(getStringFlag(flags, "cwd"))
       : process.cwd();
@@ -473,6 +608,7 @@ function createSummonHandler(ctx) {
       const resolved = path.isAbsolute(promptFile)
         ? promptFile
         : path.resolve(cwd, promptFile);
+      assertExternalInputPath(resolved, stateDir, "--prompt-file", CliError);
       let stat;
       try {
         stat = fs.statSync(resolved);
@@ -504,7 +640,15 @@ function createSummonHandler(ctx) {
       cfg,
       CliError
     );
-    const argv = buildAdapterArgv(adapter, { model, effort });
+    const argv = buildAdapterArgv(adapter, { model, effort, CliError });
+    const resolvedExec = resolveExecutableForCwd(
+      argv[0],
+      cwd,
+      resolveWindowsExecutable
+    );
+    const execArgs = argv.slice(1);
+    assertBatchSafeArgs(resolvedExec, execArgs, CliError);
+
     const commandLabel = sanitizeCommandLabel({ cmdArgs: argv });
     const prompt = buildSummonPrompt({
       task,
@@ -517,7 +661,6 @@ function createSummonHandler(ctx) {
       readJsonLinesStrict,
       CliError,
     });
-    const found = executableExists(argv[0], resolveWindowsExecutable);
 
     if (dryRun || !execute) {
       const preview = {
@@ -529,8 +672,8 @@ function createSummonHandler(ctx) {
         topicId,
         commitSha,
         commandLabel,
-        executableFound: found,
-        argv,
+        executableFound: resolvedExec.found,
+        argv: [resolvedExec.cmd, ...execArgs],
         timeoutSec,
         outFile: outFile ? path.resolve(cwd, outFile) : null,
         promptBytes: Buffer.byteLength(prompt, "utf8"),
@@ -538,14 +681,14 @@ function createSummonHandler(ctx) {
       };
       emit(preview, asJson, [
         `[DRY-RUN] Summon preview for peer "${peer}" (adapter=${adapterName}, task=${task})`,
-        `  command:    ${commandLabel} (executableFound=${found})`,
+        `  command:    ${commandLabel} (executableFound=${resolvedExec.found})`,
         `  timeout:    ${timeoutSec}s | promptBytes: ${preview.promptBytes}`,
         `  note:       Re-run with --execute to invoke this peer CLI non-interactively.`,
       ]);
       return;
     }
 
-    if (!found) {
+    if (!resolvedExec.found) {
       const fallback = {
         executed: false,
         dryRun: false,
@@ -568,11 +711,11 @@ function createSummonHandler(ctx) {
     }
 
     const runResult = await spawnWithStdinTimeout({
-      argv,
+      resolvedExec,
+      args: execArgs,
       cwd,
       stdinText: prompt,
       timeoutSec,
-      resolveWindowsExecutable,
       quoteForCmdExe,
     });
 
@@ -629,6 +772,8 @@ function createSummonHandler(ctx) {
 export {
   BUILTIN_ADAPTERS,
   VALID_TASKS,
+  SAFE_OPTION_RE,
+  validateSafeOptionValue,
   validateAdapter,
   resolveAdapter,
   buildAdapterArgv,

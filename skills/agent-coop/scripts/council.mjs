@@ -5,14 +5,21 @@
  * tie-breakers (`coop debate`) are too rigid.
  *
  * Key guarantees:
- * 1. Protocol-enforced Blind Critique (`SEALED` until quorum is reached or explicit `reveal`).
- *    Neither `council read` nor `board.md` leaks another peer's stance, summary, or body
- *    while critiques are sealed.
- * 2. Strictly anti-recursive: at most 1 critique per peer, 1 rebuttal by proposer, 1 final vote
- *    per member, and frozen terminal states requiring `--new-evidence` to reopen.
- * 3. Transparent outcomes: `CONSENSUS`, `MAJORITY_WITH_DISSENT` (every dissent preserved verbatim),
- *    `NEEDS_HUMAN` (flagged `[NEEDS_HUMAN]` in `board.md` & `decisions.md`), and `DEFERRED`.
- * 4. Crash-safe atomic persistence (`councils.jsonl` fail-closed + atomic Markdown files).
+ * 1. Cooperative protocol-enforced Blind Critique (`SEALED` until quorum or `reveal`):
+ *    - Neither `council read`, `council list`, `board.md`, `decisions.md`, nor `summon`
+ *      exposes another peer's stance, summary, path, or body while critiques are sealed.
+ *    - Generic file inputs (`--body-file`, `--revised-file`) reject internal `<stateDir>/councils/`
+ *      paths (with `realpathSync` symlink/junction containment).
+ *    - Note: Local state assumes cooperative local participants; `--agent` is self-declared and
+ *      `<stateDir>` is readable by OS users with directory access.
+ * 2. Case-insensitive topic canonicalization + SHA-256 artifact integrity verification on reads.
+ * 3. Strictly anti-recursive & vote-bound:
+ *    - At most 1 critique per peer, 1 rebuttal by proposer (blocked once voting starts),
+ *      1 vote per participant bound to exact `targetSha256` and `revision`.
+ *    - `--revision <N>` precondition prevents stale critiques/votes from crossing revisions.
+ *    - Frozen terminal states (`CONSENSUS`, `MAJORITY_WITH_DISSENT`, `NEEDS_HUMAN`, `DEFERRED`)
+ *      require `--new-evidence` to open `rev N + 1`; prior revision history is preserved in renders.
+ * 4. Strict fail-closed event & transition validation + single atomic write for critique+auto-reveal.
  */
 
 import fs from "node:fs";
@@ -20,6 +27,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 
 const MAX_BODY_BYTES = 512 * 1024; // 512 KiB per markdown artifact
+const SHA256_RE = /^[0-9a-f]{64}$/;
 
 const VALID_STANCES = new Set(["support", "concern", "counter"]);
 const VALID_VERDICTS = new Set([
@@ -54,6 +62,10 @@ function isTerminalCouncilStatus(status) {
   return TERMINAL_STATUSES.has(status);
 }
 
+function canonicalTopicKey(topicId) {
+  return String(topicId || "").toLowerCase();
+}
+
 function sha256Text(text) {
   return crypto.createHash("sha256").update(text, "utf8").digest("hex");
 }
@@ -69,6 +81,85 @@ function firstMeaningfulLine(text, maxLen = 180) {
     }
   }
   return "";
+}
+
+function normalizePathForCompare(p) {
+  const resolved = path.resolve(p);
+  return process.platform === "win32" || process.platform === "darwin"
+    ? resolved.toLowerCase()
+    : resolved;
+}
+
+function safeRealpath(p) {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+function isPathInsideDir(targetPath, dirPath) {
+  const realTarget = normalizePathForCompare(safeRealpath(targetPath));
+  const realDir = normalizePathForCompare(safeRealpath(dirPath));
+  return (
+    realTarget === realDir || realTarget.startsWith(realDir + path.sep)
+  );
+}
+
+function assertExternalInputPath(resolvedPath, stateDir, label, CliError) {
+  if (!stateDir) return;
+  const councilsDir = path.join(stateDir, "councils");
+  const councilsLog = path.join(stateDir, "councils.jsonl");
+  if (
+    isPathInsideDir(resolvedPath, councilsDir) ||
+    normalizePathForCompare(safeRealpath(resolvedPath)) ===
+      normalizePathForCompare(safeRealpath(councilsLog))
+  ) {
+    throw new CliError(
+      `INTERNAL_STATE_PATH_FORBIDDEN: ${label} cannot reference internal council state paths under "${stateDir}".`,
+      64
+    );
+  }
+}
+
+function assertSafeStorageWritePath(stateDir, relPath, CliError) {
+  const full = path.resolve(stateDir, relPath);
+  const rootReal = normalizePathForCompare(safeRealpath(stateDir));
+  const fullLex = normalizePathForCompare(full);
+  if (fullLex !== rootReal && !fullLex.startsWith(rootReal + path.sep)) {
+    throw new CliError(
+      `STORAGE_PATH_ESCAPE: Artifact path "${relPath}" escapes stateDir.`,
+      4
+    );
+  }
+  // Check existing ancestor chain for symlink/junction escapes
+  let cursor = path.dirname(full);
+  while (cursor && cursor !== path.dirname(cursor)) {
+    if (fs.existsSync(cursor)) {
+      const realCursor = normalizePathForCompare(safeRealpath(cursor));
+      if (
+        realCursor !== rootReal &&
+        !realCursor.startsWith(rootReal + path.sep)
+      ) {
+        throw new CliError(
+          `STORAGE_SYMLINK_ESCAPE: Artifact directory resolves outside stateDir.`,
+          4
+        );
+      }
+      break;
+    }
+    cursor = path.dirname(cursor);
+  }
+  if (fs.existsSync(full)) {
+    const lstat = fs.lstatSync(full);
+    if (lstat.isSymbolicLink() || !isPathInsideDir(full, stateDir)) {
+      throw new CliError(
+        `STORAGE_SYMLINK_ESCAPE: Existing artifact path is a symlink or escapes stateDir.`,
+        4
+      );
+    }
+  }
+  return full;
 }
 
 function normalizeTextInput(raw, label, CliError) {
@@ -94,11 +185,12 @@ function normalizeTextInput(raw, label, CliError) {
   return normalized;
 }
 
-function readBodyInput({ inlineText, filePath, cwd, label, CliError }) {
+function readBodyInput({ inlineText, filePath, cwd, stateDir, label, CliError }) {
   if (filePath) {
     const resolved = path.isAbsolute(filePath)
       ? filePath
       : path.resolve(cwd || process.cwd(), filePath);
+    assertExternalInputPath(resolved, stateDir, label, CliError);
     let stat;
     try {
       stat = fs.statSync(resolved);
@@ -109,7 +201,10 @@ function readBodyInput({ inlineText, filePath, cwd, label, CliError }) {
       );
     }
     if (!stat.isFile()) {
-      throw new CliError(`Path for ${label} is not a regular file: "${filePath}".`, 64);
+      throw new CliError(
+        `Path for ${label} is not a regular file: "${filePath}".`,
+        64
+      );
     }
     if (stat.size > MAX_BODY_BYTES) {
       throw new CliError(
@@ -137,22 +232,60 @@ function getCouncilPaths(stateDir) {
 }
 
 function resolveArtifactPath(stateDir, relPath) {
-  if (!relPath) return null;
+  if (!relPath || typeof relPath !== "string") return null;
   const full = path.resolve(stateDir, relPath);
-  const root = path.resolve(stateDir);
-  if (full !== root && !full.startsWith(root + path.sep)) {
+  if (!isPathInsideDir(full, stateDir)) {
+    return null;
+  }
+  try {
+    const lstat = fs.lstatSync(full);
+    if (lstat.isSymbolicLink() || !lstat.isFile()) {
+      return null;
+    }
+  } catch {
     return null;
   }
   return full;
 }
 
-function readArtifactText(stateDir, relPath) {
+function readArtifactTextVerified(stateDir, relPath, expectedSha256, CliError) {
+  if (!relPath) return null;
   const full = resolveArtifactPath(stateDir, relPath);
-  if (!full) return null;
-  try {
-    return fs.readFileSync(full, "utf8");
-  } catch {
-    return null;
+  if (!full) {
+    throw new CliError(
+      `ARTIFACT_INTEGRITY_ERROR: Stored council artifact "${relPath}" is missing, unreadable, or escapes stateDir.`,
+      4
+    );
+  }
+  const raw = fs.readFileSync(full, "utf8").replace(/\r\n/g, "\n");
+  if (expectedSha256) {
+    const actual = sha256Text(raw);
+    if (actual !== expectedSha256) {
+      throw new CliError(
+        `ARTIFACT_INTEGRITY_ERROR: SHA-256 mismatch for "${relPath}" (expected ${expectedSha256.slice(0, 12)}, got ${actual.slice(0, 12)}).`,
+        4
+      );
+    }
+  }
+  return raw;
+}
+
+function assertNonEmptyString(val, field, ctx, CliError) {
+  if (typeof val !== "string" || !val.trim()) {
+    throw new CliError(
+      `Invalid ${ctx} in councils.jsonl: missing or invalid "${field}" (failing closed).`,
+      4
+    );
+  }
+}
+
+function assertOptionalSha256(val, field, ctx, CliError) {
+  if (val === null || val === undefined) return;
+  if (typeof val !== "string" || !SHA256_RE.test(val)) {
+    throw new CliError(
+      `Invalid ${ctx} in councils.jsonl: malformed SHA-256 in "${field}" (failing closed).`,
+      4
+    );
   }
 }
 
@@ -177,39 +310,129 @@ function validateCouncilEvent(ev, contextLabel, CliError) {
       4
     );
   }
-  if (typeof ev.topicId !== "string" || !ev.topicId.trim()) {
-    throw new CliError(
-      `Invalid ${contextLabel} in councils.jsonl: missing topicId (failing closed).`,
-      4
+  assertNonEmptyString(ev.topicId, "topicId", contextLabel, CliError);
+  assertNonEmptyString(ev.agent, "agent", contextLabel, CliError);
+  assertNonEmptyString(ev.ts, "ts", contextLabel, CliError);
+
+  if (ev.action === "open") {
+    assertNonEmptyString(ev.summary, "summary", contextLabel, CliError);
+    assertNonEmptyString(ev.proposal, "proposal", contextLabel, CliError);
+    if (!Number.isInteger(ev.quorum) || ev.quorum < 1) {
+      throw new CliError(
+        `Invalid ${contextLabel} in councils.jsonl: quorum must be an integer >= 1 (failing closed).`,
+        4
+      );
+    }
+    if (
+      ev.expectedPeers !== undefined &&
+      (!Array.isArray(ev.expectedPeers) ||
+        !ev.expectedPeers.every((p) => typeof p === "string" && p.trim()))
+    ) {
+      throw new CliError(
+        `Invalid ${contextLabel} in councils.jsonl: invalid expectedPeers (failing closed).`,
+        4
+      );
+    }
+    assertOptionalSha256(ev.bodySha256, "bodySha256", contextLabel, CliError);
+  } else if (ev.action === "critique") {
+    if (!VALID_STANCES.has(ev.stance)) {
+      throw new CliError(
+        `Invalid ${contextLabel} in councils.jsonl: unknown critique stance "${ev.stance}" (failing closed).`,
+        4
+      );
+    }
+    if (!ev.summary && !ev.bodyRelPath) {
+      throw new CliError(
+        `Invalid ${contextLabel} in councils.jsonl: critique missing summary and bodyRelPath (failing closed).`,
+        4
+      );
+    }
+    assertOptionalSha256(ev.bodySha256, "bodySha256", contextLabel, CliError);
+  } else if (ev.action === "reveal") {
+    assertNonEmptyString(ev.reason, "reason", contextLabel, CliError);
+  } else if (ev.action === "rebut") {
+    if (!ev.summary && !ev.bodyRelPath) {
+      throw new CliError(
+        `Invalid ${contextLabel} in councils.jsonl: rebuttal missing summary and bodyRelPath (failing closed).`,
+        4
+      );
+    }
+    assertOptionalSha256(ev.bodySha256, "bodySha256", contextLabel, CliError);
+    assertOptionalSha256(
+      ev.revisedSha256,
+      "revisedSha256",
+      contextLabel,
+      CliError
     );
-  }
-  if (typeof ev.agent !== "string" || !ev.agent.trim()) {
-    throw new CliError(
-      `Invalid ${contextLabel} in councils.jsonl: missing agent (failing closed).`,
-      4
+  } else if (ev.action === "vote") {
+    if (!VALID_VERDICTS.has(ev.verdict)) {
+      throw new CliError(
+        `Invalid ${contextLabel} in councils.jsonl: unknown vote verdict "${ev.verdict}" (failing closed).`,
+        4
+      );
+    }
+    if (
+      ["approve-with-caveat", "dissent", "needs-human"].includes(ev.verdict) &&
+      (typeof ev.note !== "string" || !ev.note.trim()) &&
+      !ev.bodyRelPath
+    ) {
+      throw new CliError(
+        `Invalid ${contextLabel} in councils.jsonl: verdict "${ev.verdict}" missing rationale (failing closed).`,
+        4
+      );
+    }
+    assertOptionalSha256(
+      ev.targetSha256,
+      "targetSha256",
+      contextLabel,
+      CliError
     );
+    assertOptionalSha256(ev.bodySha256, "bodySha256", contextLabel, CliError);
+  } else if (ev.action === "resolve") {
+    if (!TERMINAL_STATUSES.has(ev.status)) {
+      throw new CliError(
+        `Invalid ${contextLabel} in councils.jsonl: unknown terminal status "${ev.status}" (failing closed).`,
+        4
+      );
+    }
+    assertNonEmptyString(ev.mode, "mode", contextLabel, CliError);
+    assertNonEmptyString(ev.decision, "decision", contextLabel, CliError);
   }
   return ev;
 }
 
-function readCouncilsStrict(councilsLogPath, readJsonLinesStrict, CliError) {
-  const items = readJsonLinesStrict(councilsLogPath);
-  for (let i = 0; i < items.length; i++) {
-    validateCouncilEvent(items[i], `entry #${i + 1}`, CliError);
-  }
-  return items;
-}
-
-function replayCouncils(events) {
+function replayCouncils(events, CliError = null) {
+  const fail = (msg) => {
+    if (CliError) throw new CliError(msg, 4);
+    const err = new Error(msg);
+    err.exitCode = 4;
+    throw err;
+  };
   const topics = new Map();
-  for (const ev of events) {
-    const id = ev.topicId;
-    if (!id) continue;
+
+  for (let i = 0; i < events.length; i++) {
+    const ev = events[i];
+    if (CliError) {
+      validateCouncilEvent(ev, `entry #${i + 1}`, CliError);
+    }
+    const key = canonicalTopicKey(ev.topicId);
+    if (!key) continue;
 
     if (ev.action === "open") {
-      const prev = topics.get(id);
-      topics.set(id, {
-        topicId: id,
+      const prev = topics.get(key);
+      if (prev && !isTerminalCouncilStatus(prev.status)) {
+        fail(
+          `Corrupted council log at entry #${i + 1}: duplicate open on active topic "${ev.topicId}" (failing closed).`
+        );
+      }
+      if (prev && isTerminalCouncilStatus(prev.status) && !ev.newEvidence) {
+        fail(
+          `Corrupted council log at entry #${i + 1}: reopened frozen topic "${ev.topicId}" without newEvidence (failing closed).`
+        );
+      }
+      topics.set(key, {
+        topicId: ev.topicId,
+        topicKey: key,
         revision: (prev ? prev.revision : 0) + 1,
         status: "OPEN",
         phase: "CRITIQUE",
@@ -225,7 +448,11 @@ function replayCouncils(events) {
         proposal: ev.proposal || "",
         bodyRelPath: ev.bodyRelPath || null,
         bodySha256: ev.bodySha256 || null,
-        expectedPeers: Array.isArray(ev.expectedPeers) ? [...ev.expectedPeers] : [],
+        activeTargetSha256: ev.bodySha256 || sha256Text(ev.proposal || ""),
+        activeTargetRelPath: ev.bodyRelPath || null,
+        expectedPeers: Array.isArray(ev.expectedPeers)
+          ? [...ev.expectedPeers]
+          : [],
         quorum: Number(ev.quorum) || 2,
         reversible: ev.reversible !== false,
         ttlSec: Number(ev.ttlSec) || 600,
@@ -242,36 +469,64 @@ function replayCouncils(events) {
               {
                 revision: prev.revision,
                 status: prev.status,
+                summary: prev.summary,
+                proposal: prev.proposal,
                 resolution: prev.resolution,
               },
             ]
           : [],
       });
     } else if (ev.action === "critique") {
-      const t = topics.get(id);
-      if (!t) continue;
+      const t = topics.get(key);
+      if (!t || isTerminalCouncilStatus(t.status) || t.revealed) {
+        fail(
+          `Corrupted council log at entry #${i + 1}: illegal critique transition on "${ev.topicId}" (failing closed).`
+        );
+      }
+      if (ev.agent.toLowerCase() === t.proposer.toLowerCase()) {
+        fail(
+          `Corrupted council log at entry #${i + 1}: proposer self-critique on "${ev.topicId}" (failing closed).`
+        );
+      }
       t.critiques.push({
         agent: ev.agent,
         model: ev.model || null,
-        stance: ev.stance || "concern",
+        stance: ev.stance,
         summary: ev.summary || "",
         bodyRelPath: ev.bodyRelPath || null,
         bodySha256: ev.bodySha256 || null,
         ts: ev.ts,
       });
     } else if (ev.action === "reveal") {
-      const t = topics.get(id);
-      if (!t) continue;
+      const t = topics.get(key);
+      if (!t || isTerminalCouncilStatus(t.status) || t.revealed) {
+        fail(
+          `Corrupted council log at entry #${i + 1}: illegal reveal transition on "${ev.topicId}" (failing closed).`
+        );
+      }
       t.revealed = true;
-      t.revealReason = ev.reason || "manual_reveal";
+      t.revealReason = ev.reason;
       t.revealedAt = ev.ts;
       t.revealedBy = ev.agent;
-      if (t.phase === "CRITIQUE") {
-        t.phase = "REBUTTAL";
-      }
+      t.phase = "REBUTTAL";
     } else if (ev.action === "rebut") {
-      const t = topics.get(id);
-      if (!t) continue;
+      const t = topics.get(key);
+      if (
+        !t ||
+        isTerminalCouncilStatus(t.status) ||
+        !t.revealed ||
+        t.rebuttal !== null ||
+        t.votes.length > 0
+      ) {
+        fail(
+          `Corrupted council log at entry #${i + 1}: illegal rebuttal transition on "${ev.topicId}" (failing closed).`
+        );
+      }
+      if (ev.agent.toLowerCase() !== t.proposer.toLowerCase()) {
+        fail(
+          `Corrupted council log at entry #${i + 1}: non-proposer rebuttal on "${ev.topicId}" (failing closed).`
+        );
+      }
       t.rebuttal = {
         agent: ev.agent,
         model: ev.model || null,
@@ -280,33 +535,49 @@ function replayCouncils(events) {
         bodySha256: ev.bodySha256 || null,
         revisedRelPath: ev.revisedRelPath || null,
         revisedSha256: ev.revisedSha256 || null,
+        revisedSummary: ev.revisedSummary || null,
         ts: ev.ts,
       };
+      if (ev.revisedSha256) {
+        t.activeTargetSha256 = ev.revisedSha256;
+        t.activeTargetRelPath = ev.revisedRelPath || t.activeTargetRelPath;
+      }
       t.phase = "VOTE";
     } else if (ev.action === "vote") {
-      const t = topics.get(id);
-      if (!t) continue;
+      const t = topics.get(key);
+      if (!t || isTerminalCouncilStatus(t.status) || !t.revealed) {
+        fail(
+          `Corrupted council log at entry #${i + 1}: illegal vote transition on "${ev.topicId}" (failing closed).`
+        );
+      }
       t.votes.push({
         agent: ev.agent,
         model: ev.model || null,
         verdict: ev.verdict,
         note: ev.note || "",
+        fullNote: ev.fullNote || ev.note || "",
         bodyRelPath: ev.bodyRelPath || null,
         bodySha256: ev.bodySha256 || null,
+        targetSha256: ev.targetSha256 || t.activeTargetSha256,
         ts: ev.ts,
       });
       if (t.phase === "REBUTTAL") {
         t.phase = "VOTE";
       }
     } else if (ev.action === "resolve") {
-      const t = topics.get(id);
-      if (!t) continue;
+      const t = topics.get(key);
+      if (!t || isTerminalCouncilStatus(t.status)) {
+        fail(
+          `Corrupted council log at entry #${i + 1}: illegal resolve transition on "${ev.topicId}" (failing closed).`
+        );
+      }
       t.status = ev.status;
       t.phase = "CLOSED";
       t.resolution = {
         mode: ev.mode,
         decision: ev.decision || "",
         rationale: ev.rationale || "",
+        targetSha256: ev.targetSha256 || t.activeTargetSha256,
         bodyRelPath: ev.bodyRelPath || null,
         bodySha256: ev.bodySha256 || null,
         resolvedBy: ev.agent,
@@ -322,6 +593,14 @@ function replayCouncils(events) {
   return topics;
 }
 
+function readCouncilsStrict(councilsLogPath, readJsonLinesStrict, CliError) {
+  const items = readJsonLinesStrict(councilsLogPath);
+  for (let i = 0; i < items.length; i++) {
+    validateCouncilEvent(items[i], `entry #${i + 1}`, CliError);
+  }
+  return items;
+}
+
 function evaluateCouncilVotes(topic, mode = "auto", CliError) {
   const proposerKey = topic.proposer.toLowerCase();
   const approves = [];
@@ -330,6 +609,18 @@ function evaluateCouncilVotes(topic, mode = "auto", CliError) {
   const needsHuman = [];
 
   for (const v of topic.votes) {
+    if (!VALID_VERDICTS.has(v.verdict)) {
+      throw new CliError(
+        `Corrupted vote verdict "${v.verdict}" on council "${topic.topicId}" (failing closed).`,
+        4
+      );
+    }
+    if (v.targetSha256 && topic.activeTargetSha256 && v.targetSha256 !== topic.activeTargetSha256) {
+      throw new CliError(
+        `STALE_VOTE_TARGET: Vote by "${v.agent}" is bound to digest ${v.targetSha256.slice(0, 12)}, not active target ${topic.activeTargetSha256.slice(0, 12)}.`,
+        4
+      );
+    }
     if (v.verdict === "approve") {
       approves.push(v);
     } else if (v.verdict === "approve-with-caveat") {
@@ -338,6 +629,7 @@ function evaluateCouncilVotes(topic, mode = "auto", CliError) {
         agent: v.agent,
         model: v.model,
         note: v.note,
+        fullNote: v.fullNote || v.note,
         bodyRelPath: v.bodyRelPath,
       });
     } else if (v.verdict === "dissent") {
@@ -346,6 +638,7 @@ function evaluateCouncilVotes(topic, mode = "auto", CliError) {
         model: v.model,
         verdict: v.verdict,
         note: v.note,
+        fullNote: v.fullNote || v.note,
         bodyRelPath: v.bodyRelPath,
       });
     } else if (v.verdict === "needs-human") {
@@ -354,6 +647,7 @@ function evaluateCouncilVotes(topic, mode = "auto", CliError) {
         model: v.model,
         verdict: v.verdict,
         note: v.note,
+        fullNote: v.fullNote || v.note,
         bodyRelPath: v.bodyRelPath,
       });
     }
@@ -376,6 +670,8 @@ function evaluateCouncilVotes(topic, mode = "auto", CliError) {
     nonProposerApproves: nonProposerApproves.length,
   };
   const minorityDissents = [...dissents, ...needsHuman];
+  const votedTargetProposal =
+    topic.rebuttal?.revisedSummary || topic.proposal;
 
   if (mode === "deferred") {
     return {
@@ -411,52 +707,14 @@ function evaluateCouncilVotes(topic, mode = "auto", CliError) {
     );
   }
 
-  if (mode === "consensus") {
-    if (
-      dissents.length > 0 ||
-      needsHuman.length > 0 ||
-      nonProposerApproves.length === 0
-    ) {
-      throw new CliError(
-        `CONSENSUS_BLOCKED: Cannot record consensus on "${topic.topicId}" when ${dissents.length} dissent(s) or ${needsHuman.length} needs-human vote(s) exist (non-proposer approves=${nonProposerApproves.length}).`,
-        4
-      );
-    }
-    return {
-      status: "CONSENSUS",
-      mode: "unanimous-consensus",
-      decision: topic.proposal,
-      rationale: `Unanimous approval across ${approves.length} voter(s)${caveats.length ? ` (${caveats.length} with caveat)` : ""}.`,
-      tally,
-      minorityDissents: [],
-      caveats,
-    };
-  }
-
-  if (mode === "majority-with-dissent") {
-    if (
-      approves.length <= dissents.length + needsHuman.length ||
-      dissents.length === 0 ||
-      nonProposerApproves.length === 0
-    ) {
-      throw new CliError(
-        `MAJORITY_DISSENT_INVALID: Requires strict majority approval (approves=${approves.length} > opposing=${dissents.length + needsHuman.length}), at least 1 dissent (got ${dissents.length}), and at least 1 non-proposer approval.`,
-        4
-      );
-    }
-    return {
-      status: "MAJORITY_WITH_DISSENT",
-      mode: "majority-with-dissent",
-      decision: topic.proposal,
-      rationale: `Adopted by majority (${approves.length} approve vs ${dissents.length} dissent). Minority dissent(s) preserved transparently.`,
-      tally,
-      minorityDissents,
-      caveats,
-    };
-  }
-
-  // Deterministic auto evaluation
+  // Enforce mandatory human escalation BEFORE any approval-based mode!
   if (needsHuman.length > 0) {
+    if (mode === "consensus" || mode === "majority-with-dissent") {
+      throw new CliError(
+        `HUMAN_ESCALATION_REQUIRED: Cannot resolve "${topic.topicId}" as "${mode}" because ${needsHuman.length} member(s) voted "needs-human".`,
+        4
+      );
+    }
     return {
       status: "NEEDS_HUMAN",
       mode: "human-escalation",
@@ -468,12 +726,53 @@ function evaluateCouncilVotes(topic, mode = "auto", CliError) {
     };
   }
 
+  if (mode === "consensus") {
+    if (dissents.length > 0 || nonProposerApproves.length === 0) {
+      throw new CliError(
+        `CONSENSUS_BLOCKED: Cannot record consensus on "${topic.topicId}" when ${dissents.length} dissent(s) exist (non-proposer approves=${nonProposerApproves.length}).`,
+        4
+      );
+    }
+    return {
+      status: "CONSENSUS",
+      mode: "unanimous-consensus",
+      decision: votedTargetProposal,
+      rationale: `Unanimous approval across ${approves.length} voter(s)${caveats.length ? ` (${caveats.length} with caveat)` : ""} on target ${topic.activeTargetSha256.slice(0, 12)}.`,
+      tally,
+      minorityDissents: [],
+      caveats,
+    };
+  }
+
+  if (mode === "majority-with-dissent") {
+    if (
+      approves.length <= dissents.length ||
+      dissents.length === 0 ||
+      nonProposerApproves.length === 0
+    ) {
+      throw new CliError(
+        `MAJORITY_DISSENT_INVALID: Requires strict majority approval (approves=${approves.length} > dissents=${dissents.length}), at least 1 dissent, and at least 1 non-proposer approval.`,
+        4
+      );
+    }
+    return {
+      status: "MAJORITY_WITH_DISSENT",
+      mode: "majority-with-dissent",
+      decision: votedTargetProposal,
+      rationale: `Adopted by majority (${approves.length} approve vs ${dissents.length} dissent) on target ${topic.activeTargetSha256.slice(0, 12)}. Minority dissent(s) preserved verbatim.`,
+      tally,
+      minorityDissents,
+      caveats,
+    };
+  }
+
+  // Deterministic auto evaluation (needsHuman already handled above)
   if (dissents.length === 0 && nonProposerApproves.length > 0) {
     return {
       status: "CONSENSUS",
       mode: "unanimous-consensus",
-      decision: topic.proposal,
-      rationale: `Unanimous approval across ${approves.length} voter(s)${caveats.length ? ` (${caveats.length} with caveat)` : ""}.`,
+      decision: votedTargetProposal,
+      rationale: `Unanimous approval across ${approves.length} voter(s)${caveats.length ? ` (${caveats.length} with caveat)` : ""} on target ${topic.activeTargetSha256.slice(0, 12)}.`,
       tally,
       minorityDissents: [],
       caveats,
@@ -484,8 +783,8 @@ function evaluateCouncilVotes(topic, mode = "auto", CliError) {
     return {
       status: "MAJORITY_WITH_DISSENT",
       mode: "majority-with-dissent",
-      decision: topic.proposal,
-      rationale: `Adopted by majority (${approves.length} approve vs ${dissents.length} dissent). Minority dissent(s) preserved transparently.`,
+      decision: votedTargetProposal,
+      rationale: `Adopted by majority (${approves.length} approve vs ${dissents.length} dissent) on target ${topic.activeTargetSha256.slice(0, 12)}. Minority dissent(s) preserved verbatim.`,
       tally,
       minorityDissents,
       caveats,
@@ -513,7 +812,21 @@ function computePendingPeers(topic) {
   return remaining > 0 ? [`(${remaining} more peer critique(s) needed)`] : [];
 }
 
-function buildCouncilView(stateDir, topic, callerAgent = null, includeBodies = true) {
+function buildCouncilView(
+  stateDir,
+  topic,
+  callerAgent = null,
+  includeBodies = true,
+  CliError = null
+) {
+  const errCtor =
+    CliError ||
+    class FallbackCliError extends Error {
+      constructor(m, code) {
+        super(m);
+        this.exitCode = code;
+      }
+    };
   const callerKey = callerAgent ? callerAgent.toLowerCase() : null;
   const sealed = !topic.revealed;
   const pendingPeers = computePendingPeers(topic);
@@ -542,7 +855,7 @@ function buildCouncilView(stateDir, topic, callerAgent = null, includeBodies = t
       bodyRelPath: c.bodyRelPath,
       body:
         includeBodies && c.bodyRelPath
-          ? readArtifactText(stateDir, c.bodyRelPath)
+          ? readArtifactTextVerified(stateDir, c.bodyRelPath, c.bodySha256, errCtor)
           : null,
     };
   });
@@ -563,9 +876,12 @@ function buildCouncilView(stateDir, topic, callerAgent = null, includeBodies = t
     summary: topic.summary,
     proposal: topic.proposal,
     bodyRelPath: topic.bodyRelPath,
+    bodySha256: topic.bodySha256,
+    activeTargetSha256: topic.activeTargetSha256,
+    activeTargetRelPath: topic.activeTargetRelPath,
     body:
       includeBodies && topic.bodyRelPath
-        ? readArtifactText(stateDir, topic.bodyRelPath)
+        ? readArtifactTextVerified(stateDir, topic.bodyRelPath, topic.bodySha256, errCtor)
         : null,
     expectedPeers: topic.expectedPeers,
     quorum: topic.quorum,
@@ -580,11 +896,21 @@ function buildCouncilView(stateDir, topic, callerAgent = null, includeBodies = t
           ...topic.rebuttal,
           body:
             includeBodies && topic.rebuttal.bodyRelPath
-              ? readArtifactText(stateDir, topic.rebuttal.bodyRelPath)
+              ? readArtifactTextVerified(
+                  stateDir,
+                  topic.rebuttal.bodyRelPath,
+                  topic.rebuttal.bodySha256,
+                  errCtor
+                )
               : null,
           revisedBody:
             includeBodies && topic.rebuttal.revisedRelPath
-              ? readArtifactText(stateDir, topic.rebuttal.revisedRelPath)
+              ? readArtifactTextVerified(
+                  stateDir,
+                  topic.rebuttal.revisedRelPath,
+                  topic.rebuttal.revisedSha256,
+                  errCtor
+                )
               : null,
         }
       : null,
@@ -592,7 +918,7 @@ function buildCouncilView(stateDir, topic, callerAgent = null, includeBodies = t
       ...v,
       body:
         includeBodies && v.bodyRelPath
-          ? readArtifactText(stateDir, v.bodyRelPath)
+          ? readArtifactTextVerified(stateDir, v.bodyRelPath, v.bodySha256, errCtor)
           : null,
     })),
     resolution: topic.resolution
@@ -600,10 +926,16 @@ function buildCouncilView(stateDir, topic, callerAgent = null, includeBodies = t
           ...topic.resolution,
           body:
             includeBodies && topic.resolution.bodyRelPath
-              ? readArtifactText(stateDir, topic.resolution.bodyRelPath)
+              ? readArtifactTextVerified(
+                  stateDir,
+                  topic.resolution.bodyRelPath,
+                  topic.resolution.bodySha256,
+                  errCtor
+                )
               : null,
         }
       : null,
+    history: topic.history || [],
   };
 }
 
@@ -611,6 +943,14 @@ function escapeCell(text) {
   return String(text || "")
     .replace(/\|/g, "\\|")
     .replace(/\r?\n/g, " ");
+}
+
+function renderMultilineQuote(lines, text, indent = "  ") {
+  const normalized = String(text || "").replace(/\r\n/g, "\n").trim();
+  if (!normalized) return;
+  for (const line of normalized.split("\n")) {
+    lines.push(`${indent}> ${line}`);
+  }
 }
 
 function renderBoardMarkdown(councilsMap) {
@@ -638,9 +978,11 @@ function renderBoardMarkdown(councilsMap) {
         `- **\`${t.topicId}\`** (rev ${t.revision}, proposer: ${t.proposer}): ${t.resolution?.decision || t.summary}`
       );
       for (const d of t.resolution?.minorityDissents || []) {
-        lines.push(
-          `  - _${d.agent} (${d.verdict})_: ${d.note}`
-        );
+        const ref = d.bodyRelPath ? ` (\`${d.bodyRelPath}\`)` : "";
+        lines.push(`  - _${d.agent} (${d.verdict})_${ref}: ${d.note}`);
+        if (d.fullNote && d.fullNote !== d.note) {
+          renderMultilineQuote(lines, d.fullNote, "    ");
+        }
       }
     }
     lines.push("");
@@ -688,7 +1030,9 @@ function renderBoardMarkdown(councilsMap) {
     );
     lines.push(`- **Proposal:** ${t.proposal}`);
     if (t.bodyRelPath) {
-      lines.push(`- **Proposal Body:** \`${t.bodyRelPath}\``);
+      lines.push(
+        `- **Proposal Body:** \`${t.bodyRelPath}\` (sha256: \`${(t.bodySha256 || "").slice(0, 12)}\`)`
+      );
     }
     if (t.reopenEvidence) {
       lines.push(`- **Reopened due to new evidence:** ${t.reopenEvidence}`);
@@ -734,8 +1078,9 @@ function renderBoardMarkdown(councilsMap) {
       lines.push("- **Votes:**");
       for (const v of t.votes) {
         const notePart = v.note ? ` — ${v.note}` : "";
+        const ref = v.bodyRelPath ? ` (\`${v.bodyRelPath}\`)` : "";
         lines.push(
-          `  - **${v.agent}${v.model ? `/${v.model}` : ""}:** \`${v.verdict}\`${notePart}`
+          `  - **${v.agent}${v.model ? `/${v.model}` : ""}:** \`${v.verdict}\`${notePart}${ref}`
         );
       }
     }
@@ -750,16 +1095,36 @@ function renderBoardMarkdown(councilsMap) {
       if (t.resolution.caveats?.length > 0) {
         lines.push("- **Adopted Caveats:**");
         for (const c of t.resolution.caveats) {
-          lines.push(`  - **${c.agent}:** ${c.note}`);
+          const ref = c.bodyRelPath ? ` (\`${c.bodyRelPath}\`)` : "";
+          lines.push(`  - **${c.agent}:** ${c.note}${ref}`);
+          if (c.fullNote && c.fullNote !== c.note) {
+            renderMultilineQuote(lines, c.fullNote, "    ");
+          }
         }
       }
       if (t.resolution.minorityDissents?.length > 0) {
-        lines.push("- **Preserved Minority Dissents / Escalations:**");
+        lines.push("- **Preserved Minority Dissents / Escalations (Verbatim):**");
         for (const d of t.resolution.minorityDissents) {
           const ref = d.bodyRelPath ? ` (\`${d.bodyRelPath}\`)` : "";
           lines.push(
             `  - **${d.agent}${d.model ? `/${d.model}` : ""} (${d.verdict}):** ${d.note}${ref}`
           );
+          if (d.fullNote && d.fullNote !== d.note) {
+            renderMultilineQuote(lines, d.fullNote, "    ");
+          }
+        }
+      }
+    }
+
+    if (t.history && t.history.length > 0) {
+      lines.push("- **Prior Revisions (Preserved History):**");
+      for (const h of t.history) {
+        lines.push(
+          `  - **rev ${h.revision} [${h.status}]:** ${h.resolution?.decision || h.proposal}`
+        );
+        for (const d of h.resolution?.minorityDissents || []) {
+          const ref = d.bodyRelPath ? ` (\`${d.bodyRelPath}\`)` : "";
+          lines.push(`    - _Prior dissent (${d.agent})_${ref}: ${d.note}`);
         }
       }
     }
@@ -808,26 +1173,61 @@ function renderCouncilsDecisionsSection(councilsMap) {
   lines.push("");
 
   for (const t of topics) {
-    if (!t.resolution) continue;
-    lines.push(
-      `### [${t.status}] \`${t.topicId}\` (rev ${t.revision})`
-    );
-    lines.push(`- **Summary:** ${t.summary}`);
-    lines.push(`- **Decision (${t.resolution.mode}):** ${t.resolution.decision}`);
-    if (t.resolution.rationale) {
-      lines.push(`- **Rationale:** ${t.resolution.rationale}`);
+    const hasCurrentRes = Boolean(t.resolution);
+    const hasHistory = Boolean(t.history && t.history.length > 0);
+    if (!hasCurrentRes && !hasHistory) continue;
+
+    if (hasCurrentRes) {
+      lines.push(`### [${t.status}] \`${t.topicId}\` (rev ${t.revision})`);
+      lines.push(`- **Summary:** ${t.summary}`);
+      lines.push(`- **Decision (${t.resolution.mode}):** ${t.resolution.decision}`);
+      if (t.resolution.rationale) {
+        lines.push(`- **Rationale:** ${t.resolution.rationale}`);
+      }
+      if (t.resolution.minorityDissents?.length > 0) {
+        lines.push("- **Minority Dissents (Preserved Verbatim):**");
+        for (const d of t.resolution.minorityDissents) {
+          const ref = d.bodyRelPath ? ` (\`${d.bodyRelPath}\`)` : "";
+          lines.push(
+            `  - **${d.agent}${d.model ? `/${d.model}` : ""} (${d.verdict}):** ${d.note}${ref}`
+          );
+          if (d.fullNote && d.fullNote !== d.note) {
+            renderMultilineQuote(lines, d.fullNote, "    ");
+          }
+        }
+      }
+    } else {
+      lines.push(`### [OPEN] \`${t.topicId}\` (rev ${t.revision})`);
     }
-    if (t.resolution.minorityDissents?.length > 0) {
-      lines.push("- **Minority Dissents (Preserved):**");
-      for (const d of t.resolution.minorityDissents) {
+
+    if (hasHistory) {
+      lines.push("- **Prior Revisions:**");
+      for (const h of t.history) {
         lines.push(
-          `  - **${d.agent}${d.model ? `/${d.model}` : ""} (${d.verdict}):** ${d.note}`
+          `  - **rev ${h.revision} [${h.status}]:** ${h.resolution?.decision || h.proposal}`
         );
+        for (const d of h.resolution?.minorityDissents || []) {
+          const ref = d.bodyRelPath ? ` (\`${d.bodyRelPath}\`)` : "";
+          lines.push(`    - _Dissent (${d.agent})_${ref}: ${d.note}`);
+        }
       }
     }
     lines.push("");
   }
   return lines.join("\n");
+}
+
+function checkExpectedRevision(flags, existing, getStringFlag, parsePositiveNumber, CliError) {
+  if (flags.revision === undefined) return;
+  const expectedRev = Math.floor(
+    parsePositiveNumber(getStringFlag(flags, "revision"), "--revision")
+  );
+  if (expectedRev !== existing.revision) {
+    throw new CliError(
+      `STALE_REVISION: Expected revision ${expectedRev} for "${existing.topicId}", but current revision is ${existing.revision}.`,
+      4
+    );
+  }
 }
 
 function createCouncilHandler(ctx) {
@@ -836,7 +1236,7 @@ function createCouncilHandler(ctx) {
     resolveStateDir,
     withTxnLock,
     atomicWriteFile,
-    appendJsonLineAtomic,
+    appendJsonLinesAtomic,
     readJsonLinesStrict,
     sanitizeId,
     nowIso,
@@ -857,7 +1257,14 @@ function createCouncilHandler(ctx) {
     return cp.boardMd;
   }
 
-  return function handleCouncil(subcmd, flags) {
+  return function handleCouncil(subcmd, flags, extraPositionals = []) {
+    if (extraPositionals.length > 0) {
+      throw new CliError(
+        `Unexpected positional argument(s) for council: ${extraPositionals.join(", ")}.`,
+        64
+      );
+    }
+
     const cwd = getStringFlag(flags, "cwd")
       ? path.resolve(getStringFlag(flags, "cwd"))
       : process.cwd();
@@ -869,10 +1276,13 @@ function createCouncilHandler(ctx) {
 
     if (subcmd === "open") {
       const topicId = sanitizeId(getStringFlag(flags, "topic"), "--topic");
+      const topicKey = canonicalTopicKey(topicId);
       const agent = sanitizeId(getStringFlag(flags, "agent"), "--agent");
       const summary = getStringFlag(flags, "summary", "").trim();
       const proposalInline = getStringFlag(flags, "proposal", "").trim();
-      const bodyFile = getStringFlag(flags, "body-file", "") || getStringFlag(flags, "proposal-file", "");
+      const bodyFile =
+        getStringFlag(flags, "body-file", "") ||
+        getStringFlag(flags, "proposal-file", "");
       const model = getStringFlag(flags, "model", "") || null;
       const role = getStringFlag(flags, "role", "") || null;
       const category = getStringFlag(flags, "category", "general").toLowerCase();
@@ -884,11 +1294,11 @@ function createCouncilHandler(ctx) {
           : null;
 
       if (!summary) {
-        throw new CliError("council open requires --summary \"<text>\".", 64);
+        throw new CliError('council open requires --summary "<text>".', 64);
       }
       if (!proposalInline && !bodyFile) {
         throw new CliError(
-          "council open requires --proposal \"<text>\" and/or --body-file <path.md>.",
+          'council open requires --proposal "<text>" and/or --body-file <path.md>.',
           64
         );
       }
@@ -940,31 +1350,32 @@ function createCouncilHandler(ctx) {
         inlineText: bodyFile ? undefined : proposalInline,
         filePath: bodyFile || undefined,
         cwd,
+        stateDir,
         label: "proposal body",
         CliError,
       });
       const proposalLine =
         proposalInline || firstMeaningfulLine(bodyInput.text, 220) || summary;
 
-      const outcome = withTxnLock(stateDir, (paths, cfg) => {
+      const outcome = withTxnLock(stateDir, (paths, cfg, assertLeaseHeld) => {
         const cp = getCouncilPaths(stateDir);
         const events = readCouncilsStrict(
           cp.councilsLog,
           readJsonLinesStrict,
           CliError
         );
-        const topics = replayCouncils(events);
-        const existing = topics.get(topicId);
+        const topics = replayCouncils(events, CliError);
+        const existing = topics.get(topicKey);
 
         if (existing && !isTerminalCouncilStatus(existing.status)) {
           throw new CliError(
-            `COUNCIL_ALREADY_OPEN: Topic "${topicId}" is already OPEN (phase=${existing.phase}).`,
+            `COUNCIL_ALREADY_OPEN: Topic "${existing.topicId}" is already OPEN (phase=${existing.phase}).`,
             4
           );
         }
         if (existing && isTerminalCouncilStatus(existing.status) && !newEvidence) {
           throw new CliError(
-            `TOPIC_FROZEN: Council "${topicId}" is closed (${existing.status}). Pass --new-evidence "<concrete evidence>" to open revision ${existing.revision + 1}.`,
+            `TOPIC_FROZEN: Council "${existing.topicId}" is closed (${existing.status}). Pass --new-evidence "<concrete evidence>" to open revision ${existing.revision + 1}.`,
             4
           );
         }
@@ -972,11 +1383,13 @@ function createCouncilHandler(ctx) {
         const nextRev = (existing ? existing.revision : 0) + 1;
         const bodyRelPath = path.posix.join(
           "councils",
-          topicId,
+          topicKey,
           `rev-${nextRev}`,
           "proposal.md"
         );
-        atomicWriteFile(path.join(stateDir, bodyRelPath), bodyInput.text);
+        const targetAbs = assertSafeStorageWritePath(stateDir, bodyRelPath, CliError);
+        assertLeaseHeld();
+        atomicWriteFile(targetAbs, bodyInput.text);
 
         const ev = {
           schemaVersion: 1,
@@ -997,8 +1410,9 @@ function createCouncilHandler(ctx) {
           ttlSec: ttlOverride || cfg.councilTtlSec || 600,
           newEvidence: newEvidence || null,
         };
-        appendJsonLineAtomic(cp.councilsLog, ev);
-        const updated = replayCouncils([...events, ev]);
+        assertLeaseHeld();
+        appendJsonLinesAtomic(cp.councilsLog, [ev]);
+        const updated = replayCouncils([...events, ev], CliError);
         const boardMd = syncCouncilOutputs(stateDir, paths, updated);
         logEvent(paths, "council_opened", {
           topicId,
@@ -1010,7 +1424,13 @@ function createCouncilHandler(ctx) {
           expectedPeers,
         });
         return {
-          topic: buildCouncilView(stateDir, updated.get(topicId), agent, false),
+          topic: buildCouncilView(
+            stateDir,
+            updated.get(topicKey),
+            agent,
+            false,
+            CliError
+          ),
           boardMd,
         };
       });
@@ -1024,6 +1444,7 @@ function createCouncilHandler(ctx) {
 
     if (subcmd === "critique") {
       const topicId = sanitizeId(getStringFlag(flags, "topic"), "--topic");
+      const topicKey = canonicalTopicKey(topicId);
       const agent = sanitizeId(getStringFlag(flags, "agent"), "--agent");
       const stance = getStringFlag(flags, "stance", "concern").toLowerCase();
       const model = getStringFlag(flags, "model", "") || null;
@@ -1039,7 +1460,7 @@ function createCouncilHandler(ctx) {
       }
       if (!bodyInline && !bodyFile) {
         throw new CliError(
-          "council critique requires --body \"<text>\" or --body-file <path.md>.",
+          'council critique requires --body "<text>" or --body-file <path.md>.',
           64
         );
       }
@@ -1048,39 +1469,47 @@ function createCouncilHandler(ctx) {
         inlineText: bodyFile ? undefined : bodyInline,
         filePath: bodyFile || undefined,
         cwd,
+        stateDir,
         label: "critique body",
         CliError,
       });
       const summary = summaryFlag || firstMeaningfulLine(bodyInput.text, 180);
 
-      const outcome = withTxnLock(stateDir, (paths) => {
+      const outcome = withTxnLock(stateDir, (paths, _cfg, assertLeaseHeld) => {
         const cp = getCouncilPaths(stateDir);
         const events = readCouncilsStrict(
           cp.councilsLog,
           readJsonLinesStrict,
           CliError
         );
-        const topics = replayCouncils(events);
-        const existing = topics.get(topicId);
+        const topics = replayCouncils(events, CliError);
+        const existing = topics.get(topicKey);
 
         if (!existing) {
           throw new CliError(`Council "${topicId}" does not exist.`, 4);
         }
+        checkExpectedRevision(
+          flags,
+          existing,
+          getStringFlag,
+          parsePositiveNumber,
+          CliError
+        );
         if (isTerminalCouncilStatus(existing.status)) {
           throw new CliError(
-            `TOPIC_CLOSED: Council "${topicId}" is already closed (${existing.status}).`,
+            `TOPIC_CLOSED: Council "${existing.topicId}" is already closed (${existing.status}).`,
             4
           );
         }
         if (existing.phase !== "CRITIQUE" || existing.revealed) {
           throw new CliError(
-            `CRITIQUE_PHASE_CLOSED: Council "${topicId}" is already in phase ${existing.phase} (critiques revealed).`,
+            `CRITIQUE_PHASE_CLOSED: Council "${existing.topicId}" is already in phase ${existing.phase} (critiques revealed).`,
             4
           );
         }
         if (agent.toLowerCase() === existing.proposer.toLowerCase()) {
           throw new CliError(
-            `SELF_CRITIQUE_FORBIDDEN: Proposer "${agent}" cannot submit a blind critique on its own council "${topicId}".`,
+            `SELF_CRITIQUE_FORBIDDEN: Proposer "${agent}" cannot submit a blind critique on its own council "${existing.topicId}".`,
             4
           );
         }
@@ -1091,7 +1520,7 @@ function createCouncilHandler(ctx) {
           )
         ) {
           throw new CliError(
-            `PEER_NOT_IN_ROSTER: Agent "${agent}" is not in the expected peer roster [${existing.expectedPeers.join(", ")}] for "${topicId}".`,
+            `PEER_NOT_IN_ROSTER: Agent "${agent}" is not in the expected peer roster [${existing.expectedPeers.join(", ")}] for "${existing.topicId}".`,
             4
           );
         }
@@ -1101,25 +1530,27 @@ function createCouncilHandler(ctx) {
           )
         ) {
           throw new CliError(
-            `DUPLICATE_CRITIQUE: Agent "${agent}" already submitted a critique on "${topicId}" (rev ${existing.revision}).`,
+            `DUPLICATE_CRITIQUE: Agent "${agent}" already submitted a critique on "${existing.topicId}" (rev ${existing.revision}).`,
             4
           );
         }
 
         const bodyRelPath = path.posix.join(
           "councils",
-          topicId,
+          topicKey,
           `rev-${existing.revision}`,
           "critiques",
-          `${agent}.md`
+          `${agent.toLowerCase()}.md`
         );
-        atomicWriteFile(path.join(stateDir, bodyRelPath), bodyInput.text);
+        const targetAbs = assertSafeStorageWritePath(stateDir, bodyRelPath, CliError);
+        assertLeaseHeld();
+        atomicWriteFile(targetAbs, bodyInput.text);
 
         const critEv = {
           schemaVersion: 1,
           ts: nowIso(),
           action: "critique",
-          topicId,
+          topicId: existing.topicId,
           agent,
           model,
           stance,
@@ -1127,29 +1558,30 @@ function createCouncilHandler(ctx) {
           bodyRelPath,
           bodySha256: bodyInput.sha256,
         };
-        appendJsonLineAtomic(cp.councilsLog, critEv);
 
-        const nextEvents = [...events, critEv];
+        const batch = [critEv];
         const submittedAfter = existing.critiques.length + 1;
         let autoRevealed = false;
         if (submittedAfter >= existing.quorum) {
-          const revealEv = {
+          batch.push({
             schemaVersion: 1,
             ts: nowIso(),
             action: "reveal",
-            topicId,
+            topicId: existing.topicId,
             agent: "system",
             reason: "quorum_met",
-          };
-          appendJsonLineAtomic(cp.councilsLog, revealEv);
-          nextEvents.push(revealEv);
+          });
           autoRevealed = true;
         }
 
-        const updated = replayCouncils(nextEvents);
+        // Single atomic append prevents torn "sealed at full quorum" crash state!
+        assertLeaseHeld();
+        appendJsonLinesAtomic(cp.councilsLog, batch);
+
+        const updated = replayCouncils([...events, ...batch], CliError);
         syncCouncilOutputs(stateDir, paths, updated);
         logEvent(paths, "council_critique_submitted", {
-          topicId,
+          topicId: existing.topicId,
           agent,
           model,
           submittedCount: submittedAfter,
@@ -1157,44 +1589,58 @@ function createCouncilHandler(ctx) {
           autoRevealed,
         });
         return {
-          view: buildCouncilView(stateDir, updated.get(topicId), agent, false),
+          view: buildCouncilView(
+            stateDir,
+            updated.get(topicKey),
+            agent,
+            false,
+            CliError
+          ),
           autoRevealed,
         };
       });
 
       emit(outcome.view, asJson, [
-        `Recorded blind critique on "${topicId}" by ${agent} (${outcome.view.submittedCount}/${outcome.view.quorum}) -> ${outcome.autoRevealed ? "QUORUM MET: ALL CRITIQUES REVEALED (phase=REBUTTAL)" : "SEALED (waiting for remaining peers)"}`,
+        `Recorded blind critique on "${outcome.view.topicId}" by ${agent} (${outcome.view.submittedCount}/${outcome.view.quorum}) -> ${outcome.autoRevealed ? "QUORUM MET: ALL CRITIQUES REVEALED (phase=REBUTTAL)" : "SEALED (waiting for remaining peers)"}`,
       ]);
       return;
     }
 
     if (subcmd === "reveal") {
       const topicId = sanitizeId(getStringFlag(flags, "topic"), "--topic");
+      const topicKey = canonicalTopicKey(topicId);
       const agent = sanitizeId(getStringFlag(flags, "agent"), "--agent");
       const force = parseBool(flags.force, false);
 
-      const view = withTxnLock(stateDir, (paths) => {
+      const view = withTxnLock(stateDir, (paths, _cfg, assertLeaseHeld) => {
         const cp = getCouncilPaths(stateDir);
         const events = readCouncilsStrict(
           cp.councilsLog,
           readJsonLinesStrict,
           CliError
         );
-        const topics = replayCouncils(events);
-        const existing = topics.get(topicId);
+        const topics = replayCouncils(events, CliError);
+        const existing = topics.get(topicKey);
 
         if (!existing) {
           throw new CliError(`Council "${topicId}" does not exist.`, 4);
         }
+        checkExpectedRevision(
+          flags,
+          existing,
+          getStringFlag,
+          parsePositiveNumber,
+          CliError
+        );
         if (isTerminalCouncilStatus(existing.status)) {
           throw new CliError(
-            `TOPIC_CLOSED: Council "${topicId}" is already closed (${existing.status}).`,
+            `TOPIC_CLOSED: Council "${existing.topicId}" is already closed (${existing.status}).`,
             4
           );
         }
         if (existing.revealed) {
           throw new CliError(
-            `ALREADY_REVEALED: Critiques for "${topicId}" are already revealed.`,
+            `ALREADY_REVEALED: Critiques for "${existing.topicId}" are already revealed.`,
             4
           );
         }
@@ -1202,13 +1648,13 @@ function createCouncilHandler(ctx) {
         const timedOut = elapsedSec >= existing.ttlSec;
         if (!force && !timedOut) {
           throw new CliError(
-            `REVEAL_BLOCKED: Council "${topicId}" has ${existing.critiques.length}/${existing.quorum} critiques and TTL has not elapsed (${Math.floor(elapsedSec)}s / ${existing.ttlSec}s). Pass --force to unlock early.`,
+            `REVEAL_BLOCKED: Council "${existing.topicId}" has ${existing.critiques.length}/${existing.quorum} critiques and TTL has not elapsed (${Math.floor(elapsedSec)}s / ${existing.ttlSec}s). Pass --force to unlock early.`,
             4
           );
         }
         if (existing.critiques.length === 0 && !force) {
           throw new CliError(
-            `REVEAL_BLOCKED: No critiques submitted yet for "${topicId}". Pass --force to unlock empty.`,
+            `REVEAL_BLOCKED: No critiques submitted yet for "${existing.topicId}". Pass --force to unlock empty.`,
             4
           );
         }
@@ -1217,30 +1663,38 @@ function createCouncilHandler(ctx) {
           schemaVersion: 1,
           ts: nowIso(),
           action: "reveal",
-          topicId,
+          topicId: existing.topicId,
           agent,
           reason: timedOut ? "timeout_reveal" : "manual_reveal_forced",
         };
-        appendJsonLineAtomic(cp.councilsLog, revealEv);
-        const updated = replayCouncils([...events, revealEv]);
+        assertLeaseHeld();
+        appendJsonLinesAtomic(cp.councilsLog, [revealEv]);
+        const updated = replayCouncils([...events, revealEv], CliError);
         syncCouncilOutputs(stateDir, paths, updated);
         logEvent(paths, "council_revealed", {
-          topicId,
+          topicId: existing.topicId,
           agent,
           reason: revealEv.reason,
           submittedCount: existing.critiques.length,
         });
-        return buildCouncilView(stateDir, updated.get(topicId), agent, true);
+        return buildCouncilView(
+          stateDir,
+          updated.get(topicKey),
+          agent,
+          true,
+          CliError
+        );
       });
 
       emit(view, asJson, [
-        `Revealed ${view.critiques.length} critique(s) on "${topicId}" (${view.revealReason}) -> phase=${view.phase}`,
+        `Revealed ${view.critiques.length} critique(s) on "${view.topicId}" (${view.revealReason}) -> phase=${view.phase}`,
       ]);
       return;
     }
 
     if (subcmd === "read") {
       const topicId = sanitizeId(getStringFlag(flags, "topic"), "--topic");
+      const topicKey = canonicalTopicKey(topicId);
       const caller = getStringFlag(flags, "agent")
         ? sanitizeId(getStringFlag(flags, "agent"), "--agent")
         : null;
@@ -1252,13 +1706,19 @@ function createCouncilHandler(ctx) {
         readJsonLinesStrict,
         CliError
       );
-      const topics = replayCouncils(events);
-      const existing = topics.get(topicId);
+      const topics = replayCouncils(events, CliError);
+      const existing = topics.get(topicKey);
       if (!existing) {
         throw new CliError(`Council "${topicId}" not found.`, 1);
       }
 
-      const view = buildCouncilView(stateDir, existing, caller, includeBodies);
+      const view = buildCouncilView(
+        stateDir,
+        existing,
+        caller,
+        includeBodies,
+        CliError
+      );
       const lines = [
         `Council "${view.topicId}" (rev ${view.revision}) — status=${view.status}, phase=${view.phase}, blind=${view.blindStatus}`,
         `  proposer: ${view.proposer}${view.model ? ` (${view.model})` : ""} | category: ${view.category}`,
@@ -1299,6 +1759,7 @@ function createCouncilHandler(ctx) {
 
     if (subcmd === "rebut") {
       const topicId = sanitizeId(getStringFlag(flags, "topic"), "--topic");
+      const topicKey = canonicalTopicKey(topicId);
       const agent = sanitizeId(getStringFlag(flags, "agent"), "--agent");
       const model = getStringFlag(flags, "model", "") || null;
       const summaryFlag = getStringFlag(flags, "summary", "").trim();
@@ -1308,7 +1769,7 @@ function createCouncilHandler(ctx) {
 
       if (!bodyInline && !bodyFile) {
         throw new CliError(
-          "council rebut requires --body \"<text>\" or --body-file <path.md>.",
+          'council rebut requires --body "<text>" or --body-file <path.md>.',
           64
         );
       }
@@ -1317,6 +1778,7 @@ function createCouncilHandler(ctx) {
         inlineText: bodyFile ? undefined : bodyInline,
         filePath: bodyFile || undefined,
         cwd,
+        stateDir,
         label: "rebuttal body",
         CliError,
       });
@@ -1324,74 +1786,99 @@ function createCouncilHandler(ctx) {
         ? readBodyInput({
             filePath: revisedFile,
             cwd,
+            stateDir,
             label: "revised proposal",
             CliError,
           })
         : null;
       const summary = summaryFlag || firstMeaningfulLine(bodyInput.text, 180);
+      const revisedSummary = revisedInput
+        ? firstMeaningfulLine(revisedInput.text, 220)
+        : null;
 
-      const view = withTxnLock(stateDir, (paths) => {
+      const view = withTxnLock(stateDir, (paths, _cfg, assertLeaseHeld) => {
         const cp = getCouncilPaths(stateDir);
         const events = readCouncilsStrict(
           cp.councilsLog,
           readJsonLinesStrict,
           CliError
         );
-        const topics = replayCouncils(events);
-        const existing = topics.get(topicId);
+        const topics = replayCouncils(events, CliError);
+        const existing = topics.get(topicKey);
 
         if (!existing) {
           throw new CliError(`Council "${topicId}" does not exist.`, 4);
         }
+        checkExpectedRevision(
+          flags,
+          existing,
+          getStringFlag,
+          parsePositiveNumber,
+          CliError
+        );
         if (isTerminalCouncilStatus(existing.status)) {
           throw new CliError(
-            `TOPIC_CLOSED: Council "${topicId}" is already closed (${existing.status}).`,
+            `TOPIC_CLOSED: Council "${existing.topicId}" is already closed (${existing.status}).`,
             4
           );
         }
         if (!existing.revealed) {
           throw new CliError(
-            `CRITIQUES_SEALED: Cannot rebut "${topicId}" until critiques are revealed (${existing.critiques.length}/${existing.quorum} submitted).`,
+            `CRITIQUES_SEALED: Cannot rebut "${existing.topicId}" until critiques are revealed (${existing.critiques.length}/${existing.quorum} submitted).`,
             4
           );
         }
         if (agent.toLowerCase() !== existing.proposer.toLowerCase()) {
           throw new CliError(
-            `ONLY_PROPOSER_MAY_REBUT: Only proposer "${existing.proposer}" may submit the rebuttal on "${topicId}" (got "${agent}").`,
+            `ONLY_PROPOSER_MAY_REBUT: Only proposer "${existing.proposer}" may submit the rebuttal on "${existing.topicId}" (got "${agent}").`,
+            4
+          );
+        }
+        if (existing.votes.length > 0) {
+          throw new CliError(
+            `VOTING_ALREADY_STARTED: Cannot submit a rebuttal or revise the proposal on "${existing.topicId}" after voting has begun.`,
             4
           );
         }
         if (existing.rebuttal !== null) {
           throw new CliError(
-            `MAX_ROUNDS_EXCEEDED: Council "${topicId}" already has its 1 allowed rebuttal round. Proceed to "council vote" and "council resolve".`,
+            `MAX_ROUNDS_EXCEEDED: Council "${existing.topicId}" already has its 1 allowed rebuttal round. Proceed to "council vote" and "council resolve".`,
             4
           );
         }
 
         const bodyRelPath = path.posix.join(
           "councils",
-          topicId,
+          topicKey,
           `rev-${existing.revision}`,
           "rebuttal.md"
         );
-        atomicWriteFile(path.join(stateDir, bodyRelPath), bodyInput.text);
+        const rebAbs = assertSafeStorageWritePath(stateDir, bodyRelPath, CliError);
+        assertLeaseHeld();
+        atomicWriteFile(rebAbs, bodyInput.text);
 
         let revisedRelPath = null;
         if (revisedInput) {
           revisedRelPath = path.posix.join(
             "councils",
-            topicId,
+            topicKey,
             `rev-${existing.revision}`,
             "revised.md"
           );
-          atomicWriteFile(path.join(stateDir, revisedRelPath), revisedInput.text);
+          const revAbs = assertSafeStorageWritePath(
+            stateDir,
+            revisedRelPath,
+            CliError
+          );
+          assertLeaseHeld();
+          atomicWriteFile(revAbs, revisedInput.text);
         }
 
         const ev = {
           schemaVersion: 1,
           ts: nowIso(),
           action: "rebut",
-          topicId,
+          topicId: existing.topicId,
           agent,
           model,
           summary,
@@ -1399,26 +1886,35 @@ function createCouncilHandler(ctx) {
           bodySha256: bodyInput.sha256,
           revisedRelPath,
           revisedSha256: revisedInput ? revisedInput.sha256 : null,
+          revisedSummary,
         };
-        appendJsonLineAtomic(cp.councilsLog, ev);
-        const updated = replayCouncils([...events, ev]);
+        assertLeaseHeld();
+        appendJsonLinesAtomic(cp.councilsLog, [ev]);
+        const updated = replayCouncils([...events, ev], CliError);
         syncCouncilOutputs(stateDir, paths, updated);
         logEvent(paths, "council_rebuttal_submitted", {
-          topicId,
+          topicId: existing.topicId,
           agent,
           hasRevisedProposal: Boolean(revisedRelPath),
         });
-        return buildCouncilView(stateDir, updated.get(topicId), agent, false);
+        return buildCouncilView(
+          stateDir,
+          updated.get(topicKey),
+          agent,
+          false,
+          CliError
+        );
       });
 
       emit(view, asJson, [
-        `Recorded rebuttal on "${topicId}" by ${agent} -> phase=${view.phase} (ready for votes)`,
+        `Recorded rebuttal on "${view.topicId}" by ${agent} -> phase=${view.phase} (ready for votes)`,
       ]);
       return;
     }
 
     if (subcmd === "vote") {
       const topicId = sanitizeId(getStringFlag(flags, "topic"), "--topic");
+      const topicKey = canonicalTopicKey(topicId);
       const agent = sanitizeId(getStringFlag(flags, "agent"), "--agent");
       const verdict = getStringFlag(flags, "verdict", "").toLowerCase();
       const model = getStringFlag(flags, "model", "") || null;
@@ -1448,35 +1944,44 @@ function createCouncilHandler(ctx) {
               inlineText: bodyFile ? undefined : noteInline,
               filePath: bodyFile || undefined,
               cwd,
+              stateDir,
               label: "vote note",
               CliError,
             })
           : null;
       const note =
         noteInline || (bodyInput ? firstMeaningfulLine(bodyInput.text, 220) : "");
+      const fullNote = bodyInput ? bodyInput.text : note;
 
-      const view = withTxnLock(stateDir, (paths) => {
+      const view = withTxnLock(stateDir, (paths, _cfg, assertLeaseHeld) => {
         const cp = getCouncilPaths(stateDir);
         const events = readCouncilsStrict(
           cp.councilsLog,
           readJsonLinesStrict,
           CliError
         );
-        const topics = replayCouncils(events);
-        const existing = topics.get(topicId);
+        const topics = replayCouncils(events, CliError);
+        const existing = topics.get(topicKey);
 
         if (!existing) {
           throw new CliError(`Council "${topicId}" does not exist.`, 4);
         }
+        checkExpectedRevision(
+          flags,
+          existing,
+          getStringFlag,
+          parsePositiveNumber,
+          CliError
+        );
         if (isTerminalCouncilStatus(existing.status)) {
           throw new CliError(
-            `TOPIC_CLOSED: Council "${topicId}" is already closed (${existing.status}).`,
+            `TOPIC_CLOSED: Council "${existing.topicId}" is already closed (${existing.status}).`,
             4
           );
         }
         if (!existing.revealed) {
           throw new CliError(
-            `CRITIQUES_SEALED: Cannot vote on "${topicId}" before critiques are revealed.`,
+            `CRITIQUES_SEALED: Cannot vote on "${existing.topicId}" before critiques are revealed.`,
             4
           );
         }
@@ -1487,7 +1992,7 @@ function createCouncilHandler(ctx) {
           ]);
           if (!allowed.has(agent.toLowerCase())) {
             throw new CliError(
-              `PEER_NOT_IN_ROSTER: Agent "${agent}" is not a participant of council "${topicId}".`,
+              `PEER_NOT_IN_ROSTER: Agent "${agent}" is not a participant of council "${existing.topicId}".`,
               4
             );
           }
@@ -1498,7 +2003,7 @@ function createCouncilHandler(ctx) {
           )
         ) {
           throw new CliError(
-            `DUPLICATE_VOTE: Agent "${agent}" already voted on "${topicId}" (rev ${existing.revision}).`,
+            `DUPLICATE_VOTE: Agent "${agent}" already voted on "${existing.topicId}" (rev ${existing.revision}).`,
             4
           );
         }
@@ -1507,46 +2012,62 @@ function createCouncilHandler(ctx) {
         if (bodyInput && bodyFile) {
           bodyRelPath = path.posix.join(
             "councils",
-            topicId,
+            topicKey,
             `rev-${existing.revision}`,
             "votes",
-            `${agent}.md`
+            `${agent.toLowerCase()}.md`
           );
-          atomicWriteFile(path.join(stateDir, bodyRelPath), bodyInput.text);
+          const voteAbs = assertSafeStorageWritePath(
+            stateDir,
+            bodyRelPath,
+            CliError
+          );
+          assertLeaseHeld();
+          atomicWriteFile(voteAbs, bodyInput.text);
         }
 
         const ev = {
           schemaVersion: 1,
           ts: nowIso(),
           action: "vote",
-          topicId,
+          topicId: existing.topicId,
           agent,
           model,
           verdict,
           note,
+          fullNote,
           bodyRelPath,
           bodySha256: bodyInput ? bodyInput.sha256 : null,
+          targetSha256: existing.activeTargetSha256,
         };
-        appendJsonLineAtomic(cp.councilsLog, ev);
-        const updated = replayCouncils([...events, ev]);
+        assertLeaseHeld();
+        appendJsonLinesAtomic(cp.councilsLog, [ev]);
+        const updated = replayCouncils([...events, ev], CliError);
         syncCouncilOutputs(stateDir, paths, updated);
         logEvent(paths, "council_vote_recorded", {
-          topicId,
+          topicId: existing.topicId,
           agent,
           model,
           verdict,
         });
-        return buildCouncilView(stateDir, updated.get(topicId), agent, false);
+        return buildCouncilView(
+          stateDir,
+          updated.get(topicKey),
+          agent,
+          false,
+          CliError
+        );
       });
 
       emit(view, asJson, [
-        `Recorded vote "${verdict}" on "${topicId}" by ${agent} (total votes=${view.votes.length})`,
+        `Recorded vote "${verdict}" on "${view.topicId}" by ${agent} (total votes=${view.votes.length})`,
       ]);
       return;
     }
 
     if (subcmd === "resolve") {
       const topicId = sanitizeId(getStringFlag(flags, "topic"), "--topic");
+      const topicKey = canonicalTopicKey(topicId);
       const agent = sanitizeId(getStringFlag(flags, "agent"), "--agent");
       const mode = getStringFlag(flags, "mode", "auto").toLowerCase();
       const explicitDecision = getStringFlag(flags, "decision", "").trim();
@@ -1565,29 +2086,50 @@ function createCouncilHandler(ctx) {
         ? readBodyInput({
             filePath: bodyFile,
             cwd,
+            stateDir,
             label: "resolution body",
             CliError,
           })
         : null;
 
-      const view = withTxnLock(stateDir, (paths) => {
+      const view = withTxnLock(stateDir, (paths, _cfg, assertLeaseHeld) => {
         const cp = getCouncilPaths(stateDir);
         const events = readCouncilsStrict(
           cp.councilsLog,
           readJsonLinesStrict,
           CliError
         );
-        const topics = replayCouncils(events);
-        const existing = topics.get(topicId);
+        const topics = replayCouncils(events, CliError);
+        const existing = topics.get(topicKey);
 
         if (!existing) {
           throw new CliError(`Council "${topicId}" does not exist.`, 4);
         }
+        checkExpectedRevision(
+          flags,
+          existing,
+          getStringFlag,
+          parsePositiveNumber,
+          CliError
+        );
         if (isTerminalCouncilStatus(existing.status)) {
           throw new CliError(
-            `TOPIC_CLOSED: Council "${topicId}" is already closed (${existing.status}).`,
+            `TOPIC_CLOSED: Council "${existing.topicId}" is already closed (${existing.status}).`,
             4
           );
+        }
+        // Participant authorization when roster is explicit
+        if (existing.expectedPeers.length > 0) {
+          const allowed = new Set([
+            existing.proposer.toLowerCase(),
+            ...existing.expectedPeers.map((p) => p.toLowerCase()),
+          ]);
+          if (!allowed.has(agent.toLowerCase())) {
+            throw new CliError(
+              `PEER_NOT_IN_ROSTER: Agent "${agent}" is not a participant of council "${existing.topicId}" and cannot resolve it.`,
+              4
+            );
+          }
         }
         if (
           !existing.revealed &&
@@ -1595,28 +2137,47 @@ function createCouncilHandler(ctx) {
           !(mode === "needs-human" && force)
         ) {
           throw new CliError(
-            `CRITIQUES_SEALED: Cannot resolve "${topicId}" while critiques are sealed (use --mode deferred, or reveal first).`,
+            `CRITIQUES_SEALED: Cannot resolve "${existing.topicId}" while critiques are sealed (use --mode deferred, or reveal first).`,
             4
           );
         }
 
         const evaluated = evaluateCouncilVotes(existing, mode, CliError);
+
+        // Prevent overwriting a voted CONSENSUS / MAJORITY_WITH_DISSENT decision text
+        if (
+          (evaluated.status === "CONSENSUS" ||
+            evaluated.status === "MAJORITY_WITH_DISSENT") &&
+          (explicitDecision || bodyInput)
+        ) {
+          throw new CliError(
+            `VOTED_DECISION_IMMUTABLE: Cannot replace the voted proposal via --decision or --body-file under ${evaluated.status}; votes are bound to target digest ${existing.activeTargetSha256.slice(0, 12)}. Pass --rationale for explanatory notes instead.`,
+            64
+          );
+        }
+
         let bodyRelPath = null;
         if (bodyInput) {
           bodyRelPath = path.posix.join(
             "councils",
-            topicId,
+            topicKey,
             `rev-${existing.revision}`,
             "resolution.md"
           );
-          atomicWriteFile(path.join(stateDir, bodyRelPath), bodyInput.text);
+          const resAbs = assertSafeStorageWritePath(
+            stateDir,
+            bodyRelPath,
+            CliError
+          );
+          assertLeaseHeld();
+          atomicWriteFile(resAbs, bodyInput.text);
         }
 
         const ev = {
           schemaVersion: 1,
           ts: nowIso(),
           action: "resolve",
-          topicId,
+          topicId: existing.topicId,
           agent,
           status: evaluated.status,
           mode: evaluated.mode,
@@ -1625,22 +2186,30 @@ function createCouncilHandler(ctx) {
             (bodyInput ? firstMeaningfulLine(bodyInput.text, 220) : "") ||
             evaluated.decision,
           rationale: explicitRationale || evaluated.rationale,
+          targetSha256: existing.activeTargetSha256,
           bodyRelPath,
           bodySha256: bodyInput ? bodyInput.sha256 : null,
           tally: evaluated.tally,
           minorityDissents: evaluated.minorityDissents,
           caveats: evaluated.caveats,
         };
-        appendJsonLineAtomic(cp.councilsLog, ev);
-        const updated = replayCouncils([...events, ev]);
+        assertLeaseHeld();
+        appendJsonLinesAtomic(cp.councilsLog, [ev]);
+        const updated = replayCouncils([...events, ev], CliError);
         syncCouncilOutputs(stateDir, paths, updated);
         logEvent(paths, "council_resolved", {
-          topicId,
+          topicId: existing.topicId,
           status: ev.status,
           mode: ev.mode,
           dissentCount: ev.minorityDissents.length,
         });
-        return buildCouncilView(stateDir, updated.get(topicId), agent, false);
+        return buildCouncilView(
+          stateDir,
+          updated.get(topicKey),
+          agent,
+          false,
+          CliError
+        );
       });
 
       const lines = [
@@ -1658,15 +2227,17 @@ function createCouncilHandler(ctx) {
     }
 
     if (subcmd === "list" || !subcmd) {
-      const statusFilter = (getStringFlag(flags, "status", "") || "").toUpperCase();
+      const statusFilter = (
+        getStringFlag(flags, "status", "") || ""
+      ).toUpperCase();
       const cp = getCouncilPaths(stateDir);
       const events = readCouncilsStrict(
         cp.councilsLog,
         readJsonLinesStrict,
         CliError
       );
-      const all = Array.from(replayCouncils(events).values()).sort((a, b) =>
-        (a.openedAt || "").localeCompare(b.openedAt || "")
+      const all = Array.from(replayCouncils(events, CliError).values()).sort(
+        (a, b) => (a.openedAt || "").localeCompare(b.openedAt || "")
       );
       const filtered = statusFilter
         ? all.filter((t) => t.status.toUpperCase() === statusFilter)
@@ -1708,7 +2279,7 @@ function createCouncilHandler(ctx) {
           readJsonLinesStrict,
           CliError
         );
-        const topics = replayCouncils(events);
+        const topics = replayCouncils(events, CliError);
         const boardMd = syncCouncilOutputs(stateDir, paths, topics);
         return {
           boardMd,
@@ -1752,6 +2323,8 @@ export {
   VALID_CATEGORIES,
   TERMINAL_STATUSES,
   isTerminalCouncilStatus,
+  canonicalTopicKey,
+  assertExternalInputPath,
   getCouncilPaths,
   readCouncilsStrict,
   replayCouncils,

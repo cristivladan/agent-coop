@@ -21,6 +21,7 @@ import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { spawn, spawnSync } from "node:child_process";
 import {
+  assertExternalInputPath,
   getCouncilPaths,
   readCouncilsStrict,
   replayCouncils,
@@ -162,7 +163,7 @@ function readJsonLinesStrict(filePath) {
   return items;
 }
 
-function appendJsonLineAtomic(filePath, obj) {
+function appendJsonLinesAtomic(filePath, objs) {
   let existing = "";
   try {
     existing = retryFs(() => fs.readFileSync(filePath, "utf8"));
@@ -171,7 +172,12 @@ function appendJsonLineAtomic(filePath, obj) {
   }
   const prefix =
     existing.length > 0 && !existing.endsWith("\n") ? `${existing}\n` : existing;
-  atomicWriteFile(filePath, `${prefix}${JSON.stringify(obj)}\n`);
+  const body = objs.map((obj) => JSON.stringify(obj)).join("\n") + "\n";
+  atomicWriteFile(filePath, `${prefix}${body}`);
+}
+
+function appendJsonLineAtomic(filePath, obj) {
+  appendJsonLinesAtomic(filePath, [obj]);
 }
 
 function readJsonLines(filePath) {
@@ -525,8 +531,24 @@ function withTxnLock(stateDir, fn) {
     );
   }
 
+  const acquiredAtMs = Date.now();
+  const assertLeaseHeld = () => {
+    const leasePath = path.join(p.txnLock, txnLeaseFileName(leaseId));
+    const current = readJsonSafe(leasePath);
+    if (
+      !current ||
+      current.leaseId !== leaseId ||
+      Date.now() - acquiredAtMs > staleMs
+    ) {
+      throw new CliError(
+        `TXN_LEASE_LOST: Internal transaction lease expired or was reclaimed before commit; retry the operation.`,
+        3
+      );
+    }
+  };
+
   try {
-    return fn(p, cfg);
+    return fn(p, cfg, assertLeaseHeld);
   } finally {
     releaseTxnLockDir(p.txnLock, leaseId);
   }
@@ -1036,20 +1058,48 @@ function renderDecisionsMarkdown(topicsMap, councilsMap = null) {
   return lines.join("\n");
 }
 
-function loadCouncilsMapIfPresent(stateDir) {
+function loadCouncilsMapSafely(stateDir) {
   const cp = getCouncilPaths(stateDir);
   if (!fs.existsSync(cp.councilsLog)) {
-    return new Map();
+    return { map: new Map(), error: null };
   }
-  return replayCouncils(
-    readCouncilsStrict(cp.councilsLog, readJsonLinesStrict, CliError)
-  );
+  try {
+    const events = readCouncilsStrict(cp.councilsLog, readJsonLinesStrict, CliError);
+    return { map: replayCouncils(events, CliError), error: null };
+  } catch (err) {
+    return { map: new Map(), error: err.message };
+  }
+}
+
+function sanitizeConfigForOutput(cfg) {
+  const clone = { ...(cfg || {}) };
+  if (clone.summonAdapters && typeof clone.summonAdapters === "object") {
+    const redacted = {};
+    for (const [name, adapter] of Object.entries(clone.summonAdapters)) {
+      if (adapter && typeof adapter === "object") {
+        redacted[name] = {
+          cmd: typeof adapter.cmd === "string" ? path.basename(adapter.cmd) : "(invalid)",
+          argCount: Array.isArray(adapter.args) ? adapter.args.length : 0,
+        };
+      }
+    }
+    clone.summonAdapters = redacted;
+  }
+  return clone;
 }
 
 function syncDecisionsFile(paths, topicsMap, councilsMap = null) {
-  const effectiveCouncils =
-    councilsMap !== null ? councilsMap : loadCouncilsMapIfPresent(paths.root);
-  const md = renderDecisionsMarkdown(topicsMap, effectiveCouncils);
+  let effectiveCouncils = councilsMap;
+  let councilError = null;
+  if (effectiveCouncils === null) {
+    const loaded = loadCouncilsMapSafely(paths.root);
+    effectiveCouncils = loaded.map;
+    councilError = loaded.error;
+  }
+  let md = renderDecisionsMarkdown(topicsMap, effectiveCouncils);
+  if (councilError) {
+    md += `\n---\n\n> WARNING: \`councils.jsonl\` could not be parsed (${councilError}). Run \`coop council list\` to inspect.\n`;
+  }
   atomicWriteFile(paths.decisionsMd, md);
   return md;
 }
@@ -1095,11 +1145,15 @@ function parseArgs(argv) {
       } else {
         key = tok.slice(2);
         const next = mainArgs[i + 1];
-        if (
-          !PURE_BOOLEAN_FLAGS.has(key) &&
-          next !== undefined &&
-          !next.startsWith("--")
-        ) {
+        const nextLower = typeof next === "string" ? next.toLowerCase() : "";
+        if (PURE_BOOLEAN_FLAGS.has(key)) {
+          if (nextLower === "true" || nextLower === "false") {
+            val = nextLower === "true";
+            i++;
+          } else {
+            val = true;
+          }
+        } else if (next !== undefined && !next.startsWith("--")) {
           val = next;
           i++;
         } else {
@@ -1122,8 +1176,13 @@ function parseArgs(argv) {
 
 function getStringFlag(flags, key, defaultVal = undefined) {
   const val = flags[key];
-  if (val === undefined) return defaultVal;
-  if (Array.isArray(val)) return String(val[val.length - 1]);
+  if (val === undefined || val === false) return defaultVal;
+  if (Array.isArray(val)) {
+    const last = val[val.length - 1];
+    if (last === false || last === undefined) return defaultVal;
+    if (last === true) return "";
+    return String(last);
+  }
   if (val === true) return "";
   return String(val);
 }
@@ -1193,8 +1252,9 @@ function cmdInit(flags) {
     if (!fs.existsSync(paths.decisionsMd)) {
       syncDecisionsFile(paths, new Map());
     }
-    logEvent(paths, "init", { stateDir, config: updated });
-    return { stateDir, config: updated, decisionsMd: paths.decisionsMd };
+    const safeConfig = sanitizeConfigForOutput(updated);
+    logEvent(paths, "init", { stateDir, config: safeConfig });
+    return { stateDir, config: safeConfig, decisionsMd: paths.decisionsMd };
   });
 
   emit(result, asJson, [
@@ -1229,19 +1289,21 @@ function cmdStatus(flags) {
   const debates = Array.from(
     replayDebates(readJsonLines(paths.debatesLog)).values()
   );
-  const councils = Array.from(loadCouncilsMapIfPresent(stateDir).values());
+  const councilsLoaded = loadCouncilsMapSafely(stateDir);
+  const councils = Array.from(councilsLoaded.map.values());
   const deadEnds = readJsonLines(paths.deadEndsLog);
   const reviews = readJsonLines(paths.reviewsLog);
 
   const summary = {
     initialized: true,
     stateDir,
-    config: cfg,
+    config: sanitizeConfigForOutput(cfg),
     slots,
     claims: activeClaims.map((c) => c.claim),
     expiredClaimCount: expiredClaims.length,
     deadEndCount: deadEnds.length,
     reviewCount: reviews.length,
+    councilError: councilsLoaded.error,
     debates: debates.map((d) => ({
       topicId: d.topicId,
       revision: d.revision,
@@ -2390,10 +2452,11 @@ function cmdReview(subcmd, flags) {
   );
 }
 
-function readDebateBodyFile(filePath, cwd) {
+function readDebateBodyFile(filePath, cwd, stateDir) {
   const resolved = path.isAbsolute(filePath)
     ? filePath
     : path.resolve(cwd || process.cwd(), filePath);
+  assertExternalInputPath(resolved, stateDir, "proposal file", CliError);
   let stat;
   try {
     stat = fs.statSync(resolved);
@@ -2446,7 +2509,7 @@ function cmdDebate(subcmd, flags) {
     const bodyFile =
       getStringFlag(flags, "body-file", "") ||
       getStringFlag(flags, "proposal-file", "");
-    const bodyInput = bodyFile ? readDebateBodyFile(bodyFile, cwd) : null;
+    const bodyInput = bodyFile ? readDebateBodyFile(bodyFile, cwd, stateDir) : null;
     const proposal = proposalFlag || (bodyInput ? bodyInput.firstLine : "");
     const evidence = getStringFlag(flags, "evidence", "");
     const tier = getStringFlag(flags, "tier", "minimal").toLowerCase();
@@ -2546,7 +2609,7 @@ function cmdDebate(subcmd, flags) {
         64
       );
     }
-    const bodyInput = bodyFile ? readDebateBodyFile(bodyFile, cwd) : null;
+    const bodyInput = bodyFile ? readDebateBodyFile(bodyFile, cwd, stateDir) : null;
     const proposal = proposalFlag || (bodyInput ? bodyInput.firstLine : "");
     if (stance === "counter" && !proposal) {
       throw new CliError(
@@ -2576,7 +2639,7 @@ function cmdDebate(subcmd, flags) {
         );
       }
       const lastEntry = existing.entries[existing.entries.length - 1];
-      if (lastEntry && lastEntry.agent === agent) {
+      if (lastEntry && lastEntry.agent.toLowerCase() === agent.toLowerCase()) {
         throw new CliError(
           `Agent "${agent}" cannot reply to its own last entry on "${topicId}" (prevents self-recursion).`,
           4
@@ -2749,7 +2812,7 @@ const cmdCouncil = createCouncilHandler({
   resolveStateDir,
   withTxnLock,
   atomicWriteFile,
-  appendJsonLineAtomic,
+  appendJsonLinesAtomic,
   readJsonLinesStrict,
   sanitizeId,
   nowIso,
@@ -2854,10 +2917,10 @@ async function main() {
       cmdDebate(positional[1], flags);
       break;
     case "council":
-      cmdCouncil(positional[1], flags);
+      cmdCouncil(positional[1], flags, positional.slice(2));
       break;
     case "summon":
-      await cmdSummon(flags);
+      await cmdSummon(flags, positional.slice(1));
       break;
     default:
       throw new CliError(`Unknown command "${cmd}". Run with --help.`, 64);

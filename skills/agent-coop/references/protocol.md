@@ -65,30 +65,31 @@ Using `<git-common-dir>/agent-coop/` guarantees that all `git worktree` checkout
 
 For N >= 3 model architecture, product, UX, or strategy decisions where binary 2-round tie-breakers truncate nuance or hide legitimate objections:
 
-- **Rich Markdown Artifacts (`--body-file`):** Proposals, critiques, rebuttals, revised proposals, and vote notes accept UTF-8 Markdown files (<= 512 KiB, NUL-byte rejected), stored atomically under `councils/<topicId>/rev-<N>/` with SHA-256 digests recorded in `councils.jsonl`. Reads fail closed (`exit 4`) on any corrupted JSONL record.
-- **Protocol-Enforced Blind Sealing (`SEALED` -> `REVEALED`):**
-  - While `phase === "CRITIQUE"`, neither `coop council read` nor `board.md` exposes another peer's stance, summary, body, or file path. A caller passing `--agent <self>` sees only its own critique unsealed.
-  - Once `submittedCount >= quorum` (default: all `--peers`, or `2` when open roster), `coop.mjs` atomically appends a `reveal` event (`reason: "quorum_met"`) transitioning the topic to `REBUTTAL` so all critiques unlock simultaneously.
-  - If a peer is unavailable, `coop council reveal` unlocks after `councilTtlSec` (or earlier with `--force`), recording an auditable `reveal` event.
-- **Strict Anti-Recursion:**
+- **Rich Markdown Artifacts (`--body-file`) & Integrity:** Proposals, critiques, rebuttals, revised proposals, and vote notes accept UTF-8 Markdown files (<= 512 KiB, NUL-byte rejected), stored atomically under `councils/<canonical-topic>/rev-<N>/` with SHA-256 digests recorded in `councils.jsonl` and verified on every read (`ARTIFACT_INTEGRITY_ERROR`, `exit 4`). Topic IDs are canonicalized case-insensitively across filesystems. Event schemas and state transitions fail closed (`exit 4`) on any corruption.
+- **Cooperative Blind Sealing (`SEALED` -> `REVEALED`):**
+  - While `phase === "CRITIQUE"`, neither `coop council read`, `coop council list`, `board.md`, `decisions.md`, nor `coop summon` exposes another peer's stance, summary, body, or file path. A caller passing `--agent <self>` sees only its own critique unsealed. Generic file inputs (`--body-file`, `--revised-file`, `--prompt-file`) reject internal `<stateDir>/councils/` paths (symlink/junction safe).
+  - Once `submittedCount >= quorum`, critique + auto-reveal are appended in a **single atomic write** (`reason: "quorum_met"`), transitioning the topic to `REBUTTAL` so all critiques unlock simultaneously.
+  - *Trust boundary note:* Like `coop review`, blind sealing is a cooperative protocol guard against accidental anchoring across local agents; `--agent` is self-declared and `<stateDir>` is readable by local OS users with directory access.
+- **Strict Anti-Recursion & Vote Integrity:**
   - Proposer cannot critique own proposal (`SELF_CRITIQUE_FORBIDDEN`, `exit 4`) and cannot be listed in `--peers` (`exit 64`).
-  - At most 1 critique per peer (`DUPLICATE_CRITIQUE`, `exit 4`), at most 1 rebuttal by the proposer (`ONLY_PROPOSER_MAY_REBUT` / `MAX_ROUNDS_EXCEEDED`, `exit 4`), and at most 1 final vote per participant (`DUPLICATE_VOTE`, `exit 4`).
-  - Rebut, vote, and auto-resolve are rejected while sealed (`CRITIQUES_SEALED`, `exit 4`).
+  - At most 1 critique per peer (`DUPLICATE_CRITIQUE`, `exit 4`), at most 1 rebuttal by the proposer (blocked once voting starts: `VOTING_ALREADY_STARTED`, `exit 4`), and at most 1 final vote per participant (`DUPLICATE_VOTE`, `exit 4`).
+  - Every vote binds to the exact `activeTargetSha256` (proposal or revised proposal digest). Passing `--revision <N>` enforces revision preconditions inside the transaction lock (`STALE_REVISION`, `exit 4`), preventing slow peers from landing critiques/votes on a newer revision.
+  - When `--peers` is explicit, only participants (proposer or listed peers) may critique, vote, or resolve (`PEER_NOT_IN_ROSTER`, `exit 4`).
 - **Transparent Outcomes & Preserved Dissents:**
-  - Votes: `approve`, `approve-with-caveat`, `dissent`, `needs-human` (the last three require `--note` or `--body-file`).
-  - `council resolve` requires at least 1 non-proposer vote (for `auto`, `consensus`, or `majority-with-dissent`) and produces one of four frozen terminal states:
+  - Votes: `approve`, `approve-with-caveat`, `dissent`, `needs-human` (the last three require `--note` or `--body-file`; `--no-note` / `--no-new-evidence` never coerce to `"false"`).
+  - `council resolve` checks mandatory `needs-human` escalation before approval modes, refuses `--decision` overrides on voted `CONSENSUS` / `MAJORITY_WITH_DISSENT` (`VOTED_DECISION_IMMUTABLE`, `exit 64`), and produces one of four frozen terminal states:
     - `CONSENSUS` — unanimous approval with >= 1 non-proposer approval (forging consensus over any dissent fails with `exit 4`).
     - `MAJORITY_WITH_DISSENT` — strict majority approval with every minority dissent preserved verbatim in `board.md` and `decisions.md`.
     - `NEEDS_HUMAN` — any `needs-human` escalation or deadlock/tie (surfaced in a top `## [NEEDS_HUMAN]` section of `board.md`).
     - `DEFERRED` — explicitly postponed without circular debate.
-  - Frozen topics reject further mutations (`exit 4`) and reopen to `rev N + 1` only with `--new-evidence`.
+  - Frozen topics reject further mutations (`exit 4`) and reopen to `rev N + 1` only with `--new-evidence` while preserving prior revision history in renders.
 
 ## 7. Safe Opt-In Peer Summon (`coop summon`)
 
-- **Dry-Run by Default:** `coop summon` previews the resolved adapter, argv, executable availability, and prompt without spawning any process unless `--execute` is explicitly provided.
-- **Zero Shell Injection:** Only allowlisted local adapters (`claude`, `codex`, or user-configured `summonAdapters` in `config.json`) may run; `shell: true` adapters are rejected (`exit 64`). Prompts are piped exclusively via `stdin` (never interpolated into a command string).
-- **Blind-Critique Preserving:** When summoned with `--task critique --topic <id>`, the prompt is built through the caller-scoped blind view so sealed peer critiques never enter the prompt.
-- **Bounded Execution & Sanitized Logs:** Enforces `--timeout` (default 300s, max 3600s; timeout exits `3`), writes output atomically to `--out-file` if given, returns a ready-to-paste `fallbackPrompt` if the binary is missing (`exit 1`), and logs only `{ peer, adapter, task, topicId, exitCode, timedOut, durationMs }` to `events.jsonl` (never prompt text).
+- **Dry-Run by Default:** `coop summon` previews the resolved adapter, argv, executable availability, and prompt without spawning any process unless `--execute` is explicitly provided (`--execute false` stays dry-run; unexpected positional args exit `64`).
+- **Safe Arguments & Stdin Delivery:** Only allowlisted local adapters (`claude`, `codex`, or user-configured `summonAdapters` in `config.json`) may run; `shell: true` adapters are rejected (`exit 64`). `--model` and `--effort` are restricted to safe identifier characters; on Windows, `.cmd`/`.bat` adapters refuse unsafe `cmd.exe` metacharacters (`UNSAFE_BATCH_ARG`, `exit 64`). Prompts are piped exclusively via `stdin` and relative adapter paths resolve against `--cwd`.
+- **Blind-Critique & Revision Preserving:** Critique prompts read through the caller-scoped blind view, vote prompts include the full original and revised proposals, review prompts include `--state-dir`, and council prompts pin `--revision <N>`.
+- **Process-Tree Timeout & Redacted Logs:** Enforces `--timeout` (default 300s, max 3600s; terminates the process tree via `taskkill /T /F` on Windows or process-group kill on POSIX, exiting `3`), writes output atomically to `--out-file`, returns a ready-to-paste `fallbackPrompt` if the binary is missing (`exit 1`), and redacts custom adapter args in `status`/`init` and prompt text in `events.jsonl`.
 
 ## 8. SHA-Pinned Peer Review Gate (`reviews.jsonl`)
 
