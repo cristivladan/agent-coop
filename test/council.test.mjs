@@ -1,0 +1,1100 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { spawn, spawnSync } from "node:child_process";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const COOP_SCRIPT = path.resolve(
+  __dirname,
+  "../skills/agent-coop/scripts/coop.mjs"
+);
+
+function makeTempDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), `agent-coop-${prefix}-`));
+}
+
+function rmSafe(dir) {
+  try {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  } catch {
+    // best-effort cleanup on Windows
+  }
+}
+
+function runCoop(args, opts = {}) {
+  const res = spawnSync(process.execPath, [COOP_SCRIPT, ...args], {
+    cwd: opts.cwd || process.cwd(),
+    env: { ...process.env, ...(opts.env || {}) },
+    encoding: "utf8",
+    windowsHide: true,
+  });
+  return {
+    status: res.status ?? 1,
+    stdout: res.stdout || "",
+    stderr: res.stderr || "",
+  };
+}
+
+function spawnCoopAsync(args, opts = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [COOP_SCRIPT, ...args], {
+      cwd: opts.cwd || process.cwd(),
+      env: { ...process.env, ...(opts.env || {}) },
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d) => (stdout += d.toString()));
+    child.stderr.on("data", (d) => (stderr += d.toString()));
+    child.on("error", reject);
+    child.on("close", (code) => resolve({ status: code ?? 1, stdout, stderr }));
+  });
+}
+
+test("council enforces protocol-level blind sealing until quorum, 1-round rebuttal, majority-with-dissent, and freeze/reopen", () => {
+  const tmp = makeTempDir("council-full");
+  const stateDir = path.join(tmp, "state");
+  try {
+    assert.equal(runCoop(["init", "--state-dir", stateDir]).status, 0);
+
+    const propFile = path.join(tmp, "proposal.md");
+    fs.writeFileSync(
+      propFile,
+      "# Pricing Redesign\n\nSwitch to hybrid tiers: 149 RON company + optional cabinet seat.\n",
+      "utf8"
+    );
+
+    const openRes = runCoop([
+      "council",
+      "open",
+      "--state-dir",
+      stateDir,
+      "--topic",
+      "pricing-v2",
+      "--agent",
+      "antigravity",
+      "--model",
+      "gemini-4-neon",
+      "--category",
+      "strategy",
+      "--summary",
+      "Rework SaaS pricing tiers for Month-12 break-even",
+      "--body-file",
+      propFile,
+      "--peers",
+      "claude,codex",
+      "--json",
+    ]);
+    assert.equal(openRes.status, 0, openRes.stderr);
+    const opened = JSON.parse(openRes.stdout);
+    assert.equal(opened.phase, "CRITIQUE");
+    assert.equal(opened.blindStatus, "SEALED");
+    assert.equal(opened.quorum, 2);
+
+    // Peer 1 (claude) submits sealed blind critique
+    const claudeCritFile = path.join(tmp, "claude-crit.md");
+    fs.writeFileSync(
+      claudeCritFile,
+      "# Red-Team Attack\n\nSECRET_CLAUDE_OBJECTION_XYZ: SMB churn doubles above 120 RON without migration wizard.\n",
+      "utf8"
+    );
+    const c1 = runCoop([
+      "council",
+      "critique",
+      "--state-dir",
+      stateDir,
+      "--topic",
+      "pricing-v2",
+      "--agent",
+      "claude",
+      "--model",
+      "claude-opus-5-5",
+      "--stance",
+      "counter",
+      "--body-file",
+      claudeCritFile,
+      "--json",
+    ]);
+    assert.equal(c1.status, 0, c1.stderr);
+    const c1Json = JSON.parse(c1.stdout);
+    assert.equal(c1Json.blindStatus, "SEALED");
+    assert.equal(c1Json.submittedCount, 1);
+
+    // Peer 2 (codex) reads BEFORE submitting -> MUST NOT see claude's stance, summary, path, or body!
+    const codexRead = runCoop([
+      "council",
+      "read",
+      "--state-dir",
+      stateDir,
+      "--topic",
+      "pricing-v2",
+      "--agent",
+      "codex",
+      "--json",
+    ]);
+    assert.equal(codexRead.status, 0, codexRead.stderr);
+    const codexView = JSON.parse(codexRead.stdout);
+    assert.equal(codexView.blindStatus, "SEALED");
+    assert.equal(codexView.critiques.length, 1);
+    assert.equal(codexView.critiques[0].agent, "claude");
+    assert.equal(codexView.critiques[0].sealed, true);
+    assert.equal(codexView.critiques[0].stance, null);
+    assert.equal(codexView.critiques[0].summary, null);
+    assert.equal(codexView.critiques[0].body, null);
+    assert.equal(codexView.critiques[0].bodyRelPath, null);
+    assert.doesNotMatch(codexRead.stdout, /SECRET_CLAUDE_OBJECTION_XYZ/);
+
+    // board.md MUST NOT leak sealed critique contents or stance either!
+    const sealedBoard = fs.readFileSync(path.join(stateDir, "board.md"), "utf8");
+    assert.match(sealedBoard, /SEALED/);
+    assert.doesNotMatch(sealedBoard, /SECRET_CLAUDE_OBJECTION_XYZ/);
+    assert.doesNotMatch(sealedBoard, /\[counter\]/);
+
+    // Claude CAN see its own submission
+    const claudeSelfRead = runCoop([
+      "council",
+      "read",
+      "--state-dir",
+      stateDir,
+      "--topic",
+      "pricing-v2",
+      "--agent",
+      "claude",
+      "--json",
+    ]);
+    assert.equal(claudeSelfRead.status, 0);
+    const claudeSelfView = JSON.parse(claudeSelfRead.stdout);
+    assert.equal(claudeSelfView.critiques[0].sealed, false);
+    assert.match(claudeSelfView.critiques[0].body, /SECRET_CLAUDE_OBJECTION_XYZ/);
+
+    // Rebut, vote, and auto-resolve MUST be blocked while sealed (exit 4)
+    assert.equal(
+      runCoop([
+        "council",
+        "rebut",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "pricing-v2",
+        "--agent",
+        "antigravity",
+        "--body",
+        "Too early",
+      ]).status,
+      4
+    );
+    assert.equal(
+      runCoop([
+        "council",
+        "vote",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "pricing-v2",
+        "--agent",
+        "claude",
+        "--verdict",
+        "approve",
+      ]).status,
+      4
+    );
+    assert.equal(
+      runCoop([
+        "council",
+        "resolve",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "pricing-v2",
+        "--agent",
+        "antigravity",
+      ]).status,
+      4
+    );
+
+    // Peer 2 (codex) submits critique -> quorum 2/2 met -> AUTO-REVEAL!
+    const c2 = runCoop([
+      "council",
+      "critique",
+      "--state-dir",
+      stateDir,
+      "--topic",
+      "pricing-v2",
+      "--agent",
+      "codex",
+      "--model",
+      "gpt-6.3-astra",
+      "--stance",
+      "concern",
+      "--body",
+      "Bundle migration wizard + 99 RON entry tier to keep ARPU without churn.",
+      "--json",
+    ]);
+    assert.equal(c2.status, 0, c2.stderr);
+    const c2Json = JSON.parse(c2.stdout);
+    assert.equal(c2Json.blindStatus, "REVEALED");
+    assert.equal(c2Json.phase, "REBUTTAL");
+    assert.equal(c2Json.revealReason, "quorum_met");
+
+    // Now everyone sees both critiques unsealed
+    const fullRead = runCoop([
+      "council",
+      "read",
+      "--state-dir",
+      stateDir,
+      "--topic",
+      "pricing-v2",
+      "--agent",
+      "antigravity",
+      "--json",
+    ]);
+    assert.equal(fullRead.status, 0);
+    const fullView = JSON.parse(fullRead.stdout);
+    assert.equal(fullView.blindStatus, "REVEALED");
+    assert.equal(fullView.critiques.length, 2);
+    assert.ok(fullView.critiques.every((c) => c.sealed === false && Boolean(c.body)));
+
+    // Non-proposer cannot rebut (exit 4)
+    assert.equal(
+      runCoop([
+        "council",
+        "rebut",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "pricing-v2",
+        "--agent",
+        "claude",
+        "--body",
+        "Not proposer",
+      ]).status,
+      4
+    );
+
+    // Proposer submits single rebuttal with revised proposal
+    const revFile = path.join(tmp, "revised.md");
+    fs.writeFileSync(
+      revFile,
+      "# Pricing Redesign v2\n\n99 RON entry + 149 RON growth + free 1-click migration.\n",
+      "utf8"
+    );
+    const reb = runCoop([
+      "council",
+      "rebut",
+      "--state-dir",
+      stateDir,
+      "--topic",
+      "pricing-v2",
+      "--agent",
+      "antigravity",
+      "--body",
+      "Adopted 99 RON entry tier and migration wizard; kept cabinet free.",
+      "--revised-file",
+      revFile,
+      "--json",
+    ]);
+    assert.equal(reb.status, 0, reb.stderr);
+    assert.equal(JSON.parse(reb.stdout).phase, "VOTE");
+
+    // Second rebuttal MUST be rejected (anti-recursion, exit 4)
+    assert.equal(
+      runCoop([
+        "council",
+        "rebut",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "pricing-v2",
+        "--agent",
+        "antigravity",
+        "--body",
+        "Round 2 rebuttal should fail",
+      ]).status,
+      4
+    );
+
+    // Votes: 2 approve (1 with caveat), 1 dissent -> MAJORITY_WITH_DISSENT
+    assert.equal(
+      runCoop([
+        "council",
+        "vote",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "pricing-v2",
+        "--agent",
+        "antigravity",
+        "--verdict",
+        "approve",
+      ]).status,
+      0
+    );
+    assert.equal(
+      runCoop([
+        "council",
+        "vote",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "pricing-v2",
+        "--agent",
+        "codex",
+        "--model",
+        "gpt-6.3-astra",
+        "--verdict",
+        "approve-with-caveat",
+        "--note",
+        "Track 30-day cohort retention after Month 3.",
+      ]).status,
+      0
+    );
+    assert.equal(
+      runCoop([
+        "council",
+        "vote",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "pricing-v2",
+        "--agent",
+        "claude",
+        "--model",
+        "claude-opus-5-5",
+        "--verdict",
+        "dissent",
+        "--note",
+        "Prefers 199 RON/mo B2B cabinet subscription over company-billed entry tier.",
+      ]).status,
+      0
+    );
+
+    // Cannot forge consensus when a dissent is recorded (exit 4)
+    assert.equal(
+      runCoop([
+        "council",
+        "resolve",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "pricing-v2",
+        "--agent",
+        "antigravity",
+        "--mode",
+        "consensus",
+      ]).status,
+      4
+    );
+
+    // Auto resolve records MAJORITY_WITH_DISSENT and preserves dissent verbatim
+    const res = runCoop([
+      "council",
+      "resolve",
+      "--state-dir",
+      stateDir,
+      "--topic",
+      "pricing-v2",
+      "--agent",
+      "antigravity",
+      "--decision",
+      "Launch 99/149 RON tiers with 1-click migration",
+      "--json",
+    ]);
+    assert.equal(res.status, 0, res.stderr);
+    const resolved = JSON.parse(res.stdout);
+    assert.equal(resolved.status, "MAJORITY_WITH_DISSENT");
+    assert.equal(resolved.resolution.minorityDissents.length, 1);
+    assert.equal(resolved.resolution.minorityDissents[0].agent, "claude");
+    assert.equal(resolved.resolution.caveats.length, 1);
+
+    const boardMd = fs.readFileSync(path.join(stateDir, "board.md"), "utf8");
+    const decisionsMd = fs.readFileSync(path.join(stateDir, "decisions.md"), "utf8");
+    assert.match(boardMd, /MAJORITY_WITH_DISSENT/);
+    assert.match(boardMd, /Prefers 199 RON\/mo B2B cabinet subscription/);
+    assert.match(boardMd, /Track 30-day cohort retention/);
+    assert.match(decisionsMd, /## Council Decisions & Minority Dissents/);
+    assert.match(decisionsMd, /Prefers 199 RON\/mo B2B cabinet subscription/);
+
+    // Frozen topic cannot be reopened without --new-evidence (exit 4)
+    assert.equal(
+      runCoop([
+        "council",
+        "open",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "pricing-v2",
+        "--agent",
+        "antigravity",
+        "--summary",
+        "Reopen without proof",
+        "--proposal",
+        "Try again",
+      ]).status,
+      4
+    );
+
+    // Reopening WITH --new-evidence increments revision cleanly
+    const reopen = runCoop([
+      "council",
+      "open",
+      "--state-dir",
+      stateDir,
+      "--topic",
+      "pricing-v2",
+      "--agent",
+      "antigravity",
+      "--summary",
+      "Reopen after pilot data",
+      "--proposal",
+      "Adjust tier based on 500-company pilot conversion",
+      "--new-evidence",
+      "Pilot conversion at 99 RON was 4% vs 18% on cabinet bundle",
+      "--peers",
+      "claude,codex",
+      "--json",
+    ]);
+    assert.equal(reopen.status, 0, reopen.stderr);
+    const rev2 = JSON.parse(reopen.stdout);
+    assert.equal(rev2.revision, 2);
+    assert.equal(rev2.phase, "CRITIQUE");
+    assert.equal(rev2.critiques.length, 0);
+  } finally {
+    rmSafe(tmp);
+  }
+});
+
+test("council enforces anti-gaming rules, NEEDS_HUMAN escalation, deadlock detection, DEFERRED, and fail-closed JSONL", () => {
+  const tmp = makeTempDir("council-guards");
+  const stateDir = path.join(tmp, "state");
+  try {
+    assert.equal(runCoop(["init", "--state-dir", stateDir]).status, 0);
+
+    // Proposer cannot be in --peers (exit 64)
+    assert.equal(
+      runCoop([
+        "council",
+        "open",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "bad-peers",
+        "--agent",
+        "antigravity",
+        "--summary",
+        "Bad",
+        "--proposal",
+        "Bad",
+        "--peers",
+        "antigravity,claude",
+      ]).status,
+      64
+    );
+
+    // Open topic with explicit roster claude,codex
+    assert.equal(
+      runCoop([
+        "council",
+        "open",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "orizont-ux",
+        "--agent",
+        "antigravity",
+        "--summary",
+        "Default Orizont band count",
+        "--proposal",
+        "Show 3 calm bands by default for Administrators",
+        "--peers",
+        "claude,codex",
+      ]).status,
+      0
+    );
+
+    // Proposer cannot critique own topic (exit 4)
+    assert.equal(
+      runCoop([
+        "council",
+        "critique",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "orizont-ux",
+        "--agent",
+        "antigravity",
+        "--body",
+        "Self critique",
+      ]).status,
+      4
+    );
+
+    // Unlisted peer rejected (exit 4)
+    assert.equal(
+      runCoop([
+        "council",
+        "critique",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "orizont-ux",
+        "--agent",
+        "grok",
+        "--body",
+        "Not on roster",
+      ]).status,
+      4
+    );
+
+    // Binary file rejected (exit 64)
+    const binFile = path.join(tmp, "bad.bin");
+    fs.writeFileSync(binFile, Buffer.from([0x61, 0x00, 0x62]));
+    assert.equal(
+      runCoop([
+        "council",
+        "critique",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "orizont-ux",
+        "--agent",
+        "claude",
+        "--body-file",
+        binFile,
+      ]).status,
+      64
+    );
+
+    // Both peers critique -> auto-reveal
+    assert.equal(
+      runCoop([
+        "council",
+        "critique",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "orizont-ux",
+        "--agent",
+        "claude",
+        "--body",
+        "3 bands is right for SME admins.",
+      ]).status,
+      0
+    );
+    // Duplicate critique blocked (exit 4)
+    assert.equal(
+      runCoop([
+        "council",
+        "critique",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "orizont-ux",
+        "--agent",
+        "claude",
+        "--body",
+        "Second critique",
+      ]).status,
+      4
+    );
+    assert.equal(
+      runCoop([
+        "council",
+        "critique",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "orizont-ux",
+        "--agent",
+        "codex",
+        "--body",
+        "Founder prefers 6 bands; escalate taste decision.",
+      ]).status,
+      0
+    );
+
+    // Proposer alone cannot resolve with 0 non-proposer votes (exit 4)
+    assert.equal(
+      runCoop([
+        "council",
+        "vote",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "orizont-ux",
+        "--agent",
+        "antigravity",
+        "--verdict",
+        "approve",
+      ]).status,
+      0
+    );
+    assert.equal(
+      runCoop([
+        "council",
+        "resolve",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "orizont-ux",
+        "--agent",
+        "antigravity",
+      ]).status,
+      4
+    );
+
+    // needs-human without --note fails (exit 64)
+    assert.equal(
+      runCoop([
+        "council",
+        "vote",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "orizont-ux",
+        "--agent",
+        "codex",
+        "--verdict",
+        "needs-human",
+      ]).status,
+      64
+    );
+
+    // codex escalates to needs-human -> resolve yields NEEDS_HUMAN + top callout in board.md
+    assert.equal(
+      runCoop([
+        "council",
+        "vote",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "orizont-ux",
+        "--agent",
+        "codex",
+        "--verdict",
+        "needs-human",
+        "--note",
+        "Product taste call for founder: 3 calm bands vs 6 rich bands.",
+      ]).status,
+      0
+    );
+    const esc = runCoop([
+      "council",
+      "resolve",
+      "--state-dir",
+      stateDir,
+      "--topic",
+      "orizont-ux",
+      "--agent",
+      "antigravity",
+      "--json",
+    ]);
+    assert.equal(esc.status, 0, esc.stderr);
+    assert.equal(JSON.parse(esc.stdout).status, "NEEDS_HUMAN");
+    const board = fs.readFileSync(path.join(stateDir, "board.md"), "utf8");
+    assert.match(board, /## \[NEEDS_HUMAN\] Decisions Awaiting Human Input/);
+    assert.match(board, /Product taste call for founder/);
+
+    // DEFERRED works directly on a sealed topic
+    assert.equal(
+      runCoop([
+        "council",
+        "open",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "later-topic",
+        "--agent",
+        "claude",
+        "--summary",
+        "Defer mobile offline sync",
+        "--proposal",
+        "Postpone to Q3",
+        "--quorum",
+        "2",
+      ]).status,
+      0
+    );
+    // reveal before TTL without --force fails (exit 4)
+    assert.equal(
+      runCoop([
+        "council",
+        "reveal",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "later-topic",
+        "--agent",
+        "claude",
+      ]).status,
+      4
+    );
+    const def = runCoop([
+      "council",
+      "resolve",
+      "--state-dir",
+      stateDir,
+      "--topic",
+      "later-topic",
+      "--agent",
+      "claude",
+      "--mode",
+      "deferred",
+      "--json",
+    ]);
+    assert.equal(def.status, 0, def.stderr);
+    assert.equal(JSON.parse(def.stdout).status, "DEFERRED");
+
+    // Deadlock test: 1 approve (proposer) vs 2 dissents -> NEEDS_HUMAN (deadlock)
+    assert.equal(
+      runCoop([
+        "council",
+        "open",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "deadlock-case",
+        "--agent",
+        "antigravity",
+        "--summary",
+        "Deadlocked proposal",
+        "--proposal",
+        "Force annual billing only",
+        "--quorum",
+        "1",
+      ]).status,
+      0
+    );
+    assert.equal(
+      runCoop([
+        "council",
+        "critique",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "deadlock-case",
+        "--agent",
+        "claude",
+        "--body",
+        "Monthly needed for trial conversion.",
+      ]).status,
+      0
+    );
+    assert.equal(
+      runCoop([
+        "council",
+        "vote",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "deadlock-case",
+        "--agent",
+        "antigravity",
+        "--verdict",
+        "approve",
+      ]).status,
+      0
+    );
+    assert.equal(
+      runCoop([
+        "council",
+        "vote",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "deadlock-case",
+        "--agent",
+        "claude",
+        "--verdict",
+        "dissent",
+        "--note",
+        "Kills SMB monthly adoption.",
+      ]).status,
+      0
+    );
+    const deadRes = runCoop([
+      "council",
+      "resolve",
+      "--state-dir",
+      stateDir,
+      "--topic",
+      "deadlock-case",
+      "--agent",
+      "antigravity",
+      "--json",
+    ]);
+    assert.equal(deadRes.status, 0, deadRes.stderr);
+    const deadJson = JSON.parse(deadRes.stdout);
+    assert.equal(deadJson.status, "NEEDS_HUMAN");
+    assert.equal(deadJson.resolution.mode, "deadlock-needs-human");
+
+    // Fail-closed on corrupted councils.jsonl (exit 4)
+    fs.appendFileSync(path.join(stateDir, "councils.jsonl"), "{corrupted-json\n", "utf8");
+    assert.equal(
+      runCoop(["council", "list", "--state-dir", stateDir]).status,
+      4
+    );
+  } finally {
+    rmSafe(tmp);
+  }
+});
+
+test("2-round debate supports --body-file and coexists cleanly with councils in decisions.md and status", () => {
+  const tmp = makeTempDir("council-debate-coexist");
+  const stateDir = path.join(tmp, "state");
+  try {
+    assert.equal(runCoop(["init", "--state-dir", stateDir]).status, 0);
+
+    const rfcFile = path.join(tmp, "cookie-rfc.md");
+    fs.writeFileSync(
+      rfcFile,
+      "# Keep HttpOnly Session Cookie\n\nDetailed rationale for keeping HttpOnly cookies.\n",
+      "utf8"
+    );
+    assert.equal(
+      runCoop([
+        "debate",
+        "open",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "cookie-format",
+        "--agent",
+        "antigravity",
+        "--summary",
+        "Auth transport",
+        "--body-file",
+        rfcFile,
+        "--tier",
+        "contract",
+      ]).status,
+      0
+    );
+
+    // Anti-hijack: agree + --body-file MUST still be rejected (exit 64)
+    assert.equal(
+      runCoop([
+        "debate",
+        "reply",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "cookie-format",
+        "--agent",
+        "codex",
+        "--stance",
+        "agree",
+        "--body-file",
+        rfcFile,
+      ]).status,
+      64
+    );
+
+    assert.equal(
+      runCoop([
+        "debate",
+        "reply",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "cookie-format",
+        "--agent",
+        "codex",
+        "--stance",
+        "agree",
+        "--evidence",
+        "Matches contract tests",
+      ]).status,
+      0
+    );
+
+    // Open & resolve a unanimous CONSENSUS council in the same stateDir
+    assert.equal(
+      runCoop([
+        "council",
+        "open",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "chrome-plg",
+        "--agent",
+        "claude",
+        "--summary",
+        "Launch Chrome extension as free PLG wedge",
+        "--proposal",
+        "Ship free SPV+D406 extension with 1-click ContaDuo handoff",
+        "--quorum",
+        "1",
+      ]).status,
+      0
+    );
+    assert.equal(
+      runCoop([
+        "council",
+        "critique",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "chrome-plg",
+        "--agent",
+        "codex",
+        "--stance",
+        "support",
+        "--body",
+        "Strongest zero-CAC channel for accountants.",
+      ]).status,
+      0
+    );
+    assert.equal(
+      runCoop([
+        "council",
+        "vote",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "chrome-plg",
+        "--agent",
+        "codex",
+        "--verdict",
+        "approve",
+      ]).status,
+      0
+    );
+    const cRes = runCoop([
+      "council",
+      "resolve",
+      "--state-dir",
+      stateDir,
+      "--topic",
+      "chrome-plg",
+      "--agent",
+      "claude",
+      "--json",
+    ]);
+    assert.equal(cRes.status, 0, cRes.stderr);
+    assert.equal(JSON.parse(cRes.stdout).status, "CONSENSUS");
+
+    // Re-rendering debates MUST NOT clobber the council section in decisions.md!
+    assert.equal(
+      runCoop(["debate", "render", "--state-dir", stateDir]).status,
+      0
+    );
+    const decisions = fs.readFileSync(path.join(stateDir, "decisions.md"), "utf8");
+    assert.match(decisions, /cookie-format/);
+    assert.match(decisions, /Keep HttpOnly Session Cookie/);
+    assert.match(decisions, /## Council Decisions & Minority Dissents/);
+    assert.match(decisions, /chrome-plg/);
+    assert.match(decisions, /CONSENSUS/);
+
+    // status --json includes both debates and councils
+    const st = runCoop(["status", "--state-dir", stateDir, "--json"]);
+    assert.equal(st.status, 0, st.stderr);
+    const stJson = JSON.parse(st.stdout);
+    assert.equal(stJson.debates.length, 1);
+    assert.equal(stJson.councils.length, 1);
+    assert.equal(stJson.councils[0].status, "CONSENSUS");
+  } finally {
+    rmSafe(tmp);
+  }
+});
+
+test("multiprocess concurrent blind critiques serialize safely and trigger auto-reveal exactly once", async () => {
+  const tmp = makeTempDir("council-concurrent");
+  const stateDir = path.join(tmp, "state");
+  try {
+    assert.equal(runCoop(["init", "--state-dir", stateDir]).status, 0);
+    assert.equal(
+      runCoop([
+        "council",
+        "open",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "parallel-rfcs",
+        "--agent",
+        "antigravity",
+        "--summary",
+        "Concurrent 3-peer blind critique stress test",
+        "--proposal",
+        "Adopt atomic JSONL event log for council critiques",
+        "--peers",
+        "claude,codex,grok",
+        "--quorum",
+        "3",
+      ]).status,
+      0
+    );
+
+    const results = await Promise.all([
+      spawnCoopAsync([
+        "council",
+        "critique",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "parallel-rfcs",
+        "--agent",
+        "claude",
+        "--body",
+        "Claude independent critique",
+      ]),
+      spawnCoopAsync([
+        "council",
+        "critique",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "parallel-rfcs",
+        "--agent",
+        "codex",
+        "--body",
+        "Codex independent critique",
+      ]),
+      spawnCoopAsync([
+        "council",
+        "critique",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "parallel-rfcs",
+        "--agent",
+        "grok",
+        "--body",
+        "Grok independent critique",
+      ]),
+    ]);
+
+    for (const r of results) {
+      assert.equal(r.status, 0, r.stderr);
+    }
+
+    const lines = fs
+      .readFileSync(path.join(stateDir, "councils.jsonl"), "utf8")
+      .trim()
+      .split(/\r?\n/)
+      .map((l) => JSON.parse(l));
+    const critEvents = lines.filter((e) => e.action === "critique");
+    const revealEvents = lines.filter((e) => e.action === "reveal");
+    assert.equal(critEvents.length, 3);
+    assert.equal(revealEvents.length, 1);
+
+    const readRes = runCoop([
+      "council",
+      "read",
+      "--state-dir",
+      stateDir,
+      "--topic",
+      "parallel-rfcs",
+      "--json",
+    ]);
+    assert.equal(readRes.status, 0);
+    const view = JSON.parse(readRes.stdout);
+    assert.equal(view.blindStatus, "REVEALED");
+    assert.equal(view.critiques.length, 3);
+  } finally {
+    rmSafe(tmp);
+  }
+});

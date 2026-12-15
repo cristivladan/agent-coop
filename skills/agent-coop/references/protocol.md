@@ -1,4 +1,4 @@
-# Agent Coop Protocol Specification (v1)
+# Agent Coop Protocol Specification (v1.2)
 
 ## 1. Shared State Location
 
@@ -23,11 +23,15 @@ Using `<git-common-dir>/agent-coop/` guarantees that all `git worktree` checkout
 │   └── <agent>.json     # Active normalized repo-relative paths + branch + expiry
 ├── handoffs/
 │   └── <id>.json        # Versioned Context Capsule (with commitSha)
-├── debates.jsonl        # Append-only immutable debate event log
+├── councils/
+│   └── <topic>/rev-<N>/ # Rich Markdown bodies for proposals, critiques, rebuttals & votes
+├── debates.jsonl        # Append-only immutable 2-round code debate event log
+├── councils.jsonl       # Append-only fail-closed N-model blind council event log
 ├── dead-ends.jsonl      # Append-only shared negative memory log
 ├── reviews.jsonl        # Append-only SHA-pinned peer review verdicts
-├── events.jsonl         # Append-only audit trail
-└── decisions.md         # Deterministically rendered high-level summary
+├── events.jsonl         # Append-only audit trail (commands & prompts redacted)
+├── board.md             # Deterministically rendered Ad-Hoc Proposal & Council Board
+└── decisions.md         # Deterministically rendered Debates + Council Decisions & Dissents
 ```
 
 ## 3. Concurrency & Crash-Recovery Guarantees
@@ -57,7 +61,36 @@ Using `<git-common-dir>/agent-coop/` guarantees that all `git worktree` checkout
 - **Deterministic Tie-Breaker:** `contract (4) > test (3) > scope (2) > minimal (1)`. Equal tier resolves via `--scope-owner`, otherwise closes cleanly as `UNRESOLVED` (no infinite loop).
 - **Honest Timeouts:** `debate timeout` produces `PROVISIONAL_TIMEOUT` only when `--reversible true` AND Round 1 has `contract` or `test` tier proof; otherwise `UNRESOLVED_TIMEOUT`.
 
-## 6. SHA-Pinned Peer Review Gate (`reviews.jsonl`)
+## 6. N-Model Blind Council & Ad-Hoc Proposal Board (`councils.jsonl` -> `board.md`)
+
+For N >= 3 model architecture, product, UX, or strategy decisions where binary 2-round tie-breakers truncate nuance or hide legitimate objections:
+
+- **Rich Markdown Artifacts (`--body-file`):** Proposals, critiques, rebuttals, revised proposals, and vote notes accept UTF-8 Markdown files (<= 512 KiB, NUL-byte rejected), stored atomically under `councils/<topicId>/rev-<N>/` with SHA-256 digests recorded in `councils.jsonl`. Reads fail closed (`exit 4`) on any corrupted JSONL record.
+- **Protocol-Enforced Blind Sealing (`SEALED` -> `REVEALED`):**
+  - While `phase === "CRITIQUE"`, neither `coop council read` nor `board.md` exposes another peer's stance, summary, body, or file path. A caller passing `--agent <self>` sees only its own critique unsealed.
+  - Once `submittedCount >= quorum` (default: all `--peers`, or `2` when open roster), `coop.mjs` atomically appends a `reveal` event (`reason: "quorum_met"`) transitioning the topic to `REBUTTAL` so all critiques unlock simultaneously.
+  - If a peer is unavailable, `coop council reveal` unlocks after `councilTtlSec` (or earlier with `--force`), recording an auditable `reveal` event.
+- **Strict Anti-Recursion:**
+  - Proposer cannot critique own proposal (`SELF_CRITIQUE_FORBIDDEN`, `exit 4`) and cannot be listed in `--peers` (`exit 64`).
+  - At most 1 critique per peer (`DUPLICATE_CRITIQUE`, `exit 4`), at most 1 rebuttal by the proposer (`ONLY_PROPOSER_MAY_REBUT` / `MAX_ROUNDS_EXCEEDED`, `exit 4`), and at most 1 final vote per participant (`DUPLICATE_VOTE`, `exit 4`).
+  - Rebut, vote, and auto-resolve are rejected while sealed (`CRITIQUES_SEALED`, `exit 4`).
+- **Transparent Outcomes & Preserved Dissents:**
+  - Votes: `approve`, `approve-with-caveat`, `dissent`, `needs-human` (the last three require `--note` or `--body-file`).
+  - `council resolve` requires at least 1 non-proposer vote (for `auto`, `consensus`, or `majority-with-dissent`) and produces one of four frozen terminal states:
+    - `CONSENSUS` — unanimous approval with >= 1 non-proposer approval (forging consensus over any dissent fails with `exit 4`).
+    - `MAJORITY_WITH_DISSENT` — strict majority approval with every minority dissent preserved verbatim in `board.md` and `decisions.md`.
+    - `NEEDS_HUMAN` — any `needs-human` escalation or deadlock/tie (surfaced in a top `## [NEEDS_HUMAN]` section of `board.md`).
+    - `DEFERRED` — explicitly postponed without circular debate.
+  - Frozen topics reject further mutations (`exit 4`) and reopen to `rev N + 1` only with `--new-evidence`.
+
+## 7. Safe Opt-In Peer Summon (`coop summon`)
+
+- **Dry-Run by Default:** `coop summon` previews the resolved adapter, argv, executable availability, and prompt without spawning any process unless `--execute` is explicitly provided.
+- **Zero Shell Injection:** Only allowlisted local adapters (`claude`, `codex`, or user-configured `summonAdapters` in `config.json`) may run; `shell: true` adapters are rejected (`exit 64`). Prompts are piped exclusively via `stdin` (never interpolated into a command string).
+- **Blind-Critique Preserving:** When summoned with `--task critique --topic <id>`, the prompt is built through the caller-scoped blind view so sealed peer critiques never enter the prompt.
+- **Bounded Execution & Sanitized Logs:** Enforces `--timeout` (default 300s, max 3600s; timeout exits `3`), writes output atomically to `--out-file` if given, returns a ready-to-paste `fallbackPrompt` if the binary is missing (`exit 1`), and logs only `{ peer, adapter, task, topicId, exitCode, timedOut, durationMs }` to `events.jsonl` (never prompt text).
+
+## 8. SHA-Pinned Peer Review Gate (`reviews.jsonl`)
 
 - Every review event is written atomically (temp file + `renameSync` inside `.txn.lock`) with `{ schemaVersion: 1, reviewId, ts, commitSha, author, reviewer, model, verdict, summary }`. Reads fail closed (`exit 4`) if any line in `reviews.jsonl` is corrupted so a torn line can never silently drop a blocking `request-changes` verdict.
 - **Canonical Full SHA:** Inside Git, `--sha` (or default `HEAD`) is resolved via `git rev-parse --verify <ref>^{commit}` to a lowercase 40-character SHA. Passing an explicit empty `--sha ""` fails with exit `64` instead of falling back to `HEAD`. Outside Git, a full 40-character hex SHA is required.
@@ -68,14 +101,14 @@ Using `<git-common-dir>/agent-coop/` guarantees that all `git worktree` checkout
   - Approvals on older SHAs fail with `STALE_REVIEW` (exit `5`); missing reviews fail with `REVIEW_REQUIRED` (exit `5`).
 - **Enforcement Note:** `coop review check` is a cooperative CLI check; it cannot physically prevent a direct raw `git push` unless wired into a Git `pre-push` hook or server-side branch protection.
 
-## 7. Exit Codes
+## 9. Exit Codes
 
 | Code | Meaning |
 | :---: | :--- |
 | `0` | Success / preflight clean / peer review approved |
-| `1` | Preflight conflict detected, handoff missing, or child command exited `1` |
+| `1` | Preflight conflict detected, handoff/council missing, missing summon binary, or child command exited `1` |
 | `2` | Claim blocked by overlap (without `--force`) or Git preflight/resolution error |
-| `3` | Timed out waiting for resource lock / transaction lock |
-| `4` | Debate / protocol / self-review rule violation (`MAX_ROUNDS_EXCEEDED`, frozen topic, self-reply, `SELF_REVIEW_FORBIDDEN`) |
+| `3` | Timed out waiting for resource lock / transaction lock / `summon` timeout |
+| `4` | Debate / council / protocol / self-review rule violation (`MAX_ROUNDS_EXCEEDED`, `CRITIQUES_SEALED`, `TOPIC_FROZEN`, `SELF_REVIEW_FORBIDDEN`, `SELF_CRITIQUE_FORBIDDEN`) |
 | `5` | Peer review gate failed (`REVIEW_REQUIRED`, `STALE_REVIEW`, or `CHANGES_REQUESTED`) |
-| `64` | Invalid CLI usage / missing required flags |
+| `64` | Invalid CLI usage / missing required flags / unsafe adapter |

@@ -5,6 +5,7 @@
   "txnLockStaleMs": 15000,
   "claimTtlSec": 3600,
   "debateTtlSec": 180,
+  "councilTtlSec": 600,
   "maxDebateRounds": 2,
   "caseInsensitivePaths": true
 }

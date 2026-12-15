@@ -43,6 +43,14 @@ For complex algorithms, calculators, or performance refactors:
 - Model B writes the optimized production implementation.
 - A shared test feeds randomized/boundary inputs to both and asserts exact output equivalence.
 
+## 6. N-Model Blind Council (Triad / Council War Room)
+
+When 3 or more LLM families evaluate an RFC, architecture shift, UX redesign, or product/business plan:
+1. Proposer opens a council with a full Markdown body (`coop council open --body-file ... --peers "claude,codex"`).
+2. Each peer writes an independent red-team critique (`coop council critique --body-file ...`). Because critiques stay **mechanically `SEALED`** in both `council read` and `board.md` until quorum is reached, Model C cannot anchor on Model B's critique.
+3. Once quorum is met, critiques unlock simultaneously. The proposer gets **one** rebuttal round (`coop council rebut`), followed by final member votes (`coop council vote`).
+4. `coop council resolve` records `CONSENSUS`, `MAJORITY_WITH_DISSENT` (keeping every dissenting rationale visible in `board.md` and `decisions.md`), `NEEDS_HUMAN` (flagging founder/product taste calls at the top of `board.md`), or `DEFERRED` — never looping past one rebuttal round.
+
 ## High-Risk Second-Opinion Trigger
 
 Reserve cross-model review for changes touching high-risk paths (`auth/`, `payments/`,

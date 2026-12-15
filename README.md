@@ -79,7 +79,8 @@ Client integrations are instructions and manifests. The CLI has no direct access
 | Avoid overlapping edits and simultaneous builds | [Scope claims, leases and preflight](skills/agent-coop/references/protocol.md) |
 | Ask a question without interrupting another session | [Local mailbox with a cursor and bounded wait](skills/agent-coop/references/team.md) |
 | Choose an available specialist and share test evidence | [Offline recommendations and one integration run](skills/agent-coop/references/team.md) |
-| Record a disagreement once and avoid repeating a failed approach | [Decisions, handoffs and known failures](skills/agent-coop/SKILL.md) |
+| Record a fast 2-round code disagreement or avoid repeating a failed approach | [Decisions, handoffs and known failures](skills/agent-coop/SKILL.md) |
+| Run a 3+ model blind critique council with preserved minority dissents (`board.md`) | [N-model blind council and opt-in peer summon](skills/agent-coop/references/protocol.md) |
 | Offer idle capacity with a private verification case | [Voluntary help and synthetic previews](skills/agent-coop/references/help.md) |
 | Recognize verified savings | [Game rules and privacy](scoreboard/rules.md) |
 | Plan work across machines | [Remote design proposals](skills/agent-coop/references/remote-and-innovations.md) |
