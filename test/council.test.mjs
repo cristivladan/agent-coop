@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -2201,6 +2202,391 @@ test("regressions round 3: open-roster resolve --force stays replay-valid, paire
         `Expected revisedSummary=${JSON.stringify(badSummary)} to fail closed`
       );
     }
+  } finally {
+    rmSafe(tmp);
+  }
+});
+
+test("regressions round 4: council read enforces artifact binding, empty-heading proposals/revisions rejected at creation & replay, and invalid config councilTtlSec fails cleanly", () => {
+  const tmp = makeTempDir("council-r4");
+  try {
+    // 1. council read MUST enforce artifact binding for both revisedSummary and proposal, regardless of --include-bodies
+    const base = path.join(tmp, "read-bind");
+    assert.equal(runCoop(["init", "--state-dir", base]).status, 0);
+    assert.equal(
+      runCoop([
+        "council",
+        "open",
+        "--state-dir",
+        base,
+        "--topic",
+        "rb1",
+        "--agent",
+        "a",
+        "--summary",
+        "s",
+        "--proposal",
+        "Keep A",
+        "--peers",
+        "b",
+      ]).status,
+      0
+    );
+    assert.equal(
+      runCoop([
+        "council",
+        "critique",
+        "--state-dir",
+        base,
+        "--topic",
+        "rb1",
+        "--agent",
+        "b",
+        "--body",
+        "needs B",
+      ]).status,
+      0
+    );
+    const revFile = path.join(tmp, "rev.md");
+    fs.writeFileSync(revFile, "Replace A with B\n\nDetails.\n", "utf8");
+    assert.equal(
+      runCoop([
+        "council",
+        "rebut",
+        "--state-dir",
+        base,
+        "--topic",
+        "rb1",
+        "--agent",
+        "a",
+        "--body",
+        "ok",
+        "--revised-file",
+        revFile,
+      ]).status,
+      0
+    );
+    assert.equal(
+      runCoop([
+        "council",
+        "vote",
+        "--state-dir",
+        base,
+        "--topic",
+        "rb1",
+        "--agent",
+        "a",
+        "--verdict",
+        "approve",
+      ]).status,
+      0
+    );
+    assert.equal(
+      runCoop([
+        "council",
+        "vote",
+        "--state-dir",
+        base,
+        "--topic",
+        "rb1",
+        "--agent",
+        "b",
+        "--verdict",
+        "approve",
+      ]).status,
+      0
+    );
+    assert.equal(
+      runCoop([
+        "council",
+        "resolve",
+        "--state-dir",
+        base,
+        "--topic",
+        "rb1",
+        "--agent",
+        "a",
+      ]).status,
+      0
+    );
+
+    const events = fs
+      .readFileSync(path.join(base, "councils.jsonl"), "utf8")
+      .trim()
+      .split(/\r?\n/)
+      .map((l) => JSON.parse(l));
+
+    // (a) Tamper revisedSummary + resolve.decision while keeping revised.md & revisedSha256 intact
+    const tamperedRevDir = path.join(tmp, "tampered-rev");
+    assert.equal(runCoop(["init", "--state-dir", tamperedRevDir]).status, 0);
+    fs.cpSync(path.join(base, "councils"), path.join(tamperedRevDir, "councils"), {
+      recursive: true,
+    });
+    const tamperedRevEvents = events.map((ev) => {
+      if (ev.action === "rebut") return { ...ev, revisedSummary: "Unrelated C" };
+      if (ev.action === "resolve") return { ...ev, decision: "Unrelated C" };
+      return ev;
+    });
+    fs.writeFileSync(
+      path.join(tamperedRevDir, "councils.jsonl"),
+      tamperedRevEvents.map((x) => JSON.stringify(x)).join("\n") + "\n",
+      "utf8"
+    );
+    assert.equal(
+      runCoop(["council", "list", "--state-dir", tamperedRevDir]).status,
+      4
+    );
+    assert.equal(
+      runCoop(["council", "read", "--state-dir", tamperedRevDir, "--topic", "rb1"]).status,
+      4,
+      "council read MUST reject tampered revisedSummary with include-bodies=true"
+    );
+    assert.equal(
+      runCoop([
+        "council",
+        "read",
+        "--state-dir",
+        tamperedRevDir,
+        "--topic",
+        "rb1",
+        "--include-bodies",
+        "false",
+      ]).status,
+      4,
+      "council read MUST reject tampered revisedSummary with include-bodies=false"
+    );
+
+    // (b) Tamper open.proposal while keeping proposal.md & bodySha256 intact
+    const tamperedPropDir = path.join(tmp, "tampered-prop");
+    assert.equal(runCoop(["init", "--state-dir", tamperedPropDir]).status, 0);
+    fs.cpSync(path.join(base, "councils"), path.join(tamperedPropDir, "councils"), {
+      recursive: true,
+    });
+    const tamperedPropEvents = events.slice(0, 2).map((ev) =>
+      ev.action === "open" ? { ...ev, proposal: "Changed proposal" } : ev
+    );
+    fs.writeFileSync(
+      path.join(tamperedPropDir, "councils.jsonl"),
+      tamperedPropEvents.map((x) => JSON.stringify(x)).join("\n") + "\n",
+      "utf8"
+    );
+    assert.equal(
+      runCoop(["council", "read", "--state-dir", tamperedPropDir, "--topic", "rb1"]).status,
+      4,
+      "council read MUST reject tampered open.proposal with include-bodies=true"
+    );
+    assert.equal(
+      runCoop([
+        "council",
+        "read",
+        "--state-dir",
+        tamperedPropDir,
+        "--topic",
+        "rb1",
+        "--include-bodies",
+        "false",
+      ]).status,
+      4,
+      "council read MUST reject tampered open.proposal with include-bodies=false"
+    );
+
+    // 2. Proposals & revised proposals with only Markdown heading markers (no meaningful line) MUST be rejected at creation (exit 64) and replay (exit 4)
+    const ehDir = path.join(tmp, "empty-heading");
+    assert.equal(runCoop(["init", "--state-dir", ehDir]).status, 0);
+    assert.equal(
+      runCoop([
+        "council",
+        "open",
+        "--state-dir",
+        ehDir,
+        "--topic",
+        "eh1",
+        "--agent",
+        "a",
+        "--summary",
+        "Heading only",
+        "--proposal",
+        "###",
+        "--peers",
+        "b",
+      ]).status,
+      64,
+      "council open --proposal '###' MUST fail with exit 64"
+    );
+    const headingFile = path.join(tmp, "heading-only.md");
+    fs.writeFileSync(headingFile, "###\n##   \n#\n", "utf8");
+    assert.equal(
+      runCoop([
+        "council",
+        "open",
+        "--state-dir",
+        ehDir,
+        "--topic",
+        "eh2",
+        "--agent",
+        "a",
+        "--summary",
+        "Heading file",
+        "--body-file",
+        headingFile,
+        "--peers",
+        "b",
+      ]).status,
+      64,
+      "council open --body-file with only heading markers MUST fail with exit 64"
+    );
+    // Open a real council, reveal critiques, and try rebutting with a heading-only revised-file
+    assert.equal(
+      runCoop([
+        "council",
+        "open",
+        "--state-dir",
+        ehDir,
+        "--topic",
+        "eh3",
+        "--agent",
+        "a",
+        "--summary",
+        "Real",
+        "--proposal",
+        "Real proposal",
+        "--peers",
+        "b",
+      ]).status,
+      0
+    );
+    assert.equal(
+      runCoop([
+        "council",
+        "critique",
+        "--state-dir",
+        ehDir,
+        "--topic",
+        "eh3",
+        "--agent",
+        "b",
+        "--body",
+        "ok",
+      ]).status,
+      0
+    );
+    assert.equal(
+      runCoop([
+        "council",
+        "rebut",
+        "--state-dir",
+        ehDir,
+        "--topic",
+        "eh3",
+        "--agent",
+        "a",
+        "--body",
+        "rebutting",
+        "--revised-file",
+        headingFile,
+      ]).status,
+      64,
+      "council rebut --revised-file with only heading markers MUST fail with exit 64"
+    );
+
+    // Replay MUST also fail closed if a forged log + disk artifact has '###' with matching SHA-256 and forged summary/proposal
+    const forgedHeadingDir = path.join(tmp, "forged-heading");
+    assert.equal(runCoop(["init", "--state-dir", forgedHeadingDir]).status, 0);
+    const forgedPropPath = path.join(
+      forgedHeadingDir,
+      "councils",
+      "fh1",
+      "rev-1",
+      "proposal.md"
+    );
+    fs.mkdirSync(path.dirname(forgedPropPath), { recursive: true });
+    fs.writeFileSync(forgedPropPath, "###", "utf8");
+    const hash3 = crypto.createHash("sha256").update("###", "utf8").digest("hex");
+    const now = new Date().toISOString();
+    const forgedHeadingEvents = [
+      {
+        schemaVersion: 1,
+        ts: now,
+        action: "open",
+        topicId: "fh1",
+        agent: "a",
+        summary: "Changed",
+        proposal: "Changed",
+        bodyRelPath: "councils/fh1/rev-1/proposal.md",
+        bodySha256: hash3,
+        expectedPeers: ["b"],
+        quorum: 1,
+        reversible: true,
+        ttlSec: 600,
+      },
+      {
+        schemaVersion: 1,
+        ts: now,
+        action: "critique",
+        topicId: "fh1",
+        agent: "b",
+        stance: "support",
+        summary: "ok",
+      },
+      {
+        schemaVersion: 1,
+        ts: now,
+        action: "reveal",
+        topicId: "fh1",
+        agent: "system",
+        reason: "quorum_met",
+      },
+      {
+        schemaVersion: 1,
+        ts: now,
+        action: "vote",
+        topicId: "fh1",
+        agent: "b",
+        verdict: "approve",
+        targetSha256: hash3,
+      },
+    ];
+    fs.writeFileSync(
+      path.join(forgedHeadingDir, "councils.jsonl"),
+      forgedHeadingEvents.map((x) => JSON.stringify(x)).join("\n") + "\n",
+      "utf8"
+    );
+    assert.equal(
+      runCoop(["council", "list", "--state-dir", forgedHeadingDir]).status,
+      4,
+      "council list MUST reject heading-only artifact with forged summary/proposal"
+    );
+    assert.equal(
+      runCoop(["council", "read", "--state-dir", forgedHeadingDir, "--topic", "fh1"]).status,
+      4,
+      "council read MUST reject heading-only artifact with forged summary/proposal"
+    );
+
+    // 3. Invalid councilTtlSec in config.json MUST report a clean config error (exit 64), not log corruption (exit 4)
+    const badCfgDir = path.join(tmp, "bad-cfg");
+    assert.equal(runCoop(["init", "--state-dir", badCfgDir]).status, 0);
+    const cfgPath = path.join(badCfgDir, "config.json");
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+    cfg.councilTtlSec = -5;
+    fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), "utf8");
+    const badCfgRes = runCoop([
+      "council",
+      "open",
+      "--state-dir",
+      badCfgDir,
+      "--topic",
+      "cfg1",
+      "--agent",
+      "a",
+      "--summary",
+      "s",
+      "--proposal",
+      "Valid proposal",
+      "--peers",
+      "b",
+    ]);
+    assert.equal(badCfgRes.status, 64);
+    assert.match(badCfgRes.stderr, /councilTtlSec/i);
   } finally {
     rmSafe(tmp);
   }

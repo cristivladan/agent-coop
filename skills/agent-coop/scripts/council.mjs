@@ -753,9 +753,8 @@ function replayCouncils(events, CliError = null, stateDir = null) {
           ev.bodySha256,
           Err
         );
-        const derivedProposal =
-          firstMeaningfulLine(verifiedText, 220) || ev.summary;
-        if (ev.proposal !== derivedProposal) {
+        const derivedProposal = firstMeaningfulLine(verifiedText, 220);
+        if (!derivedProposal || ev.proposal !== derivedProposal) {
           fail(
             `Corrupted council log at ${label}: proposal text does not match verified artifact "${ev.bodyRelPath}" (failing closed).`
           );
@@ -1976,8 +1975,13 @@ function createCouncilHandler(ctx) {
         CliError,
       });
       // Always derive canonical decision line from the exact hashed artifact content
-      const proposalLine =
-        firstMeaningfulLine(bodyInput.text, 220) || summary;
+      const proposalLine = firstMeaningfulLine(bodyInput.text, 220);
+      if (!proposalLine) {
+        throw new CliError(
+          "Proposal body must contain at least one meaningful line of text (beyond Markdown heading markers or whitespace).",
+          64
+        );
+      }
 
       const outcome = withTxnLock(stateDir, (paths, cfg, assertLeaseHeld) => {
         const cp = getCouncilPaths(stateDir);
@@ -2024,6 +2028,22 @@ function createCouncilHandler(ctx) {
         const nextRev = (existing ? existing.revision : 0) + 1;
         const bodyRelPath = expectedArtifactRelPath("proposal", topicKey, nextRev);
         const targetAbs = assertSafeStorageWritePath(stateDir, bodyRelPath, CliError);
+        const effectiveTtlSec =
+          ttlOverride !== null
+            ? ttlOverride
+            : cfg.councilTtlSec === undefined || cfg.councilTtlSec === null
+              ? 600
+              : cfg.councilTtlSec;
+        if (
+          typeof effectiveTtlSec !== "number" ||
+          !Number.isFinite(effectiveTtlSec) ||
+          effectiveTtlSec <= 0
+        ) {
+          throw new CliError(
+            `Invalid councilTtlSec in config.json: expected a finite positive number (got ${JSON.stringify(cfg.councilTtlSec)}).`,
+            64
+          );
+        }
         const ev = {
           schemaVersion: 1,
           ts: nowIso(),
@@ -2040,7 +2060,7 @@ function createCouncilHandler(ctx) {
           expectedPeers,
           quorum,
           reversible,
-          ttlSec: ttlOverride || cfg.councilTtlSec || 600,
+          ttlSec: effectiveTtlSec,
           newEvidence: newEvidence || null,
         };
         const updated = replayCouncils([...events, ev], CliError);
@@ -2302,7 +2322,7 @@ function createCouncilHandler(ctx) {
               ? "timeout_reveal"
               : "manual_reveal_forced",
         };
-        const updated = replayCouncils([...events, revealEv], CliError);
+        const updated = replayCouncils([...events, revealEv], CliError, stateDir);
         appendJsonLinesAtomic(cp.councilsLog, [revealEv], assertLeaseHeld);
         syncCouncilOutputs(stateDir, paths, updated, assertLeaseHeld);
         logEvent(paths, "council_revealed", {
@@ -2340,7 +2360,7 @@ function createCouncilHandler(ctx) {
         readJsonLinesStrict,
         CliError
       );
-      const topics = replayCouncils(events, CliError);
+      const topics = replayCouncils(events, CliError, stateDir);
       const existing = topics.get(topicKey);
       if (!existing) {
         throw new CliError(`Council "${topicId}" not found.`, 1);
@@ -2429,6 +2449,12 @@ function createCouncilHandler(ctx) {
       const revisedSummary = revisedInput
         ? firstMeaningfulLine(revisedInput.text, 220)
         : null;
+      if (revisedInput && !revisedSummary) {
+        throw new CliError(
+          "Revised proposal body must contain at least one meaningful line of text (beyond Markdown heading markers or whitespace).",
+          64
+        );
+      }
 
       const view = withTxnLock(stateDir, (paths, _cfg, assertLeaseHeld) => {
         const cp = getCouncilPaths(stateDir);
@@ -2690,7 +2716,7 @@ function createCouncilHandler(ctx) {
           bodySha256: bodyInput ? bodyInput.sha256 : null,
           targetSha256: existing.activeTargetSha256,
         };
-        const updated = replayCouncils([...events, ev], CliError);
+        const updated = replayCouncils([...events, ev], CliError, stateDir);
         if (voteAbs && bodyInput) {
           atomicWriteFile(voteAbs, bodyInput.text, assertLeaseHeld);
         }
@@ -2846,7 +2872,7 @@ function createCouncilHandler(ctx) {
           caveats: evaluated.caveats,
         };
         // Validate full replay BEFORE writing anything to disk!
-        const updated = replayCouncils([...events, ev], CliError);
+        const updated = replayCouncils([...events, ev], CliError, stateDir);
         if (resAbs && bodyInput) {
           atomicWriteFile(resAbs, bodyInput.text, assertLeaseHeld);
         }
