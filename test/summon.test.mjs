@@ -530,7 +530,7 @@ process.stdout.write(JSON.stringify({ stdin }));
     assert.match(votePrompt, /--revision 1/);
     assert.match(votePrompt, /--target-sha [0-9a-f]{64}/);
 
-    // 6b. --out-file inside stateDir MUST be rejected (exit 64)
+    // 6b. --out-file inside stateDir (including via a directory junction/symlink to non-existent child) MUST be rejected (exit 64)
     assert.equal(
       runCoop([
         "summon",
@@ -544,6 +544,28 @@ process.stdout.write(JSON.stringify({ stdin }));
         "hi",
         "--out-file",
         path.join(stateDir, "councils.jsonl"),
+      ]).status,
+      64
+    );
+    const linkDir = path.join(tmp, "link-to-state");
+    fs.symlinkSync(
+      stateDir,
+      linkDir,
+      process.platform === "win32" ? "junction" : "dir"
+    );
+    assert.equal(
+      runCoop([
+        "summon",
+        "--state-dir",
+        stateDir,
+        "--peer",
+        "mockpeer",
+        "--task",
+        "custom",
+        "--prompt",
+        "hi",
+        "--out-file",
+        path.join(linkDir, "nested", "new-file.md"),
       ]).status,
       64
     );

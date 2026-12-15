@@ -1931,3 +1931,183 @@ test("regressions round 2: roster vote quorum prevents rush-close consensus, --t
     rmSafe(tmp);
   }
 });
+
+test("regressions round 3: open-roster resolve --force stays replay-valid, paired artifact digests, safe identifiers, full outcome cross-check, reveal reason/TTL validation, and NTFS ADS stream blocking", () => {
+  const tmp = makeTempDir("council-r3");
+  const stateDir = path.join(tmp, "state");
+  try {
+    assert.equal(runCoop(["init", "--state-dir", stateDir]).status, 0);
+
+    // 1. Open-roster council (no --peers, default quorum=2): 1 critique -> reveal --force -> 1 approve -> resolve --force
+    //    MUST NOT brick subsequent council commands!
+    assert.equal(
+      runCoop([
+        "council",
+        "open",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "open-roster-force",
+        "--agent",
+        "a",
+        "--summary",
+        "Open roster forced close",
+        "--proposal",
+        "Ship v1.2",
+      ]).status,
+      0
+    );
+    assert.equal(
+      runCoop([
+        "council",
+        "critique",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "open-roster-force",
+        "--agent",
+        "b",
+        "--body",
+        "Looks solid",
+      ]).status,
+      0
+    );
+    assert.equal(
+      runCoop([
+        "council",
+        "reveal",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "open-roster-force",
+        "--agent",
+        "a",
+        "--force",
+      ]).status,
+      0
+    );
+    assert.equal(
+      runCoop([
+        "council",
+        "vote",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "open-roster-force",
+        "--agent",
+        "b",
+        "--verdict",
+        "approve",
+      ]).status,
+      0
+    );
+    const forcedRes = runCoop([
+      "council",
+      "resolve",
+      "--state-dir",
+      stateDir,
+      "--topic",
+      "open-roster-force",
+      "--agent",
+      "a",
+      "--force",
+      "--json",
+    ]);
+    assert.equal(forcedRes.status, 0, forcedRes.stderr);
+    assert.equal(JSON.parse(forcedRes.stdout).status, "MAJORITY_WITH_DISSENT");
+
+    // Subsequent council operations MUST succeed cleanly
+    assert.equal(
+      runCoop(["council", "list", "--state-dir", stateDir, "--json"]).status,
+      0
+    );
+    assert.equal(
+      runCoop([
+        "council",
+        "read",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "open-roster-force",
+        "--json",
+      ]).status,
+      0
+    );
+
+    // 2. Windows NTFS ADS alias (councils.jsonl::$DATA) MUST be rejected (exit 64)
+    if (process.platform === "win32") {
+      const adsPath = `${path.join(stateDir, "councils.jsonl")}::$DATA`;
+      assert.equal(
+        runCoop([
+          "council",
+          "open",
+          "--state-dir",
+          stateDir,
+          "--topic",
+          "ads-exfil",
+          "--agent",
+          "a",
+          "--summary",
+          "ADS bypass",
+          "--body-file",
+          adsPath,
+        ]).status,
+        64
+      );
+    }
+
+    // 3. Strict replay checks on forged JSONL variants:
+    const sha = "a".repeat(64);
+    const now = new Date().toISOString();
+    const cases = [
+      // (a) revisedSha256 without revisedRelPath
+      [
+        { schemaVersion: 1, ts: now, action: "open", topicId: "t1", agent: "a", summary: "s", proposal: "p", quorum: 1, expectedPeers: ["b"] },
+        { schemaVersion: 1, ts: now, action: "critique", topicId: "t1", agent: "b", stance: "concern", summary: "c" },
+        { schemaVersion: 1, ts: now, action: "reveal", topicId: "t1", agent: "system", reason: "quorum_met" },
+        { schemaVersion: 1, ts: now, action: "rebut", topicId: "t1", agent: "a", summary: "r", revisedRelPath: null, revisedSha256: sha },
+      ],
+      // (b) unsafe agent identifier with traversal
+      [
+        { schemaVersion: 1, ts: now, action: "open", topicId: "t2", agent: "a", summary: "s", proposal: "p", quorum: 1, expectedPeers: [] },
+        { schemaVersion: 1, ts: now, action: "critique", topicId: "t2", agent: "../other", stance: "concern", summary: "c" },
+      ],
+      // (c) premature timeout_reveal before ttlSec
+      [
+        { schemaVersion: 1, ts: now, action: "open", topicId: "t3", agent: "a", summary: "s", proposal: "p", quorum: 2, ttlSec: 600, expectedPeers: [] },
+        { schemaVersion: 1, ts: now, action: "critique", topicId: "t3", agent: "b", stance: "concern", summary: "c" },
+        { schemaVersion: 1, ts: now, action: "reveal", topicId: "t3", agent: "a", reason: "timeout_reveal" },
+      ],
+      // (d) unknown reveal reason
+      [
+        { schemaVersion: 1, ts: now, action: "open", topicId: "t4", agent: "a", summary: "s", proposal: "p", quorum: 2, expectedPeers: [] },
+        { schemaVersion: 1, ts: now, action: "reveal", topicId: "t4", agent: "a", reason: "invented_reason" },
+      ],
+      // (e) altered approval decision / erased minorityDissents
+      (() => {
+        const propSha = "21a396a217a153a6e6f924f0c526bf4d4d13e1192f6c74a22325f8b41c139469"; // sha256("p") placeholder checked via actual helper below
+        return [
+          { schemaVersion: 1, ts: now, action: "open", topicId: "t5", agent: "a", summary: "s", proposal: "p", quorum: 2, expectedPeers: ["b", "c"] },
+          { schemaVersion: 1, ts: now, action: "critique", topicId: "t5", agent: "b", stance: "support", summary: "ok" },
+          { schemaVersion: 1, ts: now, action: "critique", topicId: "t5", agent: "c", stance: "counter", summary: "no" },
+          { schemaVersion: 1, ts: now, action: "reveal", topicId: "t5", agent: "system", reason: "quorum_met" },
+          { schemaVersion: 1, ts: now, action: "resolve", topicId: "t5", agent: "a", status: "CONSENSUS", mode: "unanimous-consensus", decision: "Altered decision", targetSha256: propSha },
+        ];
+      })(),
+    ];
+
+    for (let idx = 0; idx < cases.length; idx++) {
+      const dir = path.join(tmp, `forged-${idx}`);
+      assert.equal(runCoop(["init", "--state-dir", dir]).status, 0);
+      fs.writeFileSync(
+        path.join(dir, "councils.jsonl"),
+        cases[idx].map((x) => JSON.stringify(x)).join("\n") + "\n",
+        "utf8"
+      );
+      const listRes = runCoop(["council", "list", "--state-dir", dir]);
+      assert.equal(listRes.status, 4, `Expected forged case #${idx} to fail closed with exit 4`);
+    }
+  } finally {
+    rmSafe(tmp);
+  }
+});

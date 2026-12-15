@@ -467,7 +467,12 @@ function spawnWithStdinTimeout({
       settled = true;
       clearTimeout(timer);
       if (postTimeoutTimer) clearTimeout(postTimeoutTimer);
-      if (escalateTimer) clearTimeout(escalateTimer);
+      // On POSIX timeout, keep the 500ms process-group SIGKILL escalation timer
+      // alive even if the direct parent exited on SIGTERM, so SIGTERM-ignoring
+      // descendants are still terminated.
+      if (escalateTimer && !result.timedOut) {
+        clearTimeout(escalateTimer);
+      }
       try {
         child.stdin?.destroy();
         child.stdout?.destroy();

@@ -108,10 +108,12 @@ function atomicWriteFile(filePath, content, preRenameFence = null) {
   const tmpPath = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`;
   try {
     fs.writeFileSync(tmpPath, content, "utf8");
-    if (typeof preRenameFence === "function") {
-      preRenameFence();
-    }
-    retryFs(() => fs.renameSync(tmpPath, filePath));
+    retryFs(() => {
+      if (typeof preRenameFence === "function") {
+        preRenameFence();
+      }
+      fs.renameSync(tmpPath, filePath);
+    });
   } catch (err) {
     try {
       fs.unlinkSync(tmpPath);
@@ -2499,9 +2501,9 @@ function cmdDebate(subcmd, flags) {
   const asJson = parseBool(flags.json, false);
 
   if (subcmd === "render") {
-    const res = withTxnLock(stateDir, (paths) => {
+    const res = withTxnLock(stateDir, (paths, _cfg, assertLeaseHeld) => {
       const topics = replayDebates(readJsonLines(paths.debatesLog));
-      syncDecisionsFile(paths, topics);
+      syncDecisionsFile(paths, topics, null, assertLeaseHeld);
       return { decisionsMd: paths.decisionsMd, topicCount: topics.size };
     });
     emit(res, asJson, [
@@ -2541,7 +2543,7 @@ function cmdDebate(subcmd, flags) {
       );
     }
 
-    const topic = withTxnLock(stateDir, (paths, cfg) => {
+    const topic = withTxnLock(stateDir, (paths, cfg, assertLeaseHeld) => {
       const events = readJsonLines(paths.debatesLog);
       const topics = replayDebates(events);
       const existing = topics.get(topicId);
@@ -2563,7 +2565,7 @@ function cmdDebate(subcmd, flags) {
       let bodyRelPath = null;
       if (bodyInput) {
         bodyRelPath = path.posix.join("debates", topicId, `rev-${nextRev}-r1.md`);
-        atomicWriteFile(path.join(stateDir, bodyRelPath), bodyInput.text);
+        atomicWriteFile(path.join(stateDir, bodyRelPath), bodyInput.text, assertLeaseHeld);
       }
 
       const ev = {
@@ -2581,9 +2583,9 @@ function cmdDebate(subcmd, flags) {
         maxRounds: cfg.maxDebateRounds || DEFAULT_CONFIG.maxDebateRounds,
         ttlSec: ttlOverride || cfg.debateTtlSec || DEFAULT_CONFIG.debateTtlSec,
       };
-      appendJsonLine(paths.debatesLog, ev);
+      appendJsonLineAtomic(paths.debatesLog, ev, assertLeaseHeld);
       const updatedTopics = replayDebates([...events, ev]);
-      syncDecisionsFile(paths, updatedTopics);
+      syncDecisionsFile(paths, updatedTopics, null, assertLeaseHeld);
       logEvent(paths, "debate_opened", { topicId, agent, tier, reversible });
       return updatedTopics.get(topicId);
     });
@@ -2633,7 +2635,7 @@ function cmdDebate(subcmd, flags) {
       );
     }
 
-    const topic = withTxnLock(stateDir, (paths) => {
+    const topic = withTxnLock(stateDir, (paths, _cfg, assertLeaseHeld) => {
       const events = readJsonLines(paths.debatesLog);
       const topics = replayDebates(events);
       const existing = topics.get(topicId);
@@ -2668,7 +2670,7 @@ function cmdDebate(subcmd, flags) {
           topicId,
           `rev-${existing.revision}-r${existing.round + 1}.md`
         );
-        atomicWriteFile(path.join(stateDir, bodyRelPath), bodyInput.text);
+        atomicWriteFile(path.join(stateDir, bodyRelPath), bodyInput.text, assertLeaseHeld);
       }
 
       const ev = {
@@ -2682,9 +2684,9 @@ function cmdDebate(subcmd, flags) {
         evidence,
         tier,
       };
-      appendJsonLine(paths.debatesLog, ev);
+      appendJsonLineAtomic(paths.debatesLog, ev, assertLeaseHeld);
       const updatedTopics = replayDebates([...events, ev]);
-      syncDecisionsFile(paths, updatedTopics);
+      syncDecisionsFile(paths, updatedTopics, null, assertLeaseHeld);
       logEvent(paths, "debate_replied", { topicId, agent, stance });
       return updatedTopics.get(topicId);
     });
@@ -2704,7 +2706,7 @@ function cmdDebate(subcmd, flags) {
     const explicitDecision = getStringFlag(flags, "decision", "");
     const explicitRationale = getStringFlag(flags, "rationale", "");
 
-    const topic = withTxnLock(stateDir, (paths) => {
+    const topic = withTxnLock(stateDir, (paths, _cfg, assertLeaseHeld) => {
       const events = readJsonLines(paths.debatesLog);
       const topics = replayDebates(events);
       const existing = topics.get(topicId);
@@ -2730,9 +2732,9 @@ function cmdDebate(subcmd, flags) {
         decision: explicitDecision || evaluated.decision,
         rationale: explicitRationale || evaluated.rationale,
       };
-      appendJsonLine(paths.debatesLog, ev);
+      appendJsonLineAtomic(paths.debatesLog, ev, assertLeaseHeld);
       const updatedTopics = replayDebates([...events, ev]);
-      syncDecisionsFile(paths, updatedTopics);
+      syncDecisionsFile(paths, updatedTopics, null, assertLeaseHeld);
       logEvent(paths, "debate_resolved", {
         topicId,
         status: ev.status,
@@ -2756,7 +2758,7 @@ function cmdDebate(subcmd, flags) {
     const agent = sanitizeId(getStringFlag(flags, "agent"), "--agent");
     const force = parseBool(flags.force, false);
 
-    const topic = withTxnLock(stateDir, (paths) => {
+    const topic = withTxnLock(stateDir, (paths, _cfg, assertLeaseHeld) => {
       const events = readJsonLines(paths.debatesLog);
       const topics = replayDebates(events);
       const existing = topics.get(topicId);
@@ -2797,9 +2799,9 @@ function cmdDebate(subcmd, flags) {
           : "Blocked pending peer/human input (irreversible or lacks test/contract proof).",
         rationale: `Peer did not reply within ${existing.ttlSec}s.`,
       };
-      appendJsonLine(paths.debatesLog, ev);
+      appendJsonLineAtomic(paths.debatesLog, ev, assertLeaseHeld);
       const updatedTopics = replayDebates([...events, ev]);
-      syncDecisionsFile(paths, updatedTopics);
+      syncDecisionsFile(paths, updatedTopics, null, assertLeaseHeld);
       logEvent(paths, "debate_timed_out", { topicId, status: ev.status });
       return updatedTopics.get(topicId);
     });
