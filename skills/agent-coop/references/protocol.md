@@ -71,10 +71,11 @@ For N >= 3 model architecture, product, UX, or strategy decisions where binary 2
   - Once `submittedCount >= quorum`, critique + auto-reveal are appended in a **single atomic write** (`reason: "quorum_met"`), transitioning the topic to `REBUTTAL` so all critiques unlock simultaneously.
   - *Trust boundary note:* Like `coop review`, blind sealing is a cooperative protocol guard against accidental anchoring across local agents; `--agent` is self-declared and `<stateDir>` is readable by local OS users with directory access.
 - **Strict Anti-Recursion & Vote Integrity:**
-  - Proposer cannot critique own proposal (`SELF_CRITIQUE_FORBIDDEN`, `exit 4`) and cannot be listed in `--peers` (`exit 64`).
+  - Proposer cannot critique own proposal (`SELF_CRITIQUE_FORBIDDEN`, `exit 4`) and cannot be listed in `--peers` (`exit 64`). `council open` accepts either `--proposal` or `--body-file` (not both) so voted body and recorded decision text never diverge.
   - At most 1 critique per peer (`DUPLICATE_CRITIQUE`, `exit 4`), at most 1 rebuttal by the proposer (blocked once voting starts: `VOTING_ALREADY_STARTED`, `exit 4`), and at most 1 final vote per participant (`DUPLICATE_VOTE`, `exit 4`).
-  - Every vote binds to the exact `activeTargetSha256` (proposal or revised proposal digest). Passing `--revision <N>` enforces revision preconditions inside the transaction lock (`STALE_REVISION`, `exit 4`), preventing slow peers from landing critiques/votes on a newer revision.
-  - When `--peers` is explicit, only participants (proposer or listed peers) may critique, vote, or resolve (`PEER_NOT_IN_ROSTER`, `exit 4`).
+  - Every vote binds to the exact `activeTargetSha256` (proposal or revised proposal digest). Passing `--revision <N>` and `--target-sha <sha256>` enforces preconditions inside the transaction lock (`STALE_REVISION` / `STALE_VOTE_TARGET`, `exit 4`), preventing slow peers from landing votes on a newer revision or unseen revised proposal.
+  - When `--peers` is explicit, only participants (proposer or listed peers) may critique, vote, or resolve (`PEER_NOT_IN_ROSTER`, `exit 4`), and **all listed peers must vote** before closing (`VOTES_INCOMPLETE`, `exit 4`) unless `--force` is passed (which records `absentPeers` explicitly and can never claim unanimous `CONSENSUS`).
+  - Transaction commits verify lease ownership (`assertLeaseHeld`) immediately before every atomic rename.
 - **Transparent Outcomes & Preserved Dissents:**
   - Votes: `approve`, `approve-with-caveat`, `dissent`, `needs-human` (the last three require `--note` or `--body-file`; `--no-note` / `--no-new-evidence` never coerce to `"false"`).
   - `council resolve` checks mandatory `needs-human` escalation before approval modes, refuses `--decision` overrides on voted `CONSENSUS` / `MAJORITY_WITH_DISSENT` (`VOTED_DECISION_IMMUTABLE`, `exit 64`), and produces one of four frozen terminal states:

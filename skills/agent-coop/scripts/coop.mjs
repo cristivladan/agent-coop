@@ -103,11 +103,14 @@ function ensureDir(dir) {
   fs.mkdirSync(dir, { recursive: true });
 }
 
-function atomicWriteFile(filePath, content) {
+function atomicWriteFile(filePath, content, preRenameFence = null) {
   ensureDir(path.dirname(filePath));
   const tmpPath = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`;
   try {
     fs.writeFileSync(tmpPath, content, "utf8");
+    if (typeof preRenameFence === "function") {
+      preRenameFence();
+    }
     retryFs(() => fs.renameSync(tmpPath, filePath));
   } catch (err) {
     try {
@@ -163,7 +166,7 @@ function readJsonLinesStrict(filePath) {
   return items;
 }
 
-function appendJsonLinesAtomic(filePath, objs) {
+function appendJsonLinesAtomic(filePath, objs, preRenameFence = null) {
   let existing = "";
   try {
     existing = retryFs(() => fs.readFileSync(filePath, "utf8"));
@@ -173,11 +176,11 @@ function appendJsonLinesAtomic(filePath, objs) {
   const prefix =
     existing.length > 0 && !existing.endsWith("\n") ? `${existing}\n` : existing;
   const body = objs.map((obj) => JSON.stringify(obj)).join("\n") + "\n";
-  atomicWriteFile(filePath, `${prefix}${body}`);
+  atomicWriteFile(filePath, `${prefix}${body}`, preRenameFence);
 }
 
-function appendJsonLineAtomic(filePath, obj) {
-  appendJsonLinesAtomic(filePath, [obj]);
+function appendJsonLineAtomic(filePath, obj, preRenameFence = null) {
+  appendJsonLinesAtomic(filePath, [obj], preRenameFence);
 }
 
 function readJsonLines(filePath) {
@@ -1088,7 +1091,7 @@ function sanitizeConfigForOutput(cfg) {
   return clone;
 }
 
-function syncDecisionsFile(paths, topicsMap, councilsMap = null) {
+function syncDecisionsFile(paths, topicsMap, councilsMap = null, preRenameFence = null) {
   let effectiveCouncils = councilsMap;
   let councilError = null;
   if (effectiveCouncils === null) {
@@ -1096,17 +1099,23 @@ function syncDecisionsFile(paths, topicsMap, councilsMap = null) {
     effectiveCouncils = loaded.map;
     councilError = loaded.error;
   }
-  let md = renderDecisionsMarkdown(topicsMap, effectiveCouncils);
+  let md;
+  try {
+    md = renderDecisionsMarkdown(topicsMap, effectiveCouncils);
+  } catch (err) {
+    md = renderDecisionsMarkdown(topicsMap, new Map());
+    councilError = err.message;
+  }
   if (councilError) {
     md += `\n---\n\n> WARNING: \`councils.jsonl\` could not be parsed (${councilError}). Run \`coop council list\` to inspect.\n`;
   }
-  atomicWriteFile(paths.decisionsMd, md);
+  atomicWriteFile(paths.decisionsMd, md, preRenameFence);
   return md;
 }
 
-function syncAllDecisionDocs(paths, councilsMap) {
+function syncAllDecisionDocs(paths, councilsMap, preRenameFence = null) {
   const debatesMap = replayDebates(readJsonLines(paths.debatesLog));
-  return syncDecisionsFile(paths, debatesMap, councilsMap);
+  return syncDecisionsFile(paths, debatesMap, councilsMap, preRenameFence);
 }
 
 // ---------------------------------------------------------------------------
@@ -1189,11 +1198,11 @@ function getStringFlag(flags, key, defaultVal = undefined) {
 
 function getListFlag(flags, key) {
   const val = flags[key];
-  if (val === undefined) return [];
+  if (val === undefined || val === false) return [];
   const arr = Array.isArray(val) ? val : [val];
   const out = [];
   for (const item of arr) {
-    if (item === true) continue;
+    if (item === true || item === false || item === undefined) continue;
     for (const piece of String(item).split(",")) {
       const trimmed = piece.trim();
       if (trimmed) out.push(trimmed);
@@ -2917,10 +2926,10 @@ async function main() {
       cmdDebate(positional[1], flags);
       break;
     case "council":
-      cmdCouncil(positional[1], flags, positional.slice(2));
+      cmdCouncil(positional[1], flags, [...positional.slice(2), ...passthrough]);
       break;
     case "summon":
-      await cmdSummon(flags, positional.slice(1));
+      await cmdSummon(flags, [...positional.slice(1), ...passthrough]);
       break;
     default:
       throw new CliError(`Unknown command "${cmd}". Run with --help.`, 64);

@@ -528,6 +528,44 @@ process.stdout.write(JSON.stringify({ stdin }));
     assert.match(votePrompt, /ORIGINAL_BODY_TEXT_111/);
     assert.match(votePrompt, /REVISED_BODY_TEXT_333/);
     assert.match(votePrompt, /--revision 1/);
+    assert.match(votePrompt, /--target-sha [0-9a-f]{64}/);
+
+    // 6b. --out-file inside stateDir MUST be rejected (exit 64)
+    assert.equal(
+      runCoop([
+        "summon",
+        "--state-dir",
+        stateDir,
+        "--peer",
+        "mockpeer",
+        "--task",
+        "custom",
+        "--prompt",
+        "hi",
+        "--out-file",
+        path.join(stateDir, "councils.jsonl"),
+      ]).status,
+      64
+    );
+
+    // 6c. Trailing passthrough args (`-- false`) MUST be rejected (exit 64)
+    assert.equal(
+      runCoop([
+        "summon",
+        "--state-dir",
+        stateDir,
+        "--peer",
+        "mockpeer",
+        "--task",
+        "custom",
+        "--prompt",
+        "hi",
+        "--execute",
+        "--",
+        "false",
+      ]).status,
+      64
+    );
 
     // 7. Review prompt includes --state-dir (run with --cwd tmp outside git so synthetic 40-hex SHA is accepted)
     const fakeSha = "a".repeat(40);

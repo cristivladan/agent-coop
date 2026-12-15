@@ -1534,3 +1534,400 @@ test("regressions: case-insensitive topic collision, SHA-256 verification, inter
     rmSafe(tmp);
   }
 });
+
+test("regressions round 2: roster vote quorum prevents rush-close consensus, --target-sha blocks stale votes after rebuttal, conflicting --proposal+--body-file rejected, --no-peers & --revision on reopen, multiline history dissents, and strict replay validation", () => {
+  const tmp = makeTempDir("council-r2");
+  const stateDir = path.join(tmp, "state");
+  try {
+    assert.equal(runCoop(["init", "--state-dir", stateDir]).status, 0);
+
+    // 1. Opening with BOTH --proposal and --body-file rejected (exit 64)
+    const bodyFile = path.join(tmp, "prop.md");
+    fs.writeFileSync(bodyFile, "# Do X\n\nFull details of X.\n", "utf8");
+    assert.equal(
+      runCoop([
+        "council",
+        "open",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "conflict-open",
+        "--agent",
+        "a",
+        "--summary",
+        "Test conflict",
+        "--proposal",
+        "Original inline",
+        "--body-file",
+        bodyFile,
+      ]).status,
+      64
+    );
+
+    // 2. --no-peers yields empty roster (not ["false"])
+    const openNoPeers = runCoop([
+      "council",
+      "open",
+      "--state-dir",
+      stateDir,
+      "--topic",
+      "no-peers-test",
+      "--agent",
+      "a",
+      "--summary",
+      "Negated list flag test",
+      "--proposal",
+      "Open roster",
+      "--no-peers",
+      "--json",
+    ]);
+    assert.equal(openNoPeers.status, 0, openNoPeers.stderr);
+    assert.deepEqual(JSON.parse(openNoPeers.stdout).expectedPeers, []);
+
+    // 3. Roster vote quorum prevents rush-closing CONSENSUS before peer c votes!
+    assert.equal(
+      runCoop([
+        "council",
+        "open",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "roster-quorum",
+        "--agent",
+        "a",
+        "--summary",
+        "Require all roster peers to vote",
+        "--proposal",
+        "Initial plan A",
+        "--peers",
+        "b,c",
+      ]).status,
+      0
+    );
+    assert.equal(
+      runCoop([
+        "council",
+        "critique",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "roster-quorum",
+        "--agent",
+        "b",
+        "--stance",
+        "support",
+        "--body",
+        "Looks good",
+      ]).status,
+      0
+    );
+    const critC = runCoop([
+      "council",
+      "critique",
+      "--state-dir",
+      stateDir,
+      "--topic",
+      "roster-quorum",
+      "--agent",
+      "c",
+      "--stance",
+      "counter",
+      "--body",
+      "Wait for my vote",
+      "--json",
+    ]);
+    assert.equal(critC.status, 0);
+    const origTargetSha = JSON.parse(critC.stdout).activeTargetSha256;
+
+    // Proposer submits revised proposal -> activeTargetSha256 changes!
+    const revFile = path.join(tmp, "revised-plan.md");
+    fs.writeFileSync(revFile, "# Revised Plan B\n\nChanged details.\n", "utf8");
+    const rebRes = runCoop([
+      "council",
+      "rebut",
+      "--state-dir",
+      stateDir,
+      "--topic",
+      "roster-quorum",
+      "--agent",
+      "a",
+      "--body",
+      "Updated to Plan B",
+      "--revised-file",
+      revFile,
+      "--json",
+    ]);
+    assert.equal(rebRes.status, 0, rebRes.stderr);
+    const newTargetSha = JSON.parse(rebRes.stdout).activeTargetSha256;
+    assert.notEqual(newTargetSha, origTargetSha);
+
+    // Vote with STALE --target-sha (from before rebuttal) MUST fail (exit 4)
+    assert.equal(
+      runCoop([
+        "council",
+        "vote",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "roster-quorum",
+        "--revision",
+        "1",
+        "--target-sha",
+        origTargetSha,
+        "--agent",
+        "b",
+        "--verdict",
+        "approve",
+      ]).status,
+      4
+    );
+
+    // a and b vote on newTargetSha; c has NOT voted yet
+    assert.equal(
+      runCoop([
+        "council",
+        "vote",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "roster-quorum",
+        "--revision",
+        "1",
+        "--target-sha",
+        newTargetSha,
+        "--agent",
+        "a",
+        "--verdict",
+        "approve",
+      ]).status,
+      0
+    );
+    assert.equal(
+      runCoop([
+        "council",
+        "vote",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "roster-quorum",
+        "--revision",
+        "1",
+        "--target-sha",
+        newTargetSha,
+        "--agent",
+        "b",
+        "--verdict",
+        "approve",
+      ]).status,
+      0
+    );
+
+    // Attempting to resolve BEFORE c votes MUST fail (VOTES_INCOMPLETE, exit 4)
+    assert.equal(
+      runCoop([
+        "council",
+        "resolve",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "roster-quorum",
+        "--agent",
+        "a",
+      ]).status,
+      4
+    );
+    // Even with --force, --mode consensus MUST fail while c is absent (exit 4)
+    assert.equal(
+      runCoop([
+        "council",
+        "resolve",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "roster-quorum",
+        "--agent",
+        "a",
+        "--mode",
+        "consensus",
+        "--force",
+      ]).status,
+      4
+    );
+
+    // c casts multiline file-based dissent -> resolve yields MAJORITY_WITH_DISSENT
+    const cDissent = path.join(tmp, "c-dissent.md");
+    fs.writeFileSync(
+      cDissent,
+      "Summary line of C dissent.\n\nHISTORY_MULTILINE_DISSENT_PRESERVED_888.\n",
+      "utf8"
+    );
+    assert.equal(
+      runCoop([
+        "council",
+        "vote",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "roster-quorum",
+        "--revision",
+        "1",
+        "--target-sha",
+        newTargetSha,
+        "--agent",
+        "c",
+        "--verdict",
+        "dissent",
+        "--body-file",
+        cDissent,
+      ]).status,
+      0
+    );
+    const resolvedR1 = runCoop([
+      "council",
+      "resolve",
+      "--state-dir",
+      stateDir,
+      "--topic",
+      "roster-quorum",
+      "--agent",
+      "a",
+      "--json",
+    ]);
+    assert.equal(resolvedR1.status, 0, resolvedR1.stderr);
+    assert.equal(JSON.parse(resolvedR1.stdout).status, "MAJORITY_WITH_DISSENT");
+
+    // Reopening with wrong --revision 999 fails (exit 4)
+    assert.equal(
+      runCoop([
+        "council",
+        "open",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "roster-quorum",
+        "--revision",
+        "999",
+        "--agent",
+        "a",
+        "--summary",
+        "Bad rev",
+        "--proposal",
+        "Should fail",
+        "--new-evidence",
+        "New proof",
+      ]).status,
+      4
+    );
+
+    // Reopening with matching --revision 1 preserves FULL multiline historical dissent in BOTH board.md & decisions.md
+    assert.equal(
+      runCoop([
+        "council",
+        "open",
+        "--state-dir",
+        stateDir,
+        "--topic",
+        "roster-quorum",
+        "--revision",
+        "1",
+        "--agent",
+        "a",
+        "--summary",
+        "Rev 2 with new evidence",
+        "--proposal",
+        "Plan C",
+        "--new-evidence",
+        "New benchmark",
+        "--peers",
+        "b,c",
+      ]).status,
+      0
+    );
+    const boardRev2 = fs.readFileSync(path.join(stateDir, "board.md"), "utf8");
+    const decRev2 = fs.readFileSync(path.join(stateDir, "decisions.md"), "utf8");
+    assert.match(boardRev2, /HISTORY_MULTILINE_DISSENT_PRESERVED_888/);
+    assert.match(decRev2, /HISTORY_MULTILINE_DISSENT_PRESERVED_888/);
+
+    // 4. Windows extended-length path (\\?\...) targeting internal critique is blocked (exit 64)
+    if (process.platform === "win32") {
+      const extPath = `\\\\?\\${path.join(stateDir, "councils", "roster-quorum", "rev-1", "critiques", "b.md")}`;
+      assert.equal(
+        runCoop([
+          "council",
+          "open",
+          "--state-dir",
+          stateDir,
+          "--topic",
+          "win-ext-exfil",
+          "--agent",
+          "b",
+          "--summary",
+          "Bypass attempt",
+          "--body-file",
+          extPath,
+        ]).status,
+        64
+      );
+    }
+
+    // 5. Strict replay catches forged minorityDissents: [null] and isolates legacy debate/status
+    const badStateDir = path.join(tmp, "bad-replay");
+    assert.equal(runCoop(["init", "--state-dir", badStateDir]).status, 0);
+    const forgedLog = [
+      {
+        schemaVersion: 1,
+        ts: new Date().toISOString(),
+        action: "open",
+        topicId: "forged",
+        agent: "a",
+        summary: "s",
+        proposal: "p",
+        quorum: 2,
+        expectedPeers: ["b", "c"],
+      },
+      {
+        schemaVersion: 1,
+        ts: new Date().toISOString(),
+        action: "resolve",
+        topicId: "forged",
+        agent: "a",
+        status: "NEEDS_HUMAN",
+        mode: "explicit",
+        decision: "d",
+        minorityDissents: [null],
+      },
+    ];
+    fs.writeFileSync(
+      path.join(badStateDir, "councils.jsonl"),
+      forgedLog.map((x) => JSON.stringify(x)).join("\n") + "\n",
+      "utf8"
+    );
+    assert.equal(
+      runCoop(["council", "list", "--state-dir", badStateDir]).status,
+      4
+    );
+    // Legacy debate and status stay clean and report councilError
+    assert.equal(
+      runCoop([
+        "debate",
+        "open",
+        "--state-dir",
+        badStateDir,
+        "--topic",
+        "d1",
+        "--agent",
+        "a",
+        "--summary",
+        "s",
+        "--proposal",
+        "p",
+      ]).status,
+      0
+    );
+    const badSt = runCoop(["status", "--state-dir", badStateDir, "--json"]);
+    assert.equal(badSt.status, 0);
+    assert.ok(JSON.parse(badSt.stdout).councilError);
+  } finally {
+    rmSafe(tmp);
+  }
+});

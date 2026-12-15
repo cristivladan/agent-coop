@@ -25,6 +25,7 @@ import { spawn, spawnSync } from "node:child_process";
 import {
   canonicalTopicKey,
   assertExternalInputPath,
+  assertNotInsideStateDir,
   getCouncilPaths,
   readCouncilsStrict,
   replayCouncils,
@@ -364,30 +365,35 @@ function buildSummonPrompt({
       : null,
     "",
     "## Your Task",
-    `Cast one verdict (\`approve\`, \`approve-with-caveat\`, \`dissent\`, or \`needs-human\`) pinned to revision ${view.revision} via:`,
-    `  coop council vote --state-dir "${stateDir}" --topic ${view.topicId} --revision ${view.revision} --agent ${peer} --verdict <verdict> --note "<reason>"`,
+    `Cast one verdict (\`approve\`, \`approve-with-caveat\`, \`dissent\`, or \`needs-human\`) pinned to revision ${view.revision} and target digest ${view.activeTargetSha256} via:`,
+    `  coop council vote --state-dir "${stateDir}" --topic ${view.topicId} --revision ${view.revision} --target-sha ${view.activeTargetSha256} --agent ${peer} --verdict <verdict> --note "<reason>"`,
     extraPrompt ? `\nAdditional instructions:\n${extraPrompt}` : null,
   ].filter((l) => l !== null);
   return lines.join("\n") + "\n";
 }
 
 function killProcessTree(child) {
-  if (!child || !child.pid) return;
+  if (!child || !child.pid) return null;
   if (process.platform === "win32") {
+    let killedByTree = false;
     try {
-      spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+      const tk = spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
         stdio: "ignore",
         windowsHide: true,
         timeout: 5000,
       });
+      killedByTree = tk.status === 0;
     } catch {
+      killedByTree = false;
+    }
+    if (!killedByTree) {
       try {
         child.kill("SIGKILL");
       } catch {
         // ignore
       }
     }
-    return;
+    return null;
   }
   try {
     process.kill(-child.pid, "SIGTERM");
@@ -398,7 +404,8 @@ function killProcessTree(child) {
       // ignore
     }
   }
-  setTimeout(() => {
+  // Keep SIGKILL escalation referenced until child exits (cleared in finish())
+  const escalateTimer = setTimeout(() => {
     try {
       process.kill(-child.pid, "SIGKILL");
     } catch {
@@ -408,7 +415,8 @@ function killProcessTree(child) {
         // ignore
       }
     }
-  }, 500).unref();
+  }, 500);
+  return escalateTimer;
 }
 
 function spawnWithStdinTimeout({
@@ -451,6 +459,7 @@ function spawnWithStdinTimeout({
     let timedOut = false;
     let settled = false;
     let postTimeoutTimer = null;
+    let escalateTimer = null;
     const startMs = Date.now();
 
     const finish = (result) => {
@@ -458,9 +467,14 @@ function spawnWithStdinTimeout({
       settled = true;
       clearTimeout(timer);
       if (postTimeoutTimer) clearTimeout(postTimeoutTimer);
+      if (escalateTimer) clearTimeout(escalateTimer);
       try {
+        child.stdin?.destroy();
         child.stdout?.destroy();
         child.stderr?.destroy();
+        if (result.timedOut) {
+          child.unref();
+        }
       } catch {
         // ignore
       }
@@ -469,9 +483,14 @@ function spawnWithStdinTimeout({
 
     const timer = setTimeout(() => {
       timedOut = true;
-      killProcessTree(child);
+      escalateTimer = killProcessTree(child);
       // Bound completion even if an orphaned descendant inherited stdio handles
       postTimeoutTimer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
         finish({
           exitCode: 3,
           timedOut: true,
@@ -576,6 +595,17 @@ function createSummonHandler(ctx) {
     const model = getStringFlag(flags, "model", "") || null;
     const effort = getStringFlag(flags, "effort", "") || null;
     const outFile = getStringFlag(flags, "out-file", "") || null;
+    if (outFile) {
+      assertNotInsideStateDir(outFile, stateDir, "--out-file", CliError);
+    }
+    const resolvedOutFile = outFile
+      ? path.isAbsolute(outFile)
+        ? outFile
+        : path.resolve(cwd, outFile)
+      : null;
+    if (resolvedOutFile) {
+      assertNotInsideStateDir(resolvedOutFile, stateDir, "--out-file", CliError);
+    }
     const execute = parseBool(flags.execute, false);
     const dryRun = parseBool(flags["dry-run"], !execute);
 
@@ -605,6 +635,7 @@ function createSummonHandler(ctx) {
     let extraPrompt = getStringFlag(flags, "prompt", "");
     const promptFile = getStringFlag(flags, "prompt-file", "");
     if (promptFile) {
+      assertExternalInputPath(promptFile, stateDir, "--prompt-file", CliError);
       const resolved = path.isAbsolute(promptFile)
         ? promptFile
         : path.resolve(cwd, promptFile);
@@ -720,10 +751,8 @@ function createSummonHandler(ctx) {
     });
 
     let writtenOutFile = null;
-    if (outFile && runResult.stdout) {
-      writtenOutFile = path.isAbsolute(outFile)
-        ? outFile
-        : path.resolve(cwd, outFile);
+    if (resolvedOutFile && runResult.stdout) {
+      writtenOutFile = resolvedOutFile;
       atomicWriteFile(writtenOutFile, runResult.stdout);
     }
 
