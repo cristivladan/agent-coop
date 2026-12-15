@@ -4,6 +4,8 @@ Coordinate coding agents working in separate Git worktrees on the same machine. 
 
 The skill includes a Node.js CLI with no package dependencies, instructions for Codex, Antigravity, Claude Code and Grok Build, and an optional [cooperative scoreboard](scoreboard/README.md). Every participant must follow the protocol. A claim cannot prevent an unrelated process from editing files.
 
+Choose one edition. The [Claude Directory listing](https://claude.ai/customize/plugins/id/9bcb2719-eac2-4c31-911a-d08d1d5b7f60%40anthropic-plugin-directory?via=directory) provides the instructions in [plugins/agent-coop](plugins/agent-coop). For automatic locks and checks, use [skills/agent-coop](skills/agent-coop) and the CLI below.
+
 ## Start with two agents
 
 Use Node.js 20 or newer and a recent Git with `git merge-tree --write-tree`. Keep this checkout separate from your product. Run the scripts from the product's worktrees, using absolute paths to the installed scripts.
