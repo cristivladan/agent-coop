@@ -118,10 +118,14 @@ node skills/agent-coop/scripts/coop.mjs deadend add \
   --error "Fails instant revocation integration test"
 ```
 
-### 7. Non-Recursive Debate & High-Level `decisions.md`
-Only open a debate for substantive disagreements (never formatting or style):
+### 7. Non-Recursive Debate (`coop debate`) vs. N-Model Blind Council (`coop council`)
+
+Use the right tool for the decision:
+- **`coop debate` (fast 2-round code tie-breaker):** For binary technical contracts or PR disputes (`PROPOSE` -> `AGREE` or `COUNTER` -> deterministic tie-breaker). Supports optional `--body-file <path.md>`.
+- **`coop council` (N >= 3 model blind council & ad-hoc board):** For RFCs, architecture, product, UX, or strategy decisions where 3+ models must critique independently without anchoring and minority dissents must remain visible for the user.
+
 ```bash
-# Round 1: Propose
+# 2-round code debate (fast tie-breaker):
 node skills/agent-coop/scripts/coop.mjs debate open \
   --topic pr42-session-format \
   --agent antigravity \
@@ -131,7 +135,6 @@ node skills/agent-coop/scripts/coop.mjs debate open \
   --tier contract \
   --reversible false
 
-# Round 2 (Peer): Either agree OR send one concrete counter
 node skills/agent-coop/scripts/coop.mjs debate reply \
   --topic pr42-session-format \
   --agent codex \
@@ -144,13 +147,50 @@ node skills/agent-coop/scripts/coop.mjs debate resolve \
   --agent antigravity \
   --scope-owner antigravity
 ```
-Tie-breaker priority is strictly deterministic:
+Tie-breaker priority for `coop debate` is strictly deterministic:
 1. `contract` (mandatory repo rules, schemas, backwards compatibility)
 2. `test` (reproducible passing/failing test or build output)
 3. `scope` (owner of the affected module/PR)
 4. `minimal` (smaller reversible diff / blast radius)
 
-Once `RESOLVED`, a topic is frozen and cannot be reopened without `--new-evidence`.
+```bash
+# N-model Blind Council (sealed critiques -> 1 rebuttal -> votes -> board.md + decisions.md):
+node skills/agent-coop/scripts/coop.mjs council open \
+  --topic pricing-v2 --agent antigravity --category strategy \
+  --summary "Rework SaaS tiers for break-even" \
+  --body-file proposals/pricing.md --peers "claude,codex"
+
+# Peers submit blind critiques (SEALED: council read & board.md hide peer critiques until quorum):
+node skills/agent-coop/scripts/coop.mjs council critique \
+  --topic pricing-v2 --agent claude --stance counter --body-file critiques/claude.md
+node skills/agent-coop/scripts/coop.mjs council critique \
+  --topic pricing-v2 --agent codex --stance concern --body-file critiques/codex.md
+# Auto-reveals once quorum (2/2) is met!
+
+# Proposer submits at most 1 rebuttal, then members cast final votes:
+node skills/agent-coop/scripts/coop.mjs council rebut \
+  --topic pricing-v2 --agent antigravity --body-file debates/rebuttal.md
+node skills/agent-coop/scripts/coop.mjs council vote \
+  --topic pricing-v2 --agent codex --verdict approve-with-caveat --note "Track 30d churn"
+node skills/agent-coop/scripts/coop.mjs council vote \
+  --topic pricing-v2 --agent claude --verdict dissent --note "Prefer cabinet-billed plan"
+node skills/agent-coop/scripts/coop.mjs council resolve --topic pricing-v2 --agent antigravity
+# Outcomes: CONSENSUS | MAJORITY_WITH_DISSENT (dissents preserved) | NEEDS_HUMAN | DEFERRED
+```
+
+Once resolved, both `debate` and `council` topics are frozen and cannot be reopened without `--new-evidence`.
+
+### 7b. Optional Safe CLI Peer Summon (`coop summon`)
+Preview or invoke an allowlisted local peer CLI (`claude`, `codex`, or custom `summonAdapters` in `config.json`) without shell interpolation:
+```bash
+# Dry-run by default (never spawns without --execute; preserves blind critique sealing):
+node skills/agent-coop/scripts/coop.mjs summon \
+  --peer claude --task critique --topic pricing-v2 --model claude-opus-5-5 --effort xhigh
+
+# Explicit opt-in execution (prompt delivered via stdin, hard timeout, redacted audit logs):
+node skills/agent-coop/scripts/coop.mjs summon \
+  --peer claude --task critique --topic pricing-v2 --timeout 180 --out-file out.md --execute
+```
 
 ### 8. Mandatory SHA-Pinned Peer Review Gate (`coop review`)
 Before pushing, marking a PR Ready, merging, or publishing a release, require a peer review pinned

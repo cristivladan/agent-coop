@@ -20,6 +20,25 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { spawn, spawnSync } from "node:child_process";
+import {
+  assertExternalInputPath,
+  getCouncilPaths,
+  readCouncilsStrict,
+  replayCouncils,
+  evaluateCouncilVotes,
+  buildCouncilView,
+  renderBoardMarkdown,
+  renderCouncilsDecisionsSection,
+  createCouncilHandler,
+} from "./council.mjs";
+import {
+  BUILTIN_ADAPTERS,
+  validateAdapter,
+  resolveAdapter,
+  buildAdapterArgv,
+  buildSummonPrompt,
+  createSummonHandler,
+} from "./summon.mjs";
 
 const DEFAULT_CONFIG = {
   schemaVersion: 1,
@@ -28,6 +47,7 @@ const DEFAULT_CONFIG = {
   txnLockStaleMs: 15000,
   claimTtlSec: 3600,
   debateTtlSec: 180,
+  councilTtlSec: 600,
   maxDebateRounds: 2,
   caseInsensitivePaths: true,
 };
@@ -83,12 +103,17 @@ function ensureDir(dir) {
   fs.mkdirSync(dir, { recursive: true });
 }
 
-function atomicWriteFile(filePath, content) {
+function atomicWriteFile(filePath, content, preRenameFence = null) {
   ensureDir(path.dirname(filePath));
   const tmpPath = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`;
   try {
     fs.writeFileSync(tmpPath, content, "utf8");
-    retryFs(() => fs.renameSync(tmpPath, filePath));
+    retryFs(() => {
+      if (typeof preRenameFence === "function") {
+        preRenameFence();
+      }
+      fs.renameSync(tmpPath, filePath);
+    });
   } catch (err) {
     try {
       fs.unlinkSync(tmpPath);
@@ -143,7 +168,7 @@ function readJsonLinesStrict(filePath) {
   return items;
 }
 
-function appendJsonLineAtomic(filePath, obj) {
+function appendJsonLinesAtomic(filePath, objs, preRenameFence = null) {
   let existing = "";
   try {
     existing = retryFs(() => fs.readFileSync(filePath, "utf8"));
@@ -152,7 +177,12 @@ function appendJsonLineAtomic(filePath, obj) {
   }
   const prefix =
     existing.length > 0 && !existing.endsWith("\n") ? `${existing}\n` : existing;
-  atomicWriteFile(filePath, `${prefix}${JSON.stringify(obj)}\n`);
+  const body = objs.map((obj) => JSON.stringify(obj)).join("\n") + "\n";
+  atomicWriteFile(filePath, `${prefix}${body}`, preRenameFence);
+}
+
+function appendJsonLineAtomic(filePath, obj, preRenameFence = null) {
+  appendJsonLinesAtomic(filePath, [obj], preRenameFence);
 }
 
 function readJsonLines(filePath) {
@@ -506,8 +536,24 @@ function withTxnLock(stateDir, fn) {
     );
   }
 
+  const acquiredAtMs = Date.now();
+  const assertLeaseHeld = () => {
+    const leasePath = path.join(p.txnLock, txnLeaseFileName(leaseId));
+    const current = readJsonSafe(leasePath);
+    if (
+      !current ||
+      current.leaseId !== leaseId ||
+      Date.now() - acquiredAtMs > staleMs
+    ) {
+      throw new CliError(
+        `TXN_LEASE_LOST: Internal transaction lease expired or was reclaimed before commit; retry the operation.`,
+        3
+      );
+    }
+  };
+
   try {
-    return fn(p, cfg);
+    return fn(p, cfg, assertLeaseHeld);
   } finally {
     releaseTxnLockDir(p.txnLock, leaseId);
   }
@@ -815,6 +861,7 @@ function replayDebates(events) {
             agent: ev.agent,
             stance: "propose",
             proposal: ev.proposal,
+            bodyRelPath: ev.bodyRelPath || null,
             evidence: ev.evidence || "",
             tier: ev.tier || "minimal",
             ts: ev.ts,
@@ -855,6 +902,7 @@ function replayDebates(events) {
           agent: ev.agent,
           stance: "counter",
           proposal: ev.proposal,
+          bodyRelPath: ev.bodyRelPath || null,
           evidence: ev.evidence || "",
           tier: ev.tier || "minimal",
           ts: ev.ts,
@@ -953,7 +1001,7 @@ function evaluateTieBreaker(topic, scopeOwner) {
   };
 }
 
-function renderDecisionsMarkdown(topicsMap) {
+function renderDecisionsMarkdown(topicsMap, councilsMap = null) {
   const topics = Array.from(topicsMap.values()).sort((a, b) =>
     a.openedAt.localeCompare(b.openedAt)
   );
@@ -965,63 +1013,124 @@ function renderDecisionsMarkdown(topicsMap) {
   ];
   if (topics.length === 0) {
     lines.push("_No debates recorded yet._", "");
-    return lines.join("\n");
-  }
-
-  lines.push(
-    "| Topic | Rev | Status | Round | Winner | Decision |",
-    "| :--- | :---: | :--- | :---: | :--- | :--- |"
-  );
-  for (const t of topics) {
-    const winner = t.resolution?.winnerAgent || "-";
-    const dec = (t.resolution?.decision || "_Pending reply_")
-      .replace(/\|/g, "\\|")
-      .replace(/\r?\n/g, " ");
+  } else {
     lines.push(
-      `| \`${t.topicId}\` | ${t.revision} | **${t.status}** | ${t.round}/${t.maxRounds} | ${winner} | ${dec} |`
+      "| Topic | Rev | Status | Round | Winner | Decision |",
+      "| :--- | :---: | :--- | :---: | :--- | :--- |"
     );
-  }
-  lines.push("");
-
-  for (const t of topics) {
-    lines.push(
-      `## [${t.status}] \`${t.topicId}\` (rev ${t.revision}, opened ${t.openedAt.slice(0, 19)}Z)`
-    );
-    lines.push(`- **Problem:** ${t.summary}`);
-    lines.push(`- **Reversible:** ${t.reversible ? "yes" : "no"}`);
-    if (t.reopenEvidence) {
-      lines.push(`- **Reopened due to new evidence:** ${t.reopenEvidence}`);
-    }
-    for (const e of t.entries) {
-      const evPart = e.evidence ? ` — _evidence:_ ${e.evidence}` : "";
+    for (const t of topics) {
+      const winner = t.resolution?.winnerAgent || "-";
+      const dec = (t.resolution?.decision || "_Pending reply_")
+        .replace(/\|/g, "\\|")
+        .replace(/\r?\n/g, " ");
       lines.push(
-        `- **R${e.round} · ${e.agent} (${e.stance}, tier: \`${e.tier}\`):** ${e.proposal || "(agreed)"}${evPart}`
+        `| \`${t.topicId}\` | ${t.revision} | **${t.status}** | ${t.round}/${t.maxRounds} | ${winner} | ${dec} |`
       );
-    }
-    if (t.resolution) {
-      lines.push(
-        `- **Outcome (${t.resolution.mode}):** ${t.resolution.decision}`
-      );
-      if (t.resolution.rationale) {
-        lines.push(`- **Rationale:** ${t.resolution.rationale}`);
-      }
     }
     lines.push("");
+
+    for (const t of topics) {
+      lines.push(
+        `## [${t.status}] \`${t.topicId}\` (rev ${t.revision}, opened ${t.openedAt.slice(0, 19)}Z)`
+      );
+      lines.push(`- **Problem:** ${t.summary}`);
+      lines.push(`- **Reversible:** ${t.reversible ? "yes" : "no"}`);
+      if (t.reopenEvidence) {
+        lines.push(`- **Reopened due to new evidence:** ${t.reopenEvidence}`);
+      }
+      for (const e of t.entries) {
+        const evPart = e.evidence ? ` — _evidence:_ ${e.evidence}` : "";
+        const bodyPart = e.bodyRelPath ? ` (\`${e.bodyRelPath}\`)` : "";
+        lines.push(
+          `- **R${e.round} · ${e.agent} (${e.stance}, tier: \`${e.tier}\`):** ${e.proposal || "(agreed)"}${bodyPart}${evPart}`
+        );
+      }
+      if (t.resolution) {
+        lines.push(
+          `- **Outcome (${t.resolution.mode}):** ${t.resolution.decision}`
+        );
+        if (t.resolution.rationale) {
+          lines.push(`- **Rationale:** ${t.resolution.rationale}`);
+        }
+      }
+      lines.push("");
+    }
+  }
+  const councilSection = renderCouncilsDecisionsSection(councilsMap);
+  if (councilSection) {
+    lines.push(councilSection);
   }
   return lines.join("\n");
 }
 
-function syncDecisionsFile(paths, topicsMap) {
-  const md = renderDecisionsMarkdown(topicsMap);
-  atomicWriteFile(paths.decisionsMd, md);
+function loadCouncilsMapSafely(stateDir) {
+  const cp = getCouncilPaths(stateDir);
+  if (!fs.existsSync(cp.councilsLog)) {
+    return { map: new Map(), error: null };
+  }
+  try {
+    const events = readCouncilsStrict(cp.councilsLog, readJsonLinesStrict, CliError);
+    return { map: replayCouncils(events, CliError, stateDir), error: null };
+  } catch (err) {
+    return { map: new Map(), error: err.message };
+  }
+}
+
+function sanitizeConfigForOutput(cfg) {
+  const clone = { ...(cfg || {}) };
+  if (clone.summonAdapters && typeof clone.summonAdapters === "object") {
+    const redacted = {};
+    for (const [name, adapter] of Object.entries(clone.summonAdapters)) {
+      if (adapter && typeof adapter === "object") {
+        redacted[name] = {
+          cmd: typeof adapter.cmd === "string" ? path.basename(adapter.cmd) : "(invalid)",
+          argCount: Array.isArray(adapter.args) ? adapter.args.length : 0,
+        };
+      }
+    }
+    clone.summonAdapters = redacted;
+  }
+  return clone;
+}
+
+function syncDecisionsFile(paths, topicsMap, councilsMap = null, preRenameFence = null) {
+  let effectiveCouncils = councilsMap;
+  let councilError = null;
+  if (effectiveCouncils === null) {
+    const loaded = loadCouncilsMapSafely(paths.root);
+    effectiveCouncils = loaded.map;
+    councilError = loaded.error;
+  }
+  let md;
+  try {
+    md = renderDecisionsMarkdown(topicsMap, effectiveCouncils);
+  } catch (err) {
+    md = renderDecisionsMarkdown(topicsMap, new Map());
+    councilError = err.message;
+  }
+  if (councilError) {
+    md += `\n---\n\n> WARNING: \`councils.jsonl\` could not be parsed (${councilError}). Run \`coop council list\` to inspect.\n`;
+  }
+  atomicWriteFile(paths.decisionsMd, md, preRenameFence);
   return md;
+}
+
+function syncAllDecisionDocs(paths, councilsMap, preRenameFence = null) {
+  const debatesMap = replayDebates(readJsonLines(paths.debatesLog));
+  return syncDecisionsFile(paths, debatesMap, councilsMap, preRenameFence);
 }
 
 // ---------------------------------------------------------------------------
 // CLI Argument Parser (zero dependencies)
 // ---------------------------------------------------------------------------
 
-const PURE_BOOLEAN_FLAGS = new Set(["json", "force", "help"]);
+const PURE_BOOLEAN_FLAGS = new Set([
+  "json",
+  "force",
+  "help",
+  "dry-run",
+  "execute",
+]);
 
 function parseArgs(argv) {
   const raw = argv.slice(2);
@@ -1047,11 +1156,15 @@ function parseArgs(argv) {
       } else {
         key = tok.slice(2);
         const next = mainArgs[i + 1];
-        if (
-          !PURE_BOOLEAN_FLAGS.has(key) &&
-          next !== undefined &&
-          !next.startsWith("--")
-        ) {
+        const nextLower = typeof next === "string" ? next.toLowerCase() : "";
+        if (PURE_BOOLEAN_FLAGS.has(key)) {
+          if (nextLower === "true" || nextLower === "false") {
+            val = nextLower === "true";
+            i++;
+          } else {
+            val = true;
+          }
+        } else if (next !== undefined && !next.startsWith("--")) {
           val = next;
           i++;
         } else {
@@ -1074,19 +1187,24 @@ function parseArgs(argv) {
 
 function getStringFlag(flags, key, defaultVal = undefined) {
   const val = flags[key];
-  if (val === undefined) return defaultVal;
-  if (Array.isArray(val)) return String(val[val.length - 1]);
+  if (val === undefined || val === false) return defaultVal;
+  if (Array.isArray(val)) {
+    const last = val[val.length - 1];
+    if (last === false || last === undefined) return defaultVal;
+    if (last === true) return "";
+    return String(last);
+  }
   if (val === true) return "";
   return String(val);
 }
 
 function getListFlag(flags, key) {
   const val = flags[key];
-  if (val === undefined) return [];
+  if (val === undefined || val === false) return [];
   const arr = Array.isArray(val) ? val : [val];
   const out = [];
   for (const item of arr) {
-    if (item === true) continue;
+    if (item === true || item === false || item === undefined) continue;
     for (const piece of String(item).split(",")) {
       const trimmed = piece.trim();
       if (trimmed) out.push(trimmed);
@@ -1135,12 +1253,19 @@ function cmdInit(flags) {
         "debate-ttl"
       );
     }
+    if (flags["council-ttl"] !== undefined) {
+      updated.councilTtlSec = parsePositiveNumber(
+        getStringFlag(flags, "council-ttl"),
+        "council-ttl"
+      );
+    }
     atomicWriteJson(paths.config, updated);
     if (!fs.existsSync(paths.decisionsMd)) {
       syncDecisionsFile(paths, new Map());
     }
-    logEvent(paths, "init", { stateDir, config: updated });
-    return { stateDir, config: updated, decisionsMd: paths.decisionsMd };
+    const safeConfig = sanitizeConfigForOutput(updated);
+    logEvent(paths, "init", { stateDir, config: safeConfig });
+    return { stateDir, config: safeConfig, decisionsMd: paths.decisionsMd };
   });
 
   emit(result, asJson, [
@@ -1175,18 +1300,21 @@ function cmdStatus(flags) {
   const debates = Array.from(
     replayDebates(readJsonLines(paths.debatesLog)).values()
   );
+  const councilsLoaded = loadCouncilsMapSafely(stateDir);
+  const councils = Array.from(councilsLoaded.map.values());
   const deadEnds = readJsonLines(paths.deadEndsLog);
   const reviews = readJsonLines(paths.reviewsLog);
 
   const summary = {
     initialized: true,
     stateDir,
-    config: cfg,
+    config: sanitizeConfigForOutput(cfg),
     slots,
     claims: activeClaims.map((c) => c.claim),
     expiredClaimCount: expiredClaims.length,
     deadEndCount: deadEnds.length,
     reviewCount: reviews.length,
+    councilError: councilsLoaded.error,
     debates: debates.map((d) => ({
       topicId: d.topicId,
       revision: d.revision,
@@ -1195,6 +1323,20 @@ function cmdStatus(flags) {
       maxRounds: d.maxRounds,
       summary: d.summary,
       winnerAgent: d.resolution?.winnerAgent || null,
+    })),
+    councils: councils.map((c) => ({
+      topicId: c.topicId,
+      revision: c.revision,
+      status: c.status,
+      phase: c.phase,
+      blindStatus: c.revealed ? "REVEALED" : "SEALED",
+      category: c.category,
+      proposer: c.proposer,
+      summary: c.summary,
+      submittedCount: c.critiques.length,
+      quorum: c.quorum,
+      voteCount: c.votes.length,
+      dissentCount: c.resolution?.minorityDissents?.length || 0,
     })),
   };
 
@@ -1237,6 +1379,18 @@ function cmdStatus(flags) {
     for (const d of debates) {
       lines.push(
         `  [${d.status}] ${d.topicId} (r${d.round}/${d.maxRounds}): ${d.summary}`
+      );
+    }
+  }
+  if (councils.length > 0) {
+    lines.push(`Councils (${councils.length}):`);
+    for (const c of councils) {
+      const badge =
+        c.status === "OPEN"
+          ? `OPEN/${c.revealed ? c.phase : "SEALED"}`
+          : c.status;
+      lines.push(
+        `  [${badge}] ${c.topicId} (rev ${c.revision}, critiques=${c.critiques.length}/${c.quorum}, votes=${c.votes.length}): ${c.summary}`
       );
     }
   }
@@ -2309,17 +2463,47 @@ function cmdReview(subcmd, flags) {
   );
 }
 
+function readDebateBodyFile(filePath, cwd, stateDir) {
+  const resolved = path.isAbsolute(filePath)
+    ? filePath
+    : path.resolve(cwd || process.cwd(), filePath);
+  assertExternalInputPath(resolved, stateDir, "proposal file", CliError);
+  let stat;
+  try {
+    stat = fs.statSync(resolved);
+  } catch (err) {
+    throw new CliError(`Cannot read proposal file "${filePath}": ${err.message}`, 64);
+  }
+  if (!stat.isFile() || stat.size > 512 * 1024) {
+    throw new CliError(`Invalid proposal file "${filePath}" (must be a regular file <= 512 KiB).`, 64);
+  }
+  const raw = fs.readFileSync(resolved, "utf8");
+  if (raw.includes("\x00") || !raw.trim()) {
+    throw new CliError(`Invalid proposal file "${filePath}" (empty or binary).`, 64);
+  }
+  const text = raw.replace(/\r\n/g, "\n");
+  const firstLine =
+    text
+      .split("\n")
+      .map((l) => l.replace(/^#+\s*/, "").trim())
+      .find(Boolean) || "";
+  return { text, firstLine: firstLine.slice(0, 220) };
+}
+
 function cmdDebate(subcmd, flags) {
+  const cwd = getStringFlag(flags, "cwd")
+    ? path.resolve(getStringFlag(flags, "cwd"))
+    : process.cwd();
   const stateDir = resolveStateDir({
     stateDir: getStringFlag(flags, "state-dir"),
-    cwd: getStringFlag(flags, "cwd"),
+    cwd,
   });
   const asJson = parseBool(flags.json, false);
 
   if (subcmd === "render") {
-    const res = withTxnLock(stateDir, (paths) => {
+    const res = withTxnLock(stateDir, (paths, _cfg, assertLeaseHeld) => {
       const topics = replayDebates(readJsonLines(paths.debatesLog));
-      syncDecisionsFile(paths, topics);
+      syncDecisionsFile(paths, topics, null, assertLeaseHeld);
       return { decisionsMd: paths.decisionsMd, topicCount: topics.size };
     });
     emit(res, asJson, [
@@ -2332,7 +2516,12 @@ function cmdDebate(subcmd, flags) {
     const topicId = sanitizeId(getStringFlag(flags, "topic"), "--topic");
     const agent = sanitizeId(getStringFlag(flags, "agent"), "--agent");
     const summary = getStringFlag(flags, "summary", "");
-    const proposal = getStringFlag(flags, "proposal", "");
+    const proposalFlag = getStringFlag(flags, "proposal", "");
+    const bodyFile =
+      getStringFlag(flags, "body-file", "") ||
+      getStringFlag(flags, "proposal-file", "");
+    const bodyInput = bodyFile ? readDebateBodyFile(bodyFile, cwd, stateDir) : null;
+    const proposal = proposalFlag || (bodyInput ? bodyInput.firstLine : "");
     const evidence = getStringFlag(flags, "evidence", "");
     const tier = getStringFlag(flags, "tier", "minimal").toLowerCase();
     const reversible = parseBool(flags.reversible, true);
@@ -2343,7 +2532,7 @@ function cmdDebate(subcmd, flags) {
 
     if (!summary || !proposal) {
       throw new CliError(
-        "debate open requires --topic, --agent, --summary, and --proposal.",
+        "debate open requires --topic, --agent, --summary, and --proposal (or --body-file).",
         64
       );
     }
@@ -2354,7 +2543,7 @@ function cmdDebate(subcmd, flags) {
       );
     }
 
-    const topic = withTxnLock(stateDir, (paths, cfg) => {
+    const topic = withTxnLock(stateDir, (paths, cfg, assertLeaseHeld) => {
       const events = readJsonLines(paths.debatesLog);
       const topics = replayDebates(events);
       const existing = topics.get(topicId);
@@ -2372,6 +2561,13 @@ function cmdDebate(subcmd, flags) {
         );
       }
 
+      const nextRev = (existing ? existing.revision : 0) + 1;
+      let bodyRelPath = null;
+      if (bodyInput) {
+        bodyRelPath = path.posix.join("debates", topicId, `rev-${nextRev}-r1.md`);
+        atomicWriteFile(path.join(stateDir, bodyRelPath), bodyInput.text, assertLeaseHeld);
+      }
+
       const ev = {
         ts: nowIso(),
         action: "open",
@@ -2379,6 +2575,7 @@ function cmdDebate(subcmd, flags) {
         agent,
         summary,
         proposal,
+        bodyRelPath,
         evidence,
         tier,
         reversible,
@@ -2386,9 +2583,9 @@ function cmdDebate(subcmd, flags) {
         maxRounds: cfg.maxDebateRounds || DEFAULT_CONFIG.maxDebateRounds,
         ttlSec: ttlOverride || cfg.debateTtlSec || DEFAULT_CONFIG.debateTtlSec,
       };
-      appendJsonLine(paths.debatesLog, ev);
+      appendJsonLineAtomic(paths.debatesLog, ev, assertLeaseHeld);
       const updatedTopics = replayDebates([...events, ev]);
-      syncDecisionsFile(paths, updatedTopics);
+      syncDecisionsFile(paths, updatedTopics, null, assertLeaseHeld);
       logEvent(paths, "debate_opened", { topicId, agent, tier, reversible });
       return updatedTopics.get(topicId);
     });
@@ -2404,7 +2601,10 @@ function cmdDebate(subcmd, flags) {
     const topicId = sanitizeId(getStringFlag(flags, "topic"), "--topic");
     const agent = sanitizeId(getStringFlag(flags, "agent"), "--agent");
     const stance = getStringFlag(flags, "stance", "").toLowerCase();
-    const proposal = getStringFlag(flags, "proposal", "");
+    const proposalFlag = getStringFlag(flags, "proposal", "");
+    const bodyFile =
+      getStringFlag(flags, "body-file", "") ||
+      getStringFlag(flags, "proposal-file", "");
     const evidence = getStringFlag(flags, "evidence", "");
     const tier = getStringFlag(flags, "tier", "minimal").toLowerCase();
 
@@ -2414,15 +2614,17 @@ function cmdDebate(subcmd, flags) {
         64
       );
     }
-    if (stance === "agree" && proposal) {
+    if (stance === "agree" && (proposalFlag || bodyFile)) {
       throw new CliError(
-        `debate reply --stance agree cannot include --proposal (cannot inject a new proposal under consensus). Use --evidence for an agreement note, or --stance counter for a counter-proposal.`,
+        `debate reply --stance agree cannot include --proposal or --body-file (cannot inject a new proposal under consensus). Use --evidence for an agreement note, or --stance counter for a counter-proposal.`,
         64
       );
     }
+    const bodyInput = bodyFile ? readDebateBodyFile(bodyFile, cwd, stateDir) : null;
+    const proposal = proposalFlag || (bodyInput ? bodyInput.firstLine : "");
     if (stance === "counter" && !proposal) {
       throw new CliError(
-        `debate reply --stance counter requires --proposal "<text>".`,
+        `debate reply --stance counter requires --proposal "<text>" or --body-file <path>.`,
         64
       );
     }
@@ -2433,7 +2635,7 @@ function cmdDebate(subcmd, flags) {
       );
     }
 
-    const topic = withTxnLock(stateDir, (paths) => {
+    const topic = withTxnLock(stateDir, (paths, _cfg, assertLeaseHeld) => {
       const events = readJsonLines(paths.debatesLog);
       const topics = replayDebates(events);
       const existing = topics.get(topicId);
@@ -2448,7 +2650,7 @@ function cmdDebate(subcmd, flags) {
         );
       }
       const lastEntry = existing.entries[existing.entries.length - 1];
-      if (lastEntry && lastEntry.agent === agent) {
+      if (lastEntry && lastEntry.agent.toLowerCase() === agent.toLowerCase()) {
         throw new CliError(
           `Agent "${agent}" cannot reply to its own last entry on "${topicId}" (prevents self-recursion).`,
           4
@@ -2461,6 +2663,16 @@ function cmdDebate(subcmd, flags) {
         );
       }
 
+      let bodyRelPath = null;
+      if (bodyInput) {
+        bodyRelPath = path.posix.join(
+          "debates",
+          topicId,
+          `rev-${existing.revision}-r${existing.round + 1}.md`
+        );
+        atomicWriteFile(path.join(stateDir, bodyRelPath), bodyInput.text, assertLeaseHeld);
+      }
+
       const ev = {
         ts: nowIso(),
         action: "reply",
@@ -2468,12 +2680,13 @@ function cmdDebate(subcmd, flags) {
         agent,
         stance,
         proposal,
+        bodyRelPath,
         evidence,
         tier,
       };
-      appendJsonLine(paths.debatesLog, ev);
+      appendJsonLineAtomic(paths.debatesLog, ev, assertLeaseHeld);
       const updatedTopics = replayDebates([...events, ev]);
-      syncDecisionsFile(paths, updatedTopics);
+      syncDecisionsFile(paths, updatedTopics, null, assertLeaseHeld);
       logEvent(paths, "debate_replied", { topicId, agent, stance });
       return updatedTopics.get(topicId);
     });
@@ -2493,7 +2706,7 @@ function cmdDebate(subcmd, flags) {
     const explicitDecision = getStringFlag(flags, "decision", "");
     const explicitRationale = getStringFlag(flags, "rationale", "");
 
-    const topic = withTxnLock(stateDir, (paths) => {
+    const topic = withTxnLock(stateDir, (paths, _cfg, assertLeaseHeld) => {
       const events = readJsonLines(paths.debatesLog);
       const topics = replayDebates(events);
       const existing = topics.get(topicId);
@@ -2519,9 +2732,9 @@ function cmdDebate(subcmd, flags) {
         decision: explicitDecision || evaluated.decision,
         rationale: explicitRationale || evaluated.rationale,
       };
-      appendJsonLine(paths.debatesLog, ev);
+      appendJsonLineAtomic(paths.debatesLog, ev, assertLeaseHeld);
       const updatedTopics = replayDebates([...events, ev]);
-      syncDecisionsFile(paths, updatedTopics);
+      syncDecisionsFile(paths, updatedTopics, null, assertLeaseHeld);
       logEvent(paths, "debate_resolved", {
         topicId,
         status: ev.status,
@@ -2545,7 +2758,7 @@ function cmdDebate(subcmd, flags) {
     const agent = sanitizeId(getStringFlag(flags, "agent"), "--agent");
     const force = parseBool(flags.force, false);
 
-    const topic = withTxnLock(stateDir, (paths) => {
+    const topic = withTxnLock(stateDir, (paths, _cfg, assertLeaseHeld) => {
       const events = readJsonLines(paths.debatesLog);
       const topics = replayDebates(events);
       const existing = topics.get(topicId);
@@ -2586,9 +2799,9 @@ function cmdDebate(subcmd, flags) {
           : "Blocked pending peer/human input (irreversible or lacks test/contract proof).",
         rationale: `Peer did not reply within ${existing.ttlSec}s.`,
       };
-      appendJsonLine(paths.debatesLog, ev);
+      appendJsonLineAtomic(paths.debatesLog, ev, assertLeaseHeld);
       const updatedTopics = replayDebates([...events, ev]);
-      syncDecisionsFile(paths, updatedTopics);
+      syncDecisionsFile(paths, updatedTopics, null, assertLeaseHeld);
       logEvent(paths, "debate_timed_out", { topicId, status: ev.status });
       return updatedTopics.get(topicId);
     });
@@ -2605,15 +2818,52 @@ function cmdDebate(subcmd, flags) {
   );
 }
 
+const cmdCouncil = createCouncilHandler({
+  CliError,
+  resolveStateDir,
+  withTxnLock,
+  atomicWriteFile,
+  appendJsonLinesAtomic,
+  readJsonLinesStrict,
+  sanitizeId,
+  nowIso,
+  parseBool,
+  parsePositiveNumber,
+  getStringFlag,
+  getListFlag,
+  emit,
+  logEvent,
+  syncAllDecisionDocs,
+});
+
+const cmdSummon = createSummonHandler({
+  CliError,
+  resolveStateDir,
+  ensureStateLayout,
+  loadConfig,
+  atomicWriteFile,
+  readJsonLinesStrict,
+  sanitizeId,
+  sanitizeCommandLabel,
+  parseBool,
+  parsePositiveNumber,
+  getStringFlag,
+  emit,
+  logEvent,
+  resolveCommitSha,
+  resolveWindowsExecutable,
+  quoteForCmdExe,
+});
+
 function printHelp() {
-  process.stdout.write(`agent-coop CLI (v1) — cross-LLM workspace coordination
+  process.stdout.write(`agent-coop CLI (v1.2) — cross-LLM workspace coordination
 
 Usage:
   node coop.mjs <command> [options]
 
 Commands:
   init       Initialize shared state in <git-common-dir>/agent-coop/
-  status     Show heavy slots, active claims, and debates
+  status     Show heavy slots, active claims, debates, and councils
   claim      Reserve repo-relative files/directories for an agent
   release    Release claims for an agent
   run        Run a command under the heavy-slot lock (-- <cmd> [args...] or --shell "<cmd>")
@@ -2621,7 +2871,10 @@ Commands:
   handoff    Write/read/list versioned Context Capsules (SHA-pinned)
   deadend    Log/query shared negative memory (add|list) so peers skip proven dead ends
   review     SHA-pinned peer review gate (record|check|list) — blocks self-approval & stale SHAs
-  debate     Anti-recursive 2-round debate log -> decisions.md (open|reply|resolve|timeout|render)
+  debate     Anti-recursive 2-round code debate log -> decisions.md (open|reply|resolve|timeout|render)
+  council    N-model blind-critique council & ad-hoc board -> board.md + decisions.md
+             (open|critique|reveal|read|rebut|vote|resolve|list|board|render)
+  summon     Safe opt-in CLI peer runner (dry-run by default; pass --execute to spawn via stdin)
 
 Global options:
   --state-dir <dir>   Override shared state directory (or set AGENT_COOP_DIR)
@@ -2674,6 +2927,12 @@ async function main() {
     case "debate":
       cmdDebate(positional[1], flags);
       break;
+    case "council":
+      cmdCouncil(positional[1], flags, [...positional.slice(2), ...passthrough]);
+      break;
+    case "summon":
+      await cmdSummon(flags, [...positional.slice(1), ...passthrough]);
+      break;
     default:
       throw new CliError(`Unknown command "${cmd}". Run with --help.`, 64);
   }
@@ -2682,6 +2941,7 @@ async function main() {
 export {
   DEFAULT_CONFIG,
   TIER_RANK,
+  BUILTIN_ADAPTERS,
   resolveStateDir,
   sanitizeCommandLabel,
   normalizeClaimPath,
@@ -2696,6 +2956,15 @@ export {
   replayDebates,
   evaluateTieBreaker,
   renderDecisionsMarkdown,
+  replayCouncils,
+  evaluateCouncilVotes,
+  buildCouncilView,
+  renderBoardMarkdown,
+  renderCouncilsDecisionsSection,
+  validateAdapter,
+  resolveAdapter,
+  buildAdapterArgv,
+  buildSummonPrompt,
   evaluateReviews,
   resolveCommitSha,
   parseArgs,
