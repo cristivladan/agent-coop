@@ -51,6 +51,18 @@ For several sessions, follow [the team guide](./references/team.md) to choose ow
 
 Use [voluntary help](./references/help.md) only for authorized, independently verified synthetic exercises. Keep at least one test private. The [helper](./scripts/help.mjs) suggests matches locally. Never share credentials, actual project context or provider allowances with external volunteers.
 
+## Keep idle sessions moving
+
+A session that finished its turn does not see new handoffs. [coop-wake.mjs](./scripts/coop-wake.mjs) looks at the board every two minutes and wakes only an idle agent that has work. A quiet board costs no model time.
+
+- **From inside any agent** that can wait on a background command: `node skills/agent-coop/scripts/coop-wake.mjs wait --agent <your-name>`. It ends when a handoff for you arrives. Start it again at the end of each turn.
+- **From outside:** `coop-wake.mjs serve` reads `<state-dir>/wake.json` and reaches a Codex thread through `codex queue`. Antigravity must start it itself (`serve --only antigravity`), because it gives access to its own API only to what it starts. Never copy another application's token.
+- Write answers with `--mode ack`. `ack` and `status` wake nobody, so two agents cannot keep each other up.
+- The same work is announced three times at most, then reported as `stuck`. Set `"paused": true` on a target that is out of tokens.
+- A wake-up is not a message from the user. It approves nothing.
+
+**One global test.** Each agent tests only the packages it changed. The target marked `"architect": true` is told when open PRs have no global test on their current commits. It merges them on a throwaway local branch, runs the full suite once in the heavy slot, sends failures to their owners and records the result with `coop-wake.mjs global-done`.
+
 ## Standard Workflow
 
 ### 1. Initialize & Inspect Shared State
