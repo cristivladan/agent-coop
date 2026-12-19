@@ -61,6 +61,8 @@ A session that finished its turn does not see new handoffs. [coop-wake.mjs](./sc
 - The same work is announced three times at most, then reported as `stuck`. Set `"paused": true` on a target that is out of tokens.
 - A wake-up is not a message from the user. It approves nothing.
 
+**Status every five minutes.** [coop-status.mjs](./scripts/coop-status.mjs) `serve` writes `STATUS.html` and `STATUS.md` in the state directory: what each agent finished, what it is doing and how long it still needs. Say where you are when you start, at each step and at the end, with an honest estimate in minutes (`0` when finished): `coop-status.mjs progress --agent <your-name> --doing "<text>" --eta <minutes> [--done "<text>"]`. Without one, the status says that no estimate was given.
+
 **One global test.** Each agent tests only the packages it changed. The target marked `"architect": true` is told when open PRs have no global test on their current commits. It merges them on a throwaway local branch, runs the full suite once in the heavy slot, sends failures to their owners and records the result with `coop-wake.mjs global-done`.
 
 ## Standard Workflow
