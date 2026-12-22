@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -29,6 +31,31 @@ function fixture(t) {
     send: async (_, text) => { sent.push(text); return { queued: true }; }, ...deps,
   })).report;
   return { dir, put, configure, request, step, sent };
+}
+
+for (const name of ['audit.service.json', join('reviews', 'audit.json')]) {
+  test('a transient Windows rename failure does not interrupt ' + name, async t => {
+    const { dir, configure, request, step } = fixture(t);
+    configure([{ ...route, reviewPool: pool }]);
+    request('transient');
+    const path = join(dir, 'wake', name);
+    const rename = fs.renameSync;
+    let attempts = 0;
+    try {
+      fs.renameSync = (src, dest) => {
+        if (dest === path && ++attempts === 1) throw Object.assign(new Error('sharing violation'), { code: 'EPERM' });
+        return rename(src, dest);
+      };
+      syncBuiltinESMExports();
+      const [row] = await step({}, { cwd: dir });
+      assert.equal(row.reviews[0].state, 'diff-unavailable');
+      assert.ok(attempts >= 2);
+      assert.ok(JSON.parse(readFileSync(path, 'utf8')));
+    } finally {
+      fs.renameSync = rename;
+      syncBuiltinESMExports();
+    }
+  });
 }
 
 test('a verdict clears matching review and blind-review notices, never a new SHA, different reviewer, author or batch', async t => {
@@ -456,6 +483,34 @@ test('an interrupted job survives expiry while a fresh duplicate still exists', 
   put('wake/reviews/audit.json',state);
   request('fresh');
   assert.equal((await step({}, { 'dry-run': true }))[0].reviews[0].state,'unknown');
+});
+
+test('fallback reaches a busy primary and wait, then a later follow-up remains actionable', async t => {
+  const { dir, configure, put, request, step } = fixture(t);
+  configure([{ name: 'desk', via: 'claude', agents: ['claude'], reviewPool: pool }]);
+  const activity = ts => put('events.jsonl', { type: 'claim_acquired', agent: 'claude', ts });
+  request('first', { toAgent: 'claude', createdAt: new Date(Date.now() - 60000).toISOString() });
+  activity(new Date(Date.now() - 30000).toISOString());
+  await step({}, { cwd: dir });
+  assert.deepEqual((await step({}, { 'dry-run': true }))[0].mail, ['first']);
+  const script = join(import.meta.dirname, '../skills/agent-coop/scripts/coop-wake.mjs');
+  const out = execFileSync(process.execPath, [script, 'wait', '--agent', 'claude', '--max-min', '0.001',
+    '--state-dir', dir], { encoding: 'utf8' });
+  assert.match(out, /first/);
+  const now = Date.now();
+  activity(new Date(now).toISOString());
+  assert.deepEqual((await step({}, { 'dry-run': true }))[0].mail, []);
+  request('second', { toAgent: 'claude', createdAt: new Date(now + 1).toISOString() });
+  assert.deepEqual((await step({}, { 'dry-run': true }))[0].mail, ['second']);
+});
+
+test('sender aliases are case insensitive and batch command checks ignore trailing spaces', async t => {
+  const { configure, request, step } = fixture(t);
+  configure([{ ...route, reviewPool: { ...pool, authorAliases: { 'claude-vat': 'claude' } } }]);
+  request('upper', { fromAgent: 'Claude-VAT', goal: 'Record --author claude' });
+  assert.deepEqual((await step({}, { 'dry-run': true }))[0].reviews?.[0].ids, ['upper']);
+  configure([{ ...route, reviewPool: { ...pool, command: ['run.bat '] } }]);
+  await assert.rejects(step({}, { 'dry-run': true }), /invalid reviewPool/);
 });
 
 test('wait honors route options and falls back to the addressed alias', async t => {

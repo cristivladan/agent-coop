@@ -9,13 +9,14 @@
 //   coop-wake.mjs global-done --result pass|fail --prs 1036:<sha>,1037:<sha> --log <file> --agent <name>
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, watch, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, watch } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
 import { claimWorker, loadWakeConfig, readJson, wakeHealth } from './wake-state.mjs';
 import { syncState } from './coop-sync.mjs';
+import { atomicWriteJson as write } from './coop.mjs';
 import { canDeliver, codexActivity, deliver } from './wake-adapters.mjs';
 import { deliveryKey, reviewKeys, scheduleReviews, splitReviews } from './wake-reviews.mjs';
 
@@ -211,12 +212,6 @@ async function openPrs(config) {
   if (!config.repo) return [];
   const { stdout } = await run('gh', ['pr', 'list', '-R', config.repo, '--limit', '50', '--json', 'number,headRefOid,labels,title'], { timeout: 60_000, windowsHide: true });
   return JSON.parse(stdout).filter((p) => !(config.skipPrs ?? []).includes(p.number));
-}
-
-function write(path, value) {
-  const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(value, null, 2));
-  renameSync(tmp, path);
 }
 
 function splitForDelivery(dir, board, target, now, options) {
@@ -530,8 +525,14 @@ async function main(argv) {
           if (flags.once || flags['dry-run'] || /already running/.test(e.message)) throw e;
           const reason = /^wake\.json:/.test(e.message) ? e.message : 'check worker state';
           for (const name of workers.keys()) {
-            write(join(dir, 'wake', name + '.service.json'), { at: Date.now(), pid: process.pid,
-              intervalSec: delay, action: 'blocked · ' + reason });
+            // The heartbeat itself can be locked by another reader on Windows.
+            // Keep the worker alive if even the diagnostic cannot be written.
+            try {
+              write(join(dir, 'wake', name + '.service.json'), { at: Date.now(), pid: process.pid,
+                intervalSec: delay, action: 'blocked · ' + reason });
+            } catch (error) {
+              console.error('Heartbeat unavailable for ' + name + ': ' + (error.code ?? 'write error'));
+            }
           }
           if (before !== e.message) console.error(e.message);
           before = e.message;

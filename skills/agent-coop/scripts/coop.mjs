@@ -3071,6 +3071,7 @@ async function main() {
 
 export {
   DEFAULT_CONFIG,
+  atomicWriteJson,
   TIER_RANK,
   BUILTIN_ADAPTERS,
   resolveStateDir,

@@ -50,7 +50,7 @@ export function loadWakeConfig(dir, flags = {}) {
           || pool.shell !== undefined || (t.via === 'command' && !pool.command)
           || (pool.command !== undefined && (!Array.isArray(pool.command) || !pool.command.length
             || !pool.command.every(s => typeof s === 'string' && !s.includes('\0'))
-            || !pool.command[0].trim() || /\.(?:cmd|bat)$/i.test(pool.command[0])))) {
+            || !pool.command[0].trim() || /\.(?:cmd|bat)$/i.test(pool.command[0].trim())))) {
         throw new Error('wake.json: invalid reviewPool or duplicate active reviewer');
       }
       if (!t.paused) { reviewers.add(reviewer); reviewers.add(provider); }

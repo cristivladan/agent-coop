@@ -1,11 +1,11 @@
 // Independent, opt-in PR reviews. No board text selects a command, cwd or reviewer.
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { readReviewsStrict, recordReview } from './coop.mjs';
+import { atomicWriteJson as save, readReviewsStrict, recordReview } from './coop.mjs';
 import { spawnWithStdinTimeout } from './summon.mjs';
 import { readJson } from './wake-state.mjs';
 import { codexPath } from './wake-adapters.mjs';
@@ -46,7 +46,8 @@ export function splitReviews(board, target, now, options, consumed = () => false
     const reviewer = pool ? reviewerFor(target) : target.agents[0];
     // Board prose must never choose the identity recorded by the gate.
     const aliases = pool?.authorAliases ?? {};
-    const author = Object.hasOwn(aliases, h.fromAgent) ? aliases[h.fromAgent] : h.fromAgent;
+    const sender = h.fromAgent.toLowerCase();
+    const author = Object.hasOwn(aliases, sender) ? aliases[sender] : h.fromAgent;
     if (pool && [...requestText(h).matchAll(/--author\b(?:[=\s]+['"`]*([\w.-]+))?/gi)]
       .some(([, requested]) => requested?.toLowerCase() !== author.toLowerCase())) return true;
     const sha = h.commitSha.toLowerCase();
@@ -155,14 +156,6 @@ export async function reviewSession(target, config, prompt, execute = spawnWithS
   }
 }
 
-// The existing exclusive route worker is the sole writer. Persist intent
-// before launching. Re-read on completion, since other jobs can finish first.
-function save(file, state) {
-  const temp = file + '.' + process.pid + '.tmp';
-  writeFileSync(temp, JSON.stringify(state));
-  renameSync(temp, file);
-}
-
 async function runReview({ dir, cwd, job, target, config, session }) {
   let prompt;
   try { prompt = await reviewPrompt(cwd, target.reviewPool.base, job); }
@@ -218,8 +211,14 @@ export function scheduleReviews({ dir, cwd, target, board, config, options, now,
       // When a session cannot produce a verdict, hand it back to the
       // ordinary route on the next pass. Never replay a crashed session.
       if (['failed', 'needs-review', 'diff-unavailable'].includes(entry.state)) {
-        const fallback = waitingFor ? job.handoffs.find(h => waitingFor.includes(h.toAgent)) : job.handoffs[0];
-        if (fallback) board.handoffs.push(fallback);
+        // Receipt identity includes the original creation time. Activity-based
+        // delivery instead becomes actionable when the session hands work back.
+        const receipts = target.via === 'codex' && !target.architect && !waitingFor;
+        const fallback = receipts ? job.handoffs[0]
+          : job.handoffs.findLast(h => !waitingFor || waitingFor.includes(h.toAgent));
+        if (fallback) board.handoffs.push(receipts ? fallback : {
+          ...fallback, createdAt: new Date(Math.max(entry.at, Date.parse(fallback.createdAt))).toISOString(),
+        });
         row.fallback = 'primary';
       }
       continue;
@@ -230,6 +229,8 @@ export function scheduleReviews({ dir, cwd, target, board, config, options, now,
     state.sent++;
     if (dry) { row.state = 'ready'; continue; }
     mkdirSync(home, { recursive: true });
+    // The exclusive route worker persists intent before launching, then
+    // reads again on completion since other jobs can finish first.
     state.items[id] = { state: 'running', at: now };
     save(file, state);
     row.state = 'running';
