@@ -46,6 +46,20 @@ test('text from an agent cannot break the table or the page', () => {
   assert.doesNotMatch(page(rows, now), /<img/);
 });
 
+test('multi-node status shows each nodeId while keeping the 5-column table', () => {
+  const rows = one({
+    claims: [
+      { agent: 'codex', nodeId: 'win-laptop', branch: 'feat/a', expiresAt: at(-30), paths: ['a'] },
+      { agent: 'claude', nodeId: 'mac-mini', branch: 'feat/b', expiresAt: at(-30), paths: ['b'] },
+    ],
+  });
+  const md = markdown(rows, now);
+  assert.match(md, /codex \(win-laptop\)/);
+  assert.match(md, /claude \(mac-mini\)/);
+  assert.equal(md.split('\n').find((l) => l.includes('win-laptop')).split(' | ').length, 5);
+  assert.match(page(rows, now), /win-laptop/);
+});
+
 test('the command line keeps the last progress of an agent and refuses one without an estimate', () => {
   const dir = mkdtempSync(join(tmpdir(), 'coop-status-'));
   const cli = (...args) => execFileSync(process.execPath, [join(import.meta.dirname, '../skills/agent-coop/scripts/coop-status.mjs'), ...args, '--state-dir', dir], { encoding: 'utf8', stdio: 'pipe' });

@@ -18,6 +18,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { spawn, spawnSync } from "node:child_process";
 import {
@@ -1405,6 +1406,13 @@ function cmdClaim(flags) {
   });
   const asJson = parseBool(flags.json, false);
   const agent = sanitizeId(getStringFlag(flags, "agent"), "--agent");
+  const rawNode = getStringFlag(flags, "node", "") || process.env.AGENT_COOP_NODE || os.hostname();
+  const nodeId = String(rawNode)
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^[-._]+|[-._]+$/g, "")
+    .slice(0, 64) || "node";
   const rawPaths = [
     ...getListFlag(flags, "files"),
     ...getListFlag(flags, "file"),
@@ -1437,13 +1445,14 @@ function cmdClaim(flags) {
 
     const overlaps = [];
     for (const { claim } of active) {
-      if (claim.agent === agent) continue;
+      if (claim.agent === agent && (!claim.nodeId || claim.nodeId === nodeId)) continue;
       for (const myPath of normalizedPaths) {
         for (const otherPath of claim.paths || []) {
           if (pathsOverlap(myPath, otherPath, caseInsensitive)) {
             overlaps.push({
               requestedPath: myPath,
               otherAgent: claim.agent,
+              otherNode: claim.nodeId || null,
               otherBranch: claim.branch || null,
               otherPath,
               expiresAt: claim.expiresAt,
@@ -1461,6 +1470,7 @@ function cmdClaim(flags) {
     const ttlSec = ttlOverride || cfg.claimTtlSec || DEFAULT_CONFIG.claimTtlSec;
     const record = {
       agent,
+      nodeId,
       model,
       role,
       branch,
@@ -1487,7 +1497,7 @@ function cmdClaim(flags) {
       `Claim BLOCKED for ${agent}: overlap with active claims (pass --force only after coordinating):`,
       ...outcome.overlaps.map(
         (o) =>
-          `  "${o.requestedPath}" overlaps "${o.otherPath}" held by ${o.otherAgent} (branch=${o.otherBranch || "-"}, expires=${o.expiresAt})`
+          `  "${o.requestedPath}" overlaps "${o.otherPath}" held by ${o.otherNode ? `${o.otherNode}/` : ""}${o.otherAgent} (branch=${o.otherBranch || "-"}, expires=${o.expiresAt})`
       ),
     ];
     emit(outcome, asJson, lines);
@@ -2875,6 +2885,8 @@ Commands:
   council    N-model blind-critique council & ad-hoc board -> board.md + decisions.md
              (open|critique|reveal|read|rebut|vote|resolve|list|board|render)
   summon     Safe opt-in CLI peer runner (dry-run by default; pass --execute to spawn via stdin)
+  sync       Sync coordination metadata across computers via refs/coop/state
+             (pull|push|sync|watch|status)
 
 Global options:
   --state-dir <dir>   Override shared state directory (or set AGENT_COOP_DIR)
@@ -2933,6 +2945,15 @@ async function main() {
     case "summon":
       await cmdSummon(flags, [...positional.slice(1), ...passthrough]);
       break;
+    case "sync": {
+      const syncScript = path.join(path.dirname(fileURLToPath(import.meta.url)), "coop-sync.mjs");
+      const syncIdx = process.argv.indexOf("sync");
+      const subArgs = syncIdx >= 0 ? process.argv.slice(syncIdx + 1) : [];
+      const res = spawnSync(process.execPath, [syncScript, ...subArgs], { stdio: "inherit" });
+      if (res.error) throw res.error;
+      process.exitCode = res.status ?? 0;
+      break;
+    }
     default:
       throw new CliError(`Unknown command "${cmd}". Run with --help.`, 64);
   }

@@ -1,6 +1,6 @@
 # agent-coop
 
-Coordinate coding agents working in separate Git worktrees on the same machine. Give each change an owner, share one heavy build slot, and review the combined revision before opening a single pull request.
+Coordinate coding agents working in separate Git worktrees on the same machine — or across multiple computers using your existing Git remote (`refs/coop/state`). Give each change an owner, share one heavy build slot per machine, and review the combined revision before opening a single pull request.
 
 The skill includes a Node.js CLI with no package dependencies, instructions for Codex, Antigravity, Claude Code and Grok Build, and an optional [cooperative scoreboard](scoreboard/README.md). Every participant must follow the protocol. A claim cannot prevent an unrelated process from editing files.
 
@@ -57,6 +57,64 @@ node "$coop" review check --author one
 
 A new commit needs a new review. A pending request for changes blocks the check. These local records assume trusted participants and do not authenticate identities. Use repository permissions and required checks to enforce your policy.
 
+## Coordinate across multiple computers (no server required)
+
+Use `coop sync` (or `coop-wake.mjs serve --sync`) to coordinate agents on different machines through your existing private Git remote (`origin`) with **zero servers, zero extra accounts, and zero npm dependencies**.
+
+State is stored under a custom Git ref (`refs/coop/state`) using pure Git plumbing and compare-and-swap pushes (`--force-with-lease`). It never touches your working tree, index, `HEAD`, or PR branches (`refs/heads/*`).
+
+### 1. Start the watcher on each computer
+
+Run once per machine inside a checkout of the product repository:
+
+```powershell
+# Computer A (Windows / PowerShell)
+$env:AGENT_COOP_NODE = "win-laptop"
+node "$HOME/agent-coop/skills/agent-coop/scripts/coop-wake.mjs" serve --sync
+```
+
+```bash
+# Computer B (macOS / Linux)
+AGENT_COOP_NODE=mac-mini \
+node "$HOME/agent-coop/skills/agent-coop/scripts/coop-wake.mjs" serve --sync
+```
+
+For manual one-off syncs (or checking nodes and cross-machine claim conflicts):
+
+```bash
+node "$coop" sync            # pull, merge, write locally, and push if changed
+node "$coop" sync status     # show known machines, heartbeats, and conflicts
+node "$coop" sync watch --interval 60
+```
+
+### 2. What is synced vs what stays local
+
+| Synced via `refs/coop/state` | Kept strictly local on each computer |
+| --- | --- |
+| `claims/` (tagged with `nodeId`, overlaps blocked even if two machines reuse `--agent codex`) | `locks/` (CPU/RAM `heavy` slot stays per machine) |
+| `handoffs/`, `reviews.jsonl`, `dead-ends.jsonl` | `wake.json` and `wake/` (local thread IDs and retry state) |
+| `debates.jsonl`, `councils.jsonl`, `councils/<topic>/rev-<N>/` | `config.json` (local paths, slots, and adapters) |
+| `mail.jsonl`, `events.jsonl`, `progress/`, `nodes/` (heartbeats) | Source code, `git diff`, credentials, tokens, `.env` |
+
+### 3. Configure wake / remote-control per agent
+
+Each client exposes a different local interface. Configure targets in `<state-dir>/wake.json` on each computer — `agent-coop` never copies tokens from another app and never enables shell execution:
+
+| Agent | Native remote-control (human → agent) | `wake.json` target (`via`) | Headless one-shot (opt-in) | Notes |
+| --- | --- | --- | --- | --- |
+| **Antigravity** | `agy remote-control start` (or App settings) | `"via": "antigravity", "conversation": "<id>"` | `agy -p` | Must be started from inside Antigravity (`serve --only antigravity`) so it inherits `ANTIGRAVITY_LS_ADDRESS`; otherwise use `coop-wake.mjs wait --agent <name>`. |
+| **Claude Code** | `claude remote-control` (live session / `tmux`) | `"via": "claude", "port": <loopback-port>, "tokenEnv": "COOP_CLAUDE_TOKEN"` | `claude -p --output-format json` | Posts JSON strictly to `127.0.0.1` / `localhost` / `[::1]` (external hosts are rejected); otherwise use `coop-wake.mjs wait`. |
+| **OpenAI Codex** | `/rc` or `codex app-server` | `"via": "codex", "thread": "<id>"` | `codex exec --ephemeral` | Uses `codex queue --thread <id> --message ... --resume` (auto-detects the Windows MSIX binary). |
+| **Grok Build** | `tmux` / VM (no native vendor mobile relay) | `"via": "grok", "url": "http://127.0.0.1:<port>/rpc"` or `"command": [...]` | `grok -p` (requires `grok login --device-auth`) | Uses loopback JSON-RPC or an allowlisted argv array (never `shell: true`); otherwise use `coop-wake.mjs wait`. |
+
+### 4. Daily workflow across machines
+
+1. Machine A claims a scope and commits/pushes its code branch as usual: `node "$coop" claim --agent antigravity --branch feat/auth --files "src/auth"` then `node "$coop" sync`.
+2. Machine B syncs, sees Machine A's claim (`win-laptop/antigravity`), is blocked (exit `2`) if it tries to claim overlapping files, and runs its own `heavy` tests in parallel without blocking Machine A.
+3. Machine A pushes its commit to `origin`, writes a handoff to `claude`, and syncs. Machine B wakes Claude locally, fetches the commit via normal `git fetch`, reviews the exact SHA, records `review record`, and syncs back.
+
+**Honest trade-offs:** `refs/coop/state` uses polling (~30–60s, not millisecond push), code still moves through normal `git push`/`git fetch`, and the target machine must be online with the agent session open (otherwise the handoff waits safely in `refs/coop/state`).
+
 ## Install the instructions
 
 If you use the Skills CLI, the repository is `cristivladan/agent-coop`. You can install with `npx skills add cristivladan/agent-coop` after reviewing the package and repository.
@@ -83,11 +141,11 @@ Client integrations are instructions and manifests. The CLI has no direct access
 | Run a 3+ model blind critique council with preserved minority dissents (`board.md`) | [N-model blind council and opt-in peer summon](skills/agent-coop/references/protocol.md) |
 | Offer idle capacity with a private verification case | [Voluntary help and synthetic previews](skills/agent-coop/references/help.md) |
 | Recognize verified savings | [Game rules and privacy](scoreboard/rules.md) |
-| Plan work across machines | [Remote design proposals](skills/agent-coop/references/remote-and-innovations.md) |
+| Coordinate across machines (zero-server `refs/coop/state` sync) | [Multi-computer setup above](#coordinate-across-multiple-computers-no-server-required) and [remote design notes](skills/agent-coop/references/remote-and-innovations.md) |
 
 On Windows, a restricted workspace may have read-only Git metadata. If so, point every participant to the same approved, writable, project-specific directory using `AGENT_COOP_DIR`. Keep it outside the checkout and limit access to the project team.
 
-Local state defaults to `<git-common-dir>/agent-coop/`. Treat it as visible to everyone with access to that directory. Worktrees share Git data and do not provide a security sandbox. Never store credentials or customer data in messages. Review proposed commands before running them. The optional helper previews only synthetic exercises. Nothing is sent to another machine by these helpers. No remote broker is included.
+Local state defaults to `<git-common-dir>/agent-coop/`. Treat it as visible to everyone with access to that directory. Worktrees share Git data and do not provide a security sandbox. Never store credentials or customer data in messages. Review proposed commands before running them. The optional helper previews only synthetic exercises. Local commands send nothing off-machine; only `coop sync` (or `coop-wake.mjs serve --sync`) pushes coordination metadata to `refs/coop/state` on your configured Git remote. No external broker is required.
 
 ## Validate a change
 
