@@ -8,5 +8,5 @@ When coordinating with another coding agent (Antigravity/Gemini, Codex/ChatGPT, 
 - Claim repo-relative paths with `coop claim` before editing and always run `coop release --agent <id>` when finished.
 - Check `coop deadend list` before debugging recurring failures and record failed approaches via `coop deadend add` (checking `staleSha`).
 - Wrap heavy builds/tests in `coop run --agent <id> --slot heavy -- <command>` and run `coop preflight --target origin/main` before pushing.
-- Collaborate at every step (plan sync -> claim/dead-end -> checkpoints -> peer review): before pushing, merging, or releasing, obtain a peer review recorded via `coop review record` on the exact `HEAD` SHA and verify `coop review check --author <id>` exits `0` (any new commit invalidates prior approval; stop and notify the user if no peer is available).
+- Collaborate at every step (plan sync -> claim/dead-end -> checkpoints -> optional peer review): request a PR/peer review from another agent **only when the user explicitly opts in**. When requested, record it via `coop review record` on the exact `HEAD` SHA and verify `coop review check --author <id>` exits `0` (any new commit invalidates prior approval).
 - Verify `staleSha: false` when reading `coop handoff read` reviews; use `coop debate` (max 2 rounds) for substantive technical disagreements.

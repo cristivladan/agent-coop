@@ -1,10 +1,10 @@
 #!/usr/bin/env node
-// Wakes an idle LLM that has work on the agent-coop board. It looks every two minutes and stays silent when there is
+// Wakes an idle LLM that has work on the agent-coop board. It looks once a minute by default and stays silent when there is
 // nothing to do, so it costs no model time while the board is quiet. It only delivers a message: it grants no
 // permission, approves nothing and never presents itself as the user.
 //
-//   coop-wake.mjs wait --agent antigravity [--interval 120] [--max-min 0]   block until that agent has work, then exit
-//   coop-wake.mjs serve [--only name] [--once] [--dry-run] [--sync] [--remote origin] [--node id]
+//   coop-wake.mjs wait --agent antigravity [--interval 60] [--max-min 0] [--sync] [--remote origin] [--node id]
+//   coop-wake.mjs serve [--only name] [--once] [--dry-run] [--interval 60] [--sync] [--remote origin] [--node id]
 //   coop-wake.mjs status [--sync]                                           who has work, who is busy, who is stuck
 //   coop-wake.mjs global-done --result pass|fail --prs 1036:<sha>,1037:<sha> --log <file> --agent <name>
 import { execFile, execFileSync } from 'node:child_process';
@@ -23,7 +23,15 @@ const run = promisify(execFile);
 /** Notes that answer something. They never wake anybody, or two LLMs would thank each other all night. */
 export const QUIET_MODES = new Set(['ack', 'status']);
 const HOUR = 3_600_000;
-export const DEFAULTS = { intervalSec: 120, quietSec: 300, retryMin: 10, maxTries: 3, maxPerDay: 40, maxAgeHours: 24 };
+export const DEFAULTS = { intervalSec: 60, quietSec: 300, retryMin: 10, maxTries: 3, maxPerDay: 40, maxAgeHours: 24 };
+export const MIN_SYNC_INTERVAL_SEC = 15;
+
+/** Resolve the effective polling interval, enforcing a safe floor when Git sync is enabled. */
+export function resolveIntervalSec(flagValue, fallback = DEFAULTS.intervalSec, synced = false) {
+  const raw = flagValue !== undefined && flagValue !== true ? Number(flagValue) : Number(fallback);
+  const base = Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : DEFAULTS.intervalSec;
+  return synced ? Math.max(MIN_SYNC_INTERVAL_SEC, base) : Math.max(1, base);
+}
 
 const json = (path, fallback) => { try { return JSON.parse(readFileSync(path, 'utf8')); } catch { return fallback; } };
 const lines = (path) => { try { return readFileSync(path, 'utf8').split('\n').filter(Boolean).flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } }); } catch { return []; } };
@@ -145,7 +153,8 @@ async function pass(dir, flags) {
     }
     report.push({ target: target.name, action, ...(result.why ? { why: result.why } : {}), mail: (result.mail ?? []).map((m) => m.id), prs: (result.untested ?? []).map((p) => p.number) });
   }
-  return { report, intervalSec: options.intervalSec, ...(syncError ? { syncError } : {}) };
+  const intervalSec = resolveIntervalSec(flags.interval, options.intervalSec, Boolean(syncOpts));
+  return { report, intervalSec, ...(syncError ? { syncError } : {}) };
 }
 
 const sleep = (sec) => new Promise((done) => setTimeout(done, sec * 1000));
@@ -158,12 +167,25 @@ async function main(argv) {
   if (command === 'wait') {
     const agents = String(flags.agent ?? '').split(',').filter(Boolean);
     if (!agents.length) throw new Error('--agent is required');
+    const synced = Boolean(flags.sync);
+    const intervalSec = resolveIntervalSec(flags.interval, DEFAULTS.intervalSec, synced);
     const until = Number(flags['max-min'] ?? 0) > 0 ? Date.now() + Number(flags['max-min']) * 60_000 : Infinity;
     for (;;) {
+      if (synced) {
+        try {
+          syncState({
+            stateDir: dir,
+            cwd: flags.cwd ? resolve(flags.cwd) : process.cwd(),
+            remote: typeof flags.remote === 'string' ? flags.remote : 'origin',
+            nodeId: typeof flags.node === 'string' ? flags.node : undefined,
+            mode: 'pull',
+          });
+        } catch { /* Remote unavailable right now; keep checking local board and retry next tick. */ }
+      }
       const mail = pending(readBoard(dir), agents, Date.now());
       if (mail.length) { console.log(message({ agents }, { mail, untested: [] })); return; }
       if (Date.now() >= until) { console.log('Nothing new on the board.'); return; }
-      await sleep(Number(flags.interval ?? DEFAULTS.intervalSec));
+      await sleep(intervalSec);
     }
   }
   if (command === 'serve') {

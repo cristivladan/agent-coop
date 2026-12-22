@@ -46,9 +46,9 @@ node "$coop" preflight --target origin/main
 
 A clean check covers committed changes against the local target and claimed peer branches. One integrator must still combine the commits, check behavior and run required tests on the final revision. Release each claim when finished, for example `node "$coop" release --agent two`.
 
-## Review the exact revision
+## Review the exact revision (optional, user opt-in only)
 
-A peer reviews the author's committed change from a checkout at the same revision. Record the actual verdict. For example, after a successful review by agent two, run the first command in the reviewer's checkout and the second in the author's checkout.
+**General rule:** agents request a PR/peer review from another agent **only when the user explicitly opts in** (never automatically). When you ask for a peer review, the peer reviews the author's committed change from a checkout at the same revision and records the actual verdict. For example, after a successful review by agent two, run the first command in the reviewer's checkout and the second in the author's checkout.
 
 ```bash
 node "$coop" review record --agent two --author one --verdict approve --summary "Reviewed the diff and verified the parser tests"
@@ -65,19 +65,27 @@ State is stored under a custom Git ref (`refs/coop/state`) using pure Git plumbi
 
 ### 1. Start the watcher on each computer
 
-Run once per machine inside a checkout of the product repository:
+Run once per machine inside a checkout of the product repository (checks **once a minute** by default using a deterministic Node.js loop — **zero LLM tokens** while the board is quiet; never use a recurring LLM prompt just to poll):
 
 ```powershell
 # Computer A (Windows / PowerShell)
 $env:AGENT_COOP_NODE = "win-laptop"
-node "$HOME/agent-coop/skills/agent-coop/scripts/coop-wake.mjs" serve --sync
+node "$HOME/agent-coop/skills/agent-coop/scripts/coop-wake.mjs" serve --sync --interval 60
 ```
 
 ```bash
 # Computer B (macOS / Linux)
 AGENT_COOP_NODE=mac-mini \
-node "$HOME/agent-coop/skills/agent-coop/scripts/coop-wake.mjs" serve --sync
+node "$HOME/agent-coop/skills/agent-coop/scripts/coop-wake.mjs" serve --sync --interval 60
 ```
+
+If an agent prefers to wait directly inside its own background command without a separate `serve` process, run:
+
+```bash
+node "$HOME/agent-coop/skills/agent-coop/scripts/coop-wake.mjs" wait --agent <name> --sync --interval 60
+```
+
+When `--sync` is enabled, `coop-wake.mjs` enforces a minimum interval of `15` seconds to avoid hammering your Git remote.
 
 For manual one-off syncs (or checking nodes and cross-machine claim conflicts):
 
@@ -111,7 +119,7 @@ Each client exposes a different local interface. Configure targets in `<state-di
 
 1. Machine A claims a scope and commits/pushes its code branch as usual: `node "$coop" claim --agent antigravity --branch feat/auth --files "src/auth"` then `node "$coop" sync`.
 2. Machine B syncs, sees Machine A's claim (`win-laptop/antigravity`), is blocked (exit `2`) if it tries to claim overlapping files, and runs its own `heavy` tests in parallel without blocking Machine A.
-3. Machine A pushes its commit to `origin`, writes a handoff to `claude`, and syncs. Machine B wakes Claude locally, fetches the commit via normal `git fetch`, reviews the exact SHA, records `review record`, and syncs back.
+3. When the user requests a review (or hands off a task), Machine A pushes its commit to `origin`, writes a handoff to `claude`, and syncs. Machine B wakes Claude locally, fetches the commit via normal `git fetch`, performs the requested step (and records `review record` if a review was requested), and syncs back.
 
 **Honest trade-offs:** `refs/coop/state` uses polling (~30–60s, not millisecond push), code still moves through normal `git push`/`git fetch`, and the target machine must be online with the agent session open (otherwise the handoff waits safely in `refs/coop/state`).
 

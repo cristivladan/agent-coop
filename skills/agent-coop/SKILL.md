@@ -32,18 +32,17 @@ Use this zero-dependency Node.js CLI for local work.
    disagreements (contracts, architecture, conflict resolution) via `coop debate`, which enforces
    at most 2 rounds (`PROPOSE` -> `AGREE` or `COUNTER` -> deterministic tie-breaker) and
    regenerates `<git-common-dir>/agent-coop/decisions.md`.
-6. **Collaborate at every step & pass the SHA-pinned Peer Review Gate.** Do not work in isolation
-   and ask for review only as an afterthought. Sync with your peer at every major stage:
+6. **Collaborate at every step; request PR/peer review only at the user's option.** Sync with your peer at major coordination points (plan, scope, dead ends, checkpoints), and **only request a PR review from another agent when the user explicitly asks for one**:
    - **Stage 1 (Plan / Contract):** Share the plan or contract (`handoff write` or `debate open`)
-     and get explicit peer alignment before implementing shared/high-risk changes.
+     and align before implementing shared/high-risk changes.
    - **Stage 2 (Scope & Dead Ends):** Claim target paths (`coop claim`) and check `coop deadend list`.
    - **Stage 3 (Build & Checkpoints):** Serialize heavy checks (`coop run --slot heavy`), log dead
      ends, and share checkpoints via `coop handoff write`.
-   - **Stage 4 (Mandatory Peer Review Gate):** Before pushing, opening a Ready PR, merging, or
-     releasing, request a peer review on the exact final `HEAD` SHA, record it via
-     `coop review record`, and verify `coop review check` exits `0`. Any new commit invalidates
-     prior approval (`STALE_REVIEW`, exit `5`) and requires an incremental peer re-review. If no
-     peer agent is available, stop and notify the user instead of shipping unreviewed changes.
+   - **Stage 4 (User-Requested Peer Review Gate):** **General rule:** do not request a PR review from
+     another agent automatically. Request one only when the user opts in. Once requested, record it
+     on the exact final `HEAD` SHA via `coop review record` and verify `coop review check` exits
+     `0`. Any new commit invalidates prior approval (`STALE_REVIEW`, exit `5`) and requires an
+     incremental peer re-review if the user still wants the review gate.
 
 ## Choose roles and share test results
 
@@ -53,9 +52,9 @@ Use [voluntary help](./references/help.md) only for authorized, independently ve
 
 ## Keep idle sessions moving
 
-A session that finished its turn does not see new handoffs. [coop-wake.mjs](./scripts/coop-wake.mjs) looks at the board every two minutes and wakes only an idle agent that has work. A quiet board costs no model time.
+A session that finished its turn does not see new handoffs. [coop-wake.mjs](./scripts/coop-wake.mjs) runs as a deterministic Node.js watcher (once per minute by default, `--interval 60`) and wakes only an idle agent that has work. A quiet board costs **zero** model tokens — never use a recurring LLM prompt loop just to poll for instructions.
 
-- **From inside any agent** that can wait on a background command: `node skills/agent-coop/scripts/coop-wake.mjs wait --agent <your-name>`. It ends when a handoff for you arrives. Start it again at the end of each turn.
+- **From inside any agent** that can wait on a background command: `node skills/agent-coop/scripts/coop-wake.mjs wait --agent <your-name> --interval 60` (add `--sync` to pull `refs/coop/state` across computers). It ends when a handoff for you arrives. Start it again at the end of each turn.
 - **From outside:** `coop-wake.mjs serve` reads `<state-dir>/wake.json` and reaches a Codex thread through `codex queue`, Claude Code via a strict loopback (`127.0.0.1`) channel POST (`via: "claude"`), Grok Build via loopback JSON-RPC or argv command (`via: "grok"`), or generic argv commands (`via: "command"`). Antigravity must start it itself (`serve --only antigravity`), because it gives access to its own API only to what it starts. Never copy another application's token.
 - **Across multiple computers (zero-server):** Run `coop.mjs sync` (or `coop-wake.mjs serve --sync`) with a distinct `AGENT_COOP_NODE` per machine. [coop-sync.mjs](./scripts/coop-sync.mjs) syncs coordination metadata through an orphan Git ref (`refs/coop/state`) with `--force-with-lease` CAS without touching your working tree, `HEAD`, or PR branches. `locks/` (`heavy` slot), `wake.json`, and `wake/` always stay local per machine.
 - Write answers with `--mode ack`. `ack` and `status` wake nobody, so two agents cannot keep each other up.
@@ -207,9 +206,8 @@ node skills/agent-coop/scripts/coop.mjs summon \
   --peer claude --task critique --topic pricing-v2 --timeout 180 --out-file out.md --execute
 ```
 
-### 8. Mandatory SHA-Pinned Peer Review Gate (`coop review`)
-Before pushing, marking a PR Ready, merging, or publishing a release, require a peer review pinned
-to the exact full `HEAD` commit SHA:
+### 8. Optional SHA-Pinned Peer Review Gate (`coop review`, User Opt-In Only)
+**General rule:** PR/peer review is requested by any agent **only at the user's explicit option** — never request or require cross-agent PR reviews automatically. When the user asks for a review, pin it to the exact full `HEAD` commit SHA:
 ```bash
 # Peer records verdict on exact HEAD SHA (self-review where reviewer == author fails with exit 4):
 node skills/agent-coop/scripts/coop.mjs review record \
