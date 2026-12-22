@@ -321,3 +321,95 @@ test('a pool cutover keeps older handoffs and a mismatched short PR head on the 
   configure([{ ...route, reviewPool: { ...pool, since: 'invalid' } }]);
   await assert.rejects(step({}, { 'dry-run': true }), /invalid reviewPool/);
 });
+
+test('trusted route maps the sender to the review author and uses one configured reviewer for every alias', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { cwd, commits: [commitSha] } = repository(dir, 1);
+  const agents = ['antigravity', 'antigravity-orchestrator'];
+  const reviewPool = { ...pool, reviewer: agents[1], authorAliases: { 'claude-vat': 'claude' } };
+  const target = { name: 'ag', via: 'antigravity', agents, reviewPool };
+  configure([target]);
+  request('head', { toAgent: agents[1], fromAgent: 'claude-vat', commitSha, goal: 'Record --author claude' });
+  request('duplicate', { toAgent: agents[0], fromAgent: 'claude', commitSha });
+  const session = async () => ({ sha: commitSha, summary: 'checked diff', verdict: 'request-changes' });
+  const [first] = await step({ session }, { cwd });
+  assert.equal(first.reviews.length, 1);
+  assert.deepEqual(records(dir).map(r => [r.author,r.reviewer]), [['claude', agents[1]]]);
+  assert.equal((await step({ session }, { cwd }))[0].reviews, undefined);
+  request('wrong-author', { toAgent: agents[1], fromAgent: 'bob', goal: 'Record --author claude' });
+  const [row] = await step({}, { cwd, 'dry-run': true });
+  assert.deepEqual(row.mail, ['wrong-author']);
+  assert.equal(row.reviews, undefined);
+  for (const settings of [{ reviewer: 'outsider' }, { authorAliases: { 'claude-vat': '' } },
+    { authorAliases: { 'claude-vat': 'antigravity' } }]) {
+    configure([{ ...target, reviewPool: { ...reviewPool, ...settings } }]);
+    await assert.rejects(step({}, { 'dry-run': true }), /invalid reviewPool/);
+  }
+});
+
+test('a concurrent verdict by a sibling alias is final for the whole pool', async t => {
+  const { dir, configure, put, request, step } = fixture(t);
+  const { cwd, commits: [commitSha] } = repository(dir, 1);
+  configure([{ ...route, agents: ['codex', 'desk'], reviewPool: pool }]);
+  request('racing', { commitSha });
+  const session = async () => {
+    put('reviews.jsonl', { ...approve, commitSha, reviewer: 'desk', verdict: 'request-changes' });
+    return { sha: commitSha, verdict: 'approve', summary: 'late result' };
+  };
+  await step({ session }, { cwd });
+  assert.deepEqual(records(dir).map(r => r.reviewer), ['desk']);
+  assert.equal((await step({}, { cwd, 'dry-run': true }))[0].reviews, undefined);
+});
+
+test('a duplicate across the cutover stays on one route', async t => {
+  const { configure, request, step } = fixture(t);
+  configure([{ ...route, reviewPool: { ...pool, since: new Date(Date.now() - 30000).toISOString() } }]);
+  request('parent', { createdAt: new Date(Date.now() - 60000).toISOString() });
+  request('new-duplicate');
+  const [row] = await step({}, { 'dry-run': true });
+  assert.equal(row.reviews, undefined);
+  assert.deepEqual(row.mail, ['parent']);
+});
+
+test('an interrupted job survives expiry while a fresh duplicate still exists', async t => {
+  const { configure, dir, request, put, step } = fixture(t);
+  configure([{ ...route, reviewPool: pool }]);
+  request('old');
+  await step({}, {cwd:dir});
+  const state = JSON.parse(readFileSync(join(dir,'wake/reviews/audit.json'),'utf8'));
+  Object.assign(Object.values(state.items)[0], { state:'unknown', at:0 });
+  put('wake/reviews/audit.json',state);
+  request('fresh');
+  assert.equal((await step({}, { 'dry-run': true }))[0].reviews[0].state,'unknown');
+});
+
+test('wait honors route options and falls back to the addressed alias', async t => {
+  const { configure, dir, put, request, step } = fixture(t);
+  configure([{ ...route, agents:['codex','desk'], reviewPool:pool }],{ maxAgeHours:48 });
+  request('primary', { createdAt: new Date(Date.now() - 100000000).toISOString() });
+  request('fallback', { toAgent:'desk', createdAt: new Date(Date.now() - 98000000).toISOString() });
+  await step({}, {cwd:dir});
+  put('wake/audit.service.json',{pid:process.pid,at:Date.now(),intervalSec:60});
+  const script=join(import.meta.dirname,'../skills/agent-coop/scripts/coop-wake.mjs');
+  const out=execFileSync(process.execPath,[script,'wait','--agent','desk','--max-min','0.001','--state-dir',dir],{encoding:'utf8'});
+  assert.match(out,/fallback/);
+});
+
+test('native review commands restrict tool access and parse spaced Antigravity event streams', async () => {
+  const verdict={sha,verdict:'approve',summary:'checked'};
+  for (const via of ['antigravity','grok']) {
+    const run=async ({args})=>{
+      if(via==='grok') {
+        assert.ok(args.includes('--no-subagents') && args.includes('--disable-web-search'));
+        assert.ok(args.includes('MCPTool(*)') && args.includes('Read(*)'));
+        return {exitCode:0,stdout:JSON.stringify(verdict)};
+      }
+      assert.ok(args.includes('--disable-slash-commands'));
+      const settings=JSON.parse(args[args.indexOf('--settings')+1]);
+      assert.ok(settings.permissions.deny.includes('command(*)') && settings.permissions.deny.includes('mcp(*)'));
+      const line=JSON.stringify({event:'result',result:{status:'SUCCESS',response:JSON.stringify(verdict)}});
+      return {exitCode:0,stdout:'{"event":"init"}\n\n'+line+'\n'};
+    };
+    assert.deepEqual(await reviewSession({via,reviewPool:pool},{},'diff',run),verdict);
+  }
+});

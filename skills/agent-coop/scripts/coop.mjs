@@ -2420,7 +2420,7 @@ function evaluateReviews(events, targetSha, author) {
 
 // A headless review may finish after a human or another session has already
 // reviewed this SHA. Check and append under the same board transaction.
-function recordReview(stateDir, cwd, { reviewer, model, verdict, summary, commitSha, explicitAuthor }, ifAbsent = false) {
+function recordReview(stateDir, cwd, { reviewer, model, verdict, summary, commitSha, explicitAuthor }, poolAliases = null) {
   return withTxnLock(stateDir, (paths) => {
     const reviews = readReviewsStrict(paths.reviewsLog);
     const author = resolveReviewAuthor(explicitAuthor, paths, cwd);
@@ -2430,8 +2430,9 @@ function recordReview(stateDir, cwd, { reviewer, model, verdict, summary, commit
         4
       );
     }
-    if (ifAbsent && reviews.some(r => r.commitSha.toLowerCase() === commitSha.toLowerCase()
-      && r.author.toLowerCase() === author.toLowerCase() && r.reviewer.toLowerCase() === reviewer.toLowerCase())) return null;
+    if (poolAliases && reviews.some(r => r.commitSha.toLowerCase() === commitSha.toLowerCase()
+      && r.author.toLowerCase() === author.toLowerCase()
+      && poolAliases.some(alias => r.reviewer.toLowerCase() === alias.toLowerCase()))) return null;
     const rec = {
       schemaVersion: 1, reviewId: crypto.randomUUID(), ts: nowIso(),
       commitSha, author, reviewer, model, verdict, summary,
@@ -2440,7 +2441,7 @@ function recordReview(stateDir, cwd, { reviewer, model, verdict, summary, commit
     appendJsonLineAtomic(paths.reviewsLog, rec);
     logEvent(paths, "review_recorded", {
       reviewId: rec.reviewId, commitSha, author, reviewer, model, verdict,
-      ...(ifAbsent ? { source: "review-pool" } : {}),
+      ...(poolAliases ? { source: "review-pool" } : {}),
     });
     return rec;
   });

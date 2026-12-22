@@ -29,11 +29,18 @@ export function loadWakeConfig(dir, flags = {}) {
     names.add(t.name.toLowerCase());
     if (t.reviewPool !== undefined) {
       const pool = t.reviewPool;
-      const reviewer = t.via === 'command' ? pool?.reviewer : t.via;
+      const reviewer = pool?.reviewer ?? (t.via === 'command' ? undefined : t.via);
+      const provider = t.via === 'command' ? reviewer : t.via;
+      const authorNames = pool?.authorAliases;
+      const validName = s => typeof s === 'string' && /^[a-z0-9][a-z0-9._-]{0,79}$/.test(s);
       if (!pool || typeof pool !== 'object' || Array.isArray(pool)
           || !['codex', 'claude', 'antigravity', 'grok', 'command'].includes(t.via)
-          || typeof reviewer !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,79}$/.test(reviewer)
-          || !t.agents.includes(reviewer) || (!t.paused && reviewers.has(reviewer))
+          || !validName(reviewer) || !t.agents.includes(reviewer)
+          || (!t.paused && (reviewers.has(provider) || reviewers.has(reviewer)))
+          || (authorNames !== undefined && (!authorNames || typeof authorNames !== 'object'
+            || Array.isArray(authorNames) || Object.entries(authorNames).some(([sender, author]) =>
+              !validName(sender) || !validName(author) || t.agents.includes(sender) || t.agents.includes(author)
+              || Object.hasOwn(authorNames, author))))
           || !Number.isInteger(pool.maxParallel) || pool.maxParallel < 1 || pool.maxParallel > 3
           || (pool.since !== undefined && (typeof pool.since !== 'string' || !Number.isFinite(Date.parse(pool.since))))
           || typeof pool.base !== 'string' || !/^[\w][\w./-]*$/.test(pool.base) || pool.base.includes('..')
@@ -44,7 +51,7 @@ export function loadWakeConfig(dir, flags = {}) {
             || !pool.command[0].trim() || /\.(?:cmd|bat)$/i.test(pool.command[0])))) {
         throw new Error('wake.json: invalid reviewPool or duplicate active reviewer');
       }
-      if (!t.paused) reviewers.add(reviewer);
+      if (!t.paused) { reviewers.add(reviewer); reviewers.add(provider); }
     }
     for (const agent of t.agents) {
       if (typeof agent !== 'string' || !agent.trim() || (!t.paused && aliases.has(agent))) {

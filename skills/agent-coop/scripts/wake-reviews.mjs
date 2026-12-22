@@ -13,7 +13,7 @@ import { codexPath } from './wake-adapters.mjs';
 const run = promisify(execFile);
 const key = (author, reviewer, sha) => JSON.stringify([author, reviewer, sha]).toLowerCase();
 const fullSha = /^[a-f0-9]{40}$/i;
-const reviewerFor = target => target.via === 'command' ? target.reviewPool.reviewer : target.via;
+const reviewerFor = target => target.reviewPool.reviewer ?? target.via;
 
 export function reviewKeys(dir) {
   return new Set(readReviewsStrict(join(dir, 'reviews.jsonl')).map(r => key(r.author, r.reviewer, r.commitSha)));
@@ -42,20 +42,24 @@ export function splitReviews(board, target, now, options) {
   const requests = new Map(), resolved = new Set(), seen = new Set();
   const handoffs = [...board.handoffs].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)).filter(h => {
     if (!target.agents.includes(h.toAgent) || !reviewable(h)) return true;
-    const reviewer = pool ? reviewerFor(target) : h.toAgent;
-    const author = h.fromAgent;
+    const reviewer = pool ? reviewerFor(target) : target.agents[0];
+    // Board prose must never choose the identity recorded by the gate.
+    const aliases = pool?.authorAliases ?? {};
+    const author = Object.hasOwn(aliases, h.fromAgent) ? aliases[h.fromAgent] : h.fromAgent;
+    if (pool && [...String(h.goal).matchAll(/--author[=\s]+([\w.-]+)/gi)]
+      .some(([, requested]) => requested.toLowerCase() !== author.toLowerCase())) return true;
     const sha = h.commitSha.toLowerCase();
     const id = key(author, reviewer, sha);
-    if (target.agents.some(a => a.toLowerCase() === author.toLowerCase())
-        || (pool && author.toLowerCase().startsWith(reviewer + '-'))) return false;
-    if (board.reviewed.has(id) || board.reviewed.has(key(author, h.toAgent, sha))) {
+    if (target.agents.some(a => typeof a === 'string' && [author.toLowerCase(), h.fromAgent.toLowerCase()].includes(a.toLowerCase()))
+        || (pool && [author, h.fromAgent].some(a => a.toLowerCase().startsWith((target.via === 'command' ? reviewer : target.via) + '-')))) return false;
+    if (target.agents.some(alias => board.reviewed.has(key(author, alias, sha)))) {
       resolved.add(handoffKey(h));
       return false;
     }
     const created = Date.parse(h.createdAt);
     if (!(created > cutoff)) return false;
+    if (seen.has(id)) return false;
     if (!pool || created <= Date.parse(pool.since)) {
-      if (seen.has(id)) return false;
       seen.add(id);
       return true;
     }
@@ -109,13 +113,17 @@ export async function reviewSession(target, config, prompt, execute = spawnWithS
           command = ['claude', '-p', '--tools', '', '--strict-mcp-config', '--no-session-persistence'];
           break;
         case 'antigravity':
-          command = ['agy', '--input-format', 'stream-json', '--output-format', 'stream-json'];
+          command = ['agy', '--input-format', 'stream-json', '--output-format', 'stream-json',
+            '--disable-slash-commands', '--settings', JSON.stringify({ permissions: { deny: [
+              'command(*)', 'mcp(*)', 'read_file(*)', 'write_file(*)', 'read_url(*)', 'execute_url(*)',
+            ] } })];
           stdinText = JSON.stringify({ event: 'user', message: { content: prompt } }) + '\n';
           break;
         case 'grok':
           // Grok headless does not consume stdin. Never put source in argv.
           writeFileSync(join(cwd, 'review.txt'), prompt, { mode: 0o600 });
-          command = ['grok', '--prompt-file', 'review.txt', '--max-turns', '1'];
+          command = ['grok', '--prompt-file', 'review.txt', '--max-turns', '1', '--no-subagents',
+            '--disable-web-search', '--tools', 'read_file', '--deny', 'Read(*)', '--deny', 'MCPTool(*)'];
           stdinText = '';
           break;
         default: throw new Error('missing review command');
@@ -127,7 +135,7 @@ export async function reviewSession(target, config, prompt, execute = spawnWithS
     if (outcome.exitCode !== 0 || outcome.timedOut || outcome.truncated) throw new Error('session failed');
     let text = outcome.stdout;
     if (!pool.command && target.via === 'antigravity') {
-      const results = text.trim().split(/\r?\n/).map(line => JSON.parse(line)).filter(e => e.event === 'result');
+      const results = text.split(/\r?\n/).filter(line => line.trim()).map(line => JSON.parse(line)).filter(e => e.event === 'result');
       if (results.length !== 1 || results[0].result?.status !== 'SUCCESS') throw new Error('session incomplete');
       text = results[0].result.response;
     }
@@ -152,7 +160,8 @@ async function runReview({ dir, cwd, job, target, config, session }) {
   let prompt;
   try { prompt = await reviewPrompt(cwd, target.reviewPool.base, job); }
   catch { return 'diff-unavailable'; }
-  if (reviewKeys(dir).has(job.id)) return 'reviewed';
+  const decided = reviewKeys(dir);
+  if (target.agents.some(alias => decided.has(key(job.author, alias, job.sha)))) return 'reviewed';
   const result = await session(target, config, prompt);
   if (!result || result.sha !== job.sha || !['approve', 'request-changes'].includes(result.verdict)
       || typeof result.summary !== 'string' || !result.summary.trim() || result.summary.length > 8000) {
@@ -161,11 +170,11 @@ async function runReview({ dir, cwd, job, target, config, session }) {
   recordReview(dir, cwd, {
     reviewer: job.reviewer, explicitAuthor: job.author, commitSha: job.sha,
     verdict: result.verdict, summary: result.summary.trim(), model: null,
-  }, true);
+  }, target.agents);
   return 'reviewed';
 }
 
-export function scheduleReviews({ dir, cwd, target, board, config, options, now, dry, tasks, session = reviewSession }) {
+export function scheduleReviews({ dir, cwd, target, board, config, options, now, dry, tasks, session = reviewSession, waitingFor }) {
   const home = join(dir, 'wake', 'reviews');
   const file = join(home, target.name + '.json');
   const state = readJson(file, { items: {} });
@@ -174,19 +183,21 @@ export function scheduleReviews({ dir, cwd, target, board, config, options, now,
   const previous = readJson(join(dir, 'wake', target.name + '.json'), {});
   const dispatched = new Set(Object.values(previous.items ?? {}).filter(i => i.state !== 'failed').map(deliveryKey));
   const jobs = [];
+  const jobId = job => createHash('sha256').update(job.id).digest('hex');
+  const requested = new Set(board.requests.map(jobId));
   let running = 0;
   let changed = false;
   for (const [id, item] of Object.entries(state.items)) {
     if (item.state === 'running') {
       if (dry || tasks.has(file + id)) running++;
       else { item.state = 'unknown'; changed = true; }
-    } else if (item.at < now - options.maxAgeHours * 3600000) {
+    } else if (!requested.has(id) && item.at < now - options.maxAgeHours * 3600000) {
       delete state.items[id];
       changed = true;
     }
   }
   for (const job of board.requests) {
-    const id = createHash('sha256').update(job.id).digest('hex');
+    const id = jobId(job);
     const entry = state.items[id];
     const row = { ids: job.handoffs.map(h => h.id), sha: job.sha };
     jobs.push(row);
@@ -200,7 +211,8 @@ export function scheduleReviews({ dir, cwd, target, board, config, options, now,
       // When a session cannot produce a verdict, hand it back to the
       // ordinary route on the next pass. Never replay a crashed session.
       if (['failed', 'needs-review', 'diff-unavailable'].includes(entry.state)) {
-        board.handoffs.push(job.handoffs[0]);
+        const fallback = waitingFor ? job.handoffs.find(h => waitingFor.includes(h.toAgent)) : job.handoffs[0];
+        if (fallback) board.handoffs.push(fallback);
         row.fallback = 'primary';
       }
       continue;

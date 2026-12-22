@@ -466,16 +466,18 @@ async function main(argv) {
       }
       const now = Date.now();
       let board = { ...readBoard(dir), reviewed: reviewKeys(dir) };
-      if (existsSync(join(dir, 'wake.json'))) {
-        for (const target of loadWakeConfig(dir).targets) {
+      const config = existsSync(join(dir, 'wake.json')) ? loadWakeConfig(dir) : null;
+      const options = { ...DEFAULTS, ...config?.options };
+      if (config) {
+        for (const target of config.targets) {
           if (!target.paused && target.reviewPool && target.agents.some(a => agents.includes(a))
               && wakeHealth(dir, target.name, now).service.startsWith('Running')) {
-            board = splitReviews(board, target, now, DEFAULTS);
-            scheduleReviews({ dir, target, board, options: DEFAULTS, now, dry: true, tasks: new Map() });
+            board = splitReviews(board, target, now, options);
+            scheduleReviews({ dir, target, board, options, now, dry: true, tasks: new Map(), waitingFor: agents });
           }
         }
       }
-      const mail = pending(splitReviews(board, { agents }, now, DEFAULTS), agents, now);
+      const mail = pending(splitReviews(board, { agents }, now, options), agents, now, options);
       if (mail.length) { console.log(message({ agents }, { mail, untested: [] })); return; }
       if (Date.now() >= until) { console.log('Nothing new on the board.'); return; }
       const remainingMs = Number.isFinite(until) ? Math.max(50, Math.min(intervalSec * 1000, until - Date.now())) : intervalSec * 1000;
