@@ -221,52 +221,65 @@ const fmtTime = (ms) => (ms > 0 ? new Date(ms).toLocaleTimeString('en-GB', { hou
 
 const LIVE_CLIENT_SCRIPT = `<script>
 (function(){
+  var root=document.documentElement;
+  var saved='';try{saved=localStorage.getItem('agent-coop-theme')||'';}catch(_){}
+  if(saved==='light'||saved==='dark')root.dataset.theme=saved;
+  var tbtn=document.getElementById('theme-toggle');
+  function syncThemeBtn(){if(tbtn)tbtn.textContent=root.dataset.theme==='light'?'\\u263E Dark':'\\u2600 Light';}
+  if(tbtn){syncThemeBtn();tbtn.addEventListener('click',function(){
+    var next=root.dataset.theme==='light'?'dark':'light';
+    root.dataset.theme=next;try{localStorage.setItem('agent-coop-theme',next);}catch(_){}
+    syncThemeBtn();
+  });}
   if(location.protocol!=='http:'&&location.protocol!=='https:')return;
   var dot=document.getElementById('live-dot'),lbl=document.getElementById('live-label');
   var el=function(t,c,txt){var n=document.createElement(t);if(c)n.className=c;if(txt!==undefined)n.textContent=txt;return n;};
   var clear=function(n){while(n&&n.firstChild)n.removeChild(n.firstChild);};
   function fmt(ms){return ms>0?new Date(ms).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit',second:'2-digit'}):'—';}
+  function pillClass(m){if(m.channel==='mail')return 'pill pill-mail';if(m.kind==='contract'||m.kind==='ack')return 'pill pill-active';return 'pill pill-handoff';}
   function render(s){
-    document.getElementById('updated').textContent='Updated '+new Date(s.updatedAt).toLocaleString('en-GB')+". Estimates are each agent's own.";
+    var u=document.getElementById('updated');if(u)u.textContent='Updated '+new Date(s.updatedAt).toLocaleTimeString('en-GB')+" · Estimates are each agent's own";
     var ab=document.getElementById('agents-body');clear(ab);
     var rows=(s.agents||[]).filter(function(r){return r.state!=='idle';});
     var multi=new Set((s.agents||[]).map(function(r){return r.nodeId;}).filter(Boolean)).size>1;
     rows.forEach(function(r){
       var tr=el('tr'),tdA=el('td'),b=el('b','',r.agent);tdA.appendChild(b);
-      if(multi&&r.nodeId)tdA.appendChild(el('small','',r.nodeId));
-      var tdS=el('td',r.state,r.state);tdS.appendChild(el('small','','seen '+r.lastSeen+' ago'));
-      var tdD=el('td');if(r.done&&r.done.length){r.done.forEach(function(d,i){if(i)tdD.appendChild(el('br'));tdD.appendChild(document.createTextNode(d));});}else tdD.textContent='—';
-      var tdN=el('td','',r.doing||'—');if(r.heavy)tdN.appendChild(el('small','','heavy slot for '+r.heavy));
-      tr.append(tdA,tdS,tdD,tdN,el('td','',r.left));ab.appendChild(tr);
+      if(multi&&r.nodeId)tdA.appendChild(el('small','mono',r.nodeId));
+      var tdS=el('td',r.state+' nowrap',r.state);tdS.appendChild(el('small','','seen '+r.lastSeen+' ago'));
+      var tdD=el('td');if(r.done&&r.done.length){r.done.forEach(function(d,i){if(i)tdD.appendChild(el('br'));tdD.appendChild(document.createTextNode(d));});}else{tdD.className='muted';tdD.textContent='—';}
+      var tdN=el('td');if(r.doing){tdN.textContent=r.doing;}else{var dash=el('span','muted','—');tdN.appendChild(dash);}
+      if(r.heavy)tdN.appendChild(el('small','accent','heavy slot for '+r.heavy));
+      var tdL=el('td','nowrap',r.left);
+      tr.append(tdA,tdS,tdD,tdN,tdL);ab.appendChild(tr);
     });
     if(!rows.length){var tr0=el('tr'),td0=el('td','muted','No active agents right now.');td0.colSpan=5;tr0.appendChild(td0);ab.appendChild(tr0);}
     var idleNames=(s.agents||[]).filter(function(r){return r.state==='idle';}).map(function(r){return r.agent;}).join(', ');
-    document.getElementById('idle-line').textContent=idleNames?'Idle: '+idleNames+'.':'';
+    var il=document.getElementById('idle-line');if(il)il.textContent=idleNames?'Idle: '+idleNames+'.':'';
     var cb=document.getElementById('claims-body');if(cb){clear(cb);(s.claims||[]).forEach(function(c){
-      var tr=el('tr');tr.append(el('td','',c.agent),el('td','',c.branch||'—'),el('td','',String(c.files||0)),el('td','',fmt(c.expiresAt)));cb.appendChild(tr);
+      var tr=el('tr');tr.append(el('td','strong',c.agent),el('td','mono accent',c.branch||'—'),el('td','mono',String(c.files||0)),el('td','mono muted',fmt(c.expiresAt)));cb.appendChild(tr);
     });if(!(s.claims||[]).length){var trc=el('tr'),tdc=el('td','muted','No active claims.');tdc.colSpan=4;trc.appendChild(tdc);cb.appendChild(trc);}}
     var mb=document.getElementById('messages-body');if(mb){clear(mb);(s.messages||[]).forEach(function(m){
-      var tr=el('tr'),tdK=el('td');tdK.appendChild(el('span','pill pill-'+m.channel,m.channel+':'+m.kind));
-      var tdR=el('td','',m.from+' → '+m.to);
-      var tdI=el('td','',m.id);if(m.topic)tdI.appendChild(el('small','',m.topic));
-      var tdT=el('td','',m.text||'—');if(m.sha)tdT.appendChild(el('small','',m.sha));
-      tr.append(el('td','mono',fmt(m.at)),tdK,tdR,tdI,tdT);mb.appendChild(tr);
+      var tr=el('tr'),tdK=el('td','nowrap');tdK.appendChild(el('span',pillClass(m),m.channel+':'+m.kind));
+      var tdR=el('td','nowrap',m.from+' → '+m.to);
+      var tdI=el('td','mono',m.id);if(m.topic)tdI.appendChild(el('small','',m.topic));
+      var tdT=el('td','',m.text||'—');if(m.sha)tdT.appendChild(el('small','mono',m.sha));
+      tr.append(el('td','mono muted',fmt(m.at)),tdK,tdR,tdI,tdT);mb.appendChild(tr);
     });if(!(s.messages||[]).length){var trm=el('tr'),tdm=el('td','muted','No recent messages.');tdm.colSpan=5;trm.appendChild(tdm);mb.appendChild(trm);}}
     var nb=document.getElementById('nodes-body');if(nb){clear(nb);(s.nodes||[]).forEach(function(n){
-      var tr=el('tr'),tdM=el('td'),tdH=el('td');
+      var tr=el('tr'),tdM=el('td','nowrap'),tdH=el('td','nowrap');
       tdM.appendChild(el('span','pill '+(n.scope==='local'?'pill-active':'pill-arch'),n.scope));
       tdH.appendChild(el('span','pill '+(n.online?'pill-active':'pill-paused'),n.online?'online':'stale'));
       tdH.appendChild(document.createTextNode(' '+n.lastSeen+' ago'));
-      tr.append(el('td','',n.nodeId),tdM,el('td','',n.arch?n.platform+'/'+n.arch:n.platform),el('td','',n.heavyBusy?'busy':'free'),el('td','',String(n.agentsCount||0)),tdH);
+      tr.append(el('td','strong',n.nodeId),tdM,el('td','mono muted',n.arch?n.platform+'/'+n.arch:n.platform),el('td',n.heavyBusy?'accent':'muted',n.heavyBusy?'busy':'free'),el('td','mono',String(n.agentsCount||0)),tdH);
       nb.appendChild(tr);
     });if(!(s.nodes||[]).length){var trn=el('tr'),tdn=el('td','muted','No node heartbeats yet (run coop sync to populate nodes/).');tdn.colSpan=6;trn.appendChild(tdn);nb.appendChild(trn);}}
     var tb=document.getElementById('targets-body');if(tb){clear(tb);(s.targets||[]).forEach(function(t){
-      var tr=el('tr'),tdSt=el('td');tdSt.appendChild(el('span','pill '+(t.paused?'pill-paused':'pill-active'),t.paused?'paused':'active'));
+      var tr=el('tr'),tdSt=el('td','nowrap');tdSt.appendChild(el('span','pill '+(t.paused?'pill-paused':'pill-active'),t.paused?'paused':'active'));
       if(t.architect)tdSt.appendChild(el('span','pill pill-arch','architect'));
-      var tdN=el('td');if(t.link){var a=el('a','',t.title||t.name);a.href=t.link;a.rel='noopener noreferrer';a.target='_blank';tdN.appendChild(a);}else{tdN.textContent=t.title||t.name;}
+      var tdN=el('td');if(t.link){var a=el('a','tlink',t.title||t.name);a.href=t.link;a.rel='noopener noreferrer';a.target='_blank';tdN.appendChild(a);}else{tdN.appendChild(el('span','strong',t.title||t.name));}
       if(t.threadId)tdN.appendChild(el('small','mono',t.threadId));
       if(t.note)tdN.appendChild(el('small','',t.note));
-      tr.append(tdN,el('td','',t.via),el('td','',t.agents.join(', ')),tdSt);tb.appendChild(tr);
+      tr.append(tdN,el('td','muted',t.via),el('td','muted',t.agents.join(', ')),tdSt);tb.appendChild(tr);
     });if(!(s.targets||[]).length){var trt=el('tr'),tdt=el('td','muted','No targets configured in wake.json.');tdt.colSpan=4;trt.appendChild(tdt);tb.appendChild(trt);}}
   }
   function connect(){
@@ -279,6 +292,91 @@ const LIVE_CLIENT_SCRIPT = `<script>
 })();
 </script>`;
 
+const LOGO_SVG = '<svg viewBox="0 0 128 128" width="28" height="28" aria-hidden="true"><rect x="10" y="10" width="108" height="108" rx="24" fill="#0F172A" stroke="#334155" stroke-width="4"/><path d="M46 46 H72 C82 46 88 52 88 62" fill="none" stroke="#38BDF8" stroke-width="7" stroke-linecap="round"/><path d="M82 82 H56 C46 82 40 76 40 66" fill="none" stroke="#34D399" stroke-width="7" stroke-linecap="round"/><circle cx="44" cy="46" r="13" fill="#38BDF8" stroke="#E0F2FE" stroke-width="3"/><circle cx="84" cy="82" r="13" fill="#34D399" stroke="#D1FAE5" stroke-width="3"/><circle cx="64" cy="64" r="7" fill="#F8FAFC"/></svg>';
+
+const PAGE_CSS = `
+:root,[data-theme="dark"]{
+  color-scheme:dark;
+  --bg0:#0b1120;--bg1:#0f172a;--card:#111827;--thead:#1e293b;--border:#1e293b;--border-strong:#334155;
+  --text:#f8fafc;--text-2:#e2e8f0;--text-3:#cbd5e1;--muted:#94a3b8;--subtle:#64748b;
+  --ok-fg:#34d399;--ok-txt:#a7f3d0;--ok-bg:#064e3b;--ok-bd:#10b981;
+  --warn-fg:#fbbf24;--warn-txt:#fde68a;--warn-bg:#451a03;--warn-bd:#f59e0b;
+  --sky-fg:#38bdf8;--sky-txt:#7dd3fc;--sky-bg:#0c4a6e;--sky-bd:#38bdf8;
+  --arch-txt:#bfdbfe;--arch-bg:#172554;--arch-bd:#60a5fa;
+  --mail-txt:#ddd6fe;--mail-bg:#2e1065;--mail-bd:#a78bfa;
+  --hover:rgba(30,41,59,.45);--shadow:0 16px 36px rgba(2,6,23,.48);
+}
+[data-theme="light"]{
+  color-scheme:light;
+  --bg0:#f1f5f9;--bg1:#f8fafc;--card:#ffffff;--thead:#f1f5f9;--border:#e2e8f0;--border-strong:#cbd5e1;
+  --text:#0f172a;--text-2:#1e293b;--text-3:#334155;--muted:#475569;--subtle:#64748b;
+  --ok-fg:#059669;--ok-txt:#065f46;--ok-bg:#ecfdf5;--ok-bd:#10b981;
+  --warn-fg:#b45309;--warn-txt:#92400e;--warn-bg:#fffbeb;--warn-bd:#f59e0b;
+  --sky-fg:#0284c7;--sky-txt:#075985;--sky-bg:#e0f2fe;--sky-bd:#38bdf8;
+  --arch-txt:#1e40af;--arch-bg:#eff6ff;--arch-bd:#60a5fa;
+  --mail-txt:#5b21b6;--mail-bg:#f5f3ff;--mail-bd:#a78bfa;
+  --hover:rgba(241,245,249,.8);--shadow:0 8px 24px rgba(15,23,42,.06);
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;min-height:100%}
+body{
+  font:13.5px/1.45 "Segoe UI",system-ui,-apple-system,sans-serif;
+  background:radial-gradient(1200px 560px at 10% -10%,color-mix(in srgb,var(--sky-fg) 9%,transparent),transparent 60%),linear-gradient(180deg,var(--bg0),var(--bg1));
+  color:var(--text-2);
+  padding:24px 20px 44px;
+}
+.shell{max-width:1240px;margin:0 auto}
+header{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;margin-bottom:18px}
+.brand{display:flex;align-items:center;gap:12px}
+.brand svg{flex:0 0 auto;border-radius:8px;box-shadow:var(--shadow)}
+h1{margin:0;font-size:23px;font-weight:700;letter-spacing:-.02em;color:var(--text)}
+.subtitle{margin:2px 0 0;font-size:12px;color:var(--muted)}
+.badges{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.badge{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;font-weight:600;padding:5px 11px;border-radius:999px;border:1px solid var(--border-strong);background:var(--card);color:var(--text-3);white-space:nowrap}
+.badge-zero{background:var(--ok-bg);border-color:color-mix(in srgb,var(--ok-bd) 70%,transparent);color:var(--ok-txt)}
+.badge-live{background:var(--ok-bg);border-color:var(--ok-bd);color:var(--ok-txt)}
+.btn{cursor:pointer;font:inherit;font-size:11.5px;font-weight:600;padding:5px 11px;border-radius:999px;border:1px solid var(--border-strong);background:var(--card);color:var(--text-2);transition:border-color .15s}
+.btn:hover{border-color:var(--sky-fg)}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--subtle)}
+.dot.ok{background:var(--ok-fg);box-shadow:0 0 0 3px color-mix(in srgb,var(--ok-fg) 24%,transparent)}
+.dot.warn{background:var(--warn-fg)}
+h2{margin:22px 0 8px;font-size:14.5px;font-weight:700;color:var(--text);letter-spacing:-.01em;display:flex;align-items:center;gap:8px}
+h2 .hint{font-weight:500;font-size:11.5px;color:var(--subtle)}
+.card{background:var(--card);border:1px solid var(--border);border-radius:12px;overflow:hidden;box-shadow:var(--shadow)}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%}
+thead th{
+  background:var(--thead);color:var(--muted);
+  font-size:10.5px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;
+  text-align:left;padding:9px 14px;border-bottom:1px solid var(--border);white-space:nowrap;
+}
+tbody td{padding:10px 14px;vertical-align:top;border-bottom:1px solid var(--border);color:var(--text-2)}
+tbody tr:last-child td{border-bottom:none}
+tbody tr:hover{background:var(--hover)}
+.strong,td b{color:var(--text);font-weight:600}
+.working{color:var(--ok-fg);font-weight:600}
+.quiet{color:var(--warn-fg);font-weight:600}
+.done{color:var(--text-3);font-weight:500}
+.muted{color:var(--subtle)}
+.accent{color:var(--sky-fg)}
+.nowrap{white-space:nowrap}
+.mono{font-family:Consolas,"JetBrains Mono",ui-monospace,monospace;font-size:11.5px}
+.pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:10.5px;font-weight:600;margin-right:4px;white-space:nowrap;border:1px solid transparent}
+.pill-active{background:var(--ok-bg);border-color:color-mix(in srgb,var(--ok-bd) 70%,transparent);color:var(--ok-txt)}
+.pill-paused{background:var(--warn-bg);border-color:color-mix(in srgb,var(--warn-bd) 70%,transparent);color:var(--warn-txt)}
+.pill-arch{background:var(--arch-bg);border-color:color-mix(in srgb,var(--arch-bd) 70%,transparent);color:var(--arch-txt)}
+.pill-handoff{background:var(--sky-bg);border-color:color-mix(in srgb,var(--sky-bd) 70%,transparent);color:var(--sky-txt)}
+.pill-mail{background:var(--mail-bg);border-color:color-mix(in srgb,var(--mail-bd) 70%,transparent);color:var(--mail-txt)}
+a.tlink{color:var(--sky-fg);font-weight:600;text-decoration:none}
+a.tlink:hover{text-decoration:underline}
+small{display:block;font-size:10.5px;font-weight:400;color:var(--subtle);margin-top:2px}
+#idle-line{margin:10px 4px 0;font-size:12px;color:var(--subtle)}
+.grid-2{display:grid;grid-template-columns:1fr 1.25fr;gap:16px;margin-top:4px}
+@media(max-width:960px){.grid-2{grid-template-columns:1fr}body{padding:16px 12px 32px}}
+`;
+
+const msgPillClass = (m) => (m.channel === 'mail' ? 'pill-mail' : (m.kind === 'contract' || m.kind === 'ack') ? 'pill-active' : 'pill-handoff');
+
 export function page(rows, now, extra = {}) {
   const multiNode = new Set(rows.map((r) => r.nodeId).filter(Boolean)).size > 1;
   const claims = extra.claims ?? [];
@@ -287,25 +385,39 @@ export function page(rows, now, extra = {}) {
   const nodes = extra.nodes ?? [];
   const hasExtended = Boolean(extra.live || extra.claims || extra.messages || extra.targets || extra.nodes);
   const metaRefresh = extra.live ? '' : '<meta http-equiv="refresh" content="5">';
-  return `<!doctype html><html lang="en"><meta charset="utf-8">${metaRefresh}<title>Agents · agent-coop</title>
-<style>:root{color-scheme:light dark}body{font:14px/1.5 "Segoe UI",system-ui,sans-serif;margin:24px auto;max-width:1280px;padding:0 16px}header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}h1{margin:0;font-size:24px}h2{margin:28px 0 10px;font-size:16px}.badge{display:inline-flex;align-items:center;gap:6px;font-size:12px;padding:4px 10px;border-radius:999px;border:1px solid color-mix(in srgb,currentColor 20%,transparent)}.dot{width:8px;height:8px;border-radius:50%;background:#888}.dot.ok{background:#12a16b}.dot.warn{background:#c97b18}table{border-collapse:collapse;width:100%}td,th{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid color-mix(in srgb,currentColor 16%,transparent)}.working{color:light-dark(#05704f,#7fe0b8);font-weight:600}.quiet{color:light-dark(#8a5200,#ffcf87);font-weight:600}.muted{opacity:.65}.mono{font-family:ui-monospace,Consolas,monospace;white-space:nowrap;font-size:12px}.pill{display:inline-block;padding:1px 7px;border-radius:999px;font-size:11px;margin-right:4px;border:1px solid color-mix(in srgb,currentColor 22%,transparent)}.pill-active{color:light-dark(#05704f,#7fe0b8)}.pill-paused{color:light-dark(#8a5200,#ffcf87)}.pill-arch{color:light-dark(#1d4ed8,#93c5fd)}.pill-mail{color:light-dark(#6d28d9,#c4b5fd)}small{opacity:.7;display:block}</style>
-<header><h1>Agents</h1><span class="badge"><span id="live-dot" class="dot"></span><span id="live-label">${extra.live ? 'Connecting…' : 'Static (5s refresh)'}</span></span></header>
-<p id="updated">Updated ${esc(new Date(now).toLocaleString('en-GB'))}. Estimates are each agent's own.</p>
-<table><thead><tr><th>Agent</th><th>State</th><th>Done in the last 5 minutes</th><th>Doing now</th><th>Still needs</th></tr></thead>
-<tbody id="agents-body">${shown(rows).map((r) => `<tr><td><b>${esc(r.agent)}</b>${multiNode && r.nodeId ? `<small>${esc(r.nodeId)}</small>` : ''}</td><td class="${r.state}">${r.state}<small>seen ${esc(r.lastSeen)} ago</small></td><td>${r.done.map(esc).join('<br>') || '—'}</td><td>${esc(r.doing ?? '—')}${r.heavy ? `<small>heavy slot for ${esc(r.heavy)}</small>` : ''}</td><td>${esc(r.left)}</td></tr>`).join('\n')}</tbody>
-</table><p id="idle-line">${idle(rows) ? `Idle: ${esc(idle(rows))}.` : ''}</p>${hasExtended ? `
-<h2>Recent messages (handoffs &amp; mail)</h2>
-<table><thead><tr><th>Time</th><th>Type</th><th>From → To</th><th>ID / Topic</th><th>Summary</th></tr></thead>
-<tbody id="messages-body">${messages.length ? messages.map((m) => `<tr><td class="mono">${esc(fmtTime(m.at))}</td><td><span class="pill pill-${esc(m.channel)}">${esc(`${m.channel}:${m.kind}`)}</span></td><td>${esc(`${m.from} → ${m.to}`)}</td><td>${esc(m.id)}${m.topic ? `<small>${esc(m.topic)}</small>` : ''}</td><td>${esc(m.text || '—')}${m.sha ? `<small>${esc(m.sha)}</small>` : ''}</td></tr>`).join('\n') : '<tr><td colspan="5" class="muted">No recent messages.</td></tr>'}</tbody></table>
-<h2>Active claims</h2>
-<table><thead><tr><th>Agent</th><th>Branch</th><th>Files</th><th>Expires</th></tr></thead>
-<tbody id="claims-body">${claims.length ? claims.map((c) => `<tr><td>${esc(c.agent)}</td><td>${esc(c.branch || '—')}</td><td>${esc(c.files)}</td><td>${esc(fmtTime(c.expiresAt))}</td></tr>`).join('\n') : '<tr><td colspan="4" class="muted">No active claims.</td></tr>'}</tbody></table>
-<h2>Connected nodes (local &amp; remote)</h2>
-<table><thead><tr><th>Node</th><th>Mode</th><th>Platform</th><th>Heavy slot</th><th>Agents</th><th>Heartbeat</th></tr></thead>
-<tbody id="nodes-body">${nodes.length ? nodes.map((n) => `<tr><td>${esc(n.nodeId)}</td><td><span class="pill ${n.scope === 'local' ? 'pill-active' : 'pill-arch'}">${esc(n.scope)}</span></td><td>${esc(n.arch ? `${n.platform}/${n.arch}` : n.platform)}</td><td>${n.heavyBusy ? 'busy' : 'free'}</td><td>${esc(n.agentsCount)}</td><td><span class="pill ${n.online ? 'pill-active' : 'pill-paused'}">${n.online ? 'online' : 'stale'}</span> ${esc(n.lastSeen)} ago</td></tr>`).join('\n') : '<tr><td colspan="6" class="muted">No node heartbeats yet (run coop sync to populate nodes/).</td></tr>'}</tbody></table>
-<h2>Wake targets</h2>
-<table><thead><tr><th>Target</th><th>Via</th><th>Agents</th><th>Status</th></tr></thead>
-<tbody id="targets-body">${targets.length ? targets.map((t) => `<tr><td>${t.link ? `<a href="${esc(t.link)}" rel="noopener noreferrer" target="_blank">${esc(t.title || t.name)}</a>` : esc(t.title || t.name)}${t.threadId ? `<small class="mono">${esc(t.threadId)}</small>` : ''}${t.note ? `<small>${esc(t.note)}</small>` : ''}</td><td>${esc(t.via)}</td><td>${esc(t.agents.join(', '))}</td><td><span class="pill ${t.paused ? 'pill-paused' : 'pill-active'}">${t.paused ? 'paused' : 'active'}</span>${t.architect ? '<span class="pill pill-arch">architect</span>' : ''}</td></tr>`).join('\n') : '<tr><td colspan="4" class="muted">No targets configured in wake.json.</td></tr>'}</tbody></table>` : ''}${extra.live ? LIVE_CLIENT_SCRIPT : ''}</html>`;
+  const agentsRows = shown(rows).length
+    ? shown(rows).map((r) => `<tr><td><b>${esc(r.agent)}</b>${multiNode && r.nodeId ? `<small class="mono">${esc(r.nodeId)}</small>` : ''}</td><td class="${r.state} nowrap">${r.state}<small>seen ${esc(r.lastSeen)} ago</small></td><td${r.done.length ? '' : ' class="muted"'}>${r.done.map(esc).join('<br>') || '—'}</td><td>${r.doing ? esc(r.doing) : '<span class="muted">—</span>'}${r.heavy ? `<small class="accent">heavy slot for ${esc(r.heavy)}</small>` : ''}</td><td class="nowrap">${esc(r.left)}</td></tr>`).join('\n')
+    : '<tr><td colspan="5" class="muted">No active agents right now.</td></tr>';
+  return `<!doctype html><html lang="en" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">${metaRefresh}<title>Agents · agent-coop</title><style>${PAGE_CSS}</style></head>
+<body><main class="shell">
+<header>
+  <div class="brand">${LOGO_SVG}<div><h1>Agents</h1><p id="updated" class="subtitle">Updated ${esc(new Date(now).toLocaleTimeString('en-GB'))} · Estimates are each agent's own</p></div></div>
+  <div class="badges">
+    <span class="badge badge-zero">0 LLM tokens · read-only</span>
+    <span class="badge${extra.live ? ' badge-live' : ''}"><span id="live-dot" class="dot"></span><span id="live-label">${extra.live ? 'Connecting…' : 'Static (5s refresh)'}</span></span>
+    <button id="theme-toggle" class="btn" type="button" aria-label="Toggle color theme">☀ Light</button>
+  </div>
+</header>
+<div class="card"><div class="scroll"><table><thead><tr><th>Agent</th><th>State</th><th>Done (last 5 min)</th><th>Doing now</th><th>Still needs</th></tr></thead>
+<tbody id="agents-body">${agentsRows}</tbody></table></div></div>
+<p id="idle-line">${idle(rows) ? `Idle: ${esc(idle(rows))}.` : ''}</p>${hasExtended ? `
+<h2>Recent messages <span class="hint">handoffs &amp; mail</span></h2>
+<div class="card"><div class="scroll"><table><thead><tr><th>Time</th><th>Type</th><th>From → To</th><th>ID / Topic</th><th>Summary</th></tr></thead>
+<tbody id="messages-body">${messages.length ? messages.map((m) => `<tr><td class="mono muted">${esc(fmtTime(m.at))}</td><td class="nowrap"><span class="pill ${msgPillClass(m)}">${esc(`${m.channel}:${m.kind}`)}</span></td><td class="nowrap">${esc(`${m.from} → ${m.to}`)}</td><td class="mono">${esc(m.id)}${m.topic ? `<small>${esc(m.topic)}</small>` : ''}</td><td>${esc(m.text || '—')}${m.sha ? `<small class="mono">${esc(m.sha)}</small>` : ''}</td></tr>`).join('\n') : '<tr><td colspan="5" class="muted">No recent messages.</td></tr>'}</tbody></table></div></div>
+<div class="grid-2">
+  <section><h2>Active claims</h2>
+    <div class="card"><div class="scroll"><table><thead><tr><th>Agent</th><th>Branch</th><th>Files</th><th>Expires</th></tr></thead>
+    <tbody id="claims-body">${claims.length ? claims.map((c) => `<tr><td class="strong">${esc(c.agent)}</td><td class="mono accent">${esc(c.branch || '—')}</td><td class="mono">${esc(c.files)}</td><td class="mono muted">${esc(fmtTime(c.expiresAt))}</td></tr>`).join('\n') : '<tr><td colspan="4" class="muted">No active claims.</td></tr>'}</tbody></table></div></div>
+  </section>
+  <section><h2>Connected nodes (local &amp; remote)</h2>
+    <div class="card"><div class="scroll"><table><thead><tr><th>Node</th><th>Mode</th><th>Platform</th><th>Heavy</th><th>Agents</th><th>Heartbeat</th></tr></thead>
+    <tbody id="nodes-body">${nodes.length ? nodes.map((n) => `<tr><td class="strong">${esc(n.nodeId)}</td><td class="nowrap"><span class="pill ${n.scope === 'local' ? 'pill-active' : 'pill-arch'}">${esc(n.scope)}</span></td><td class="mono muted">${esc(n.arch ? `${n.platform}/${n.arch}` : n.platform)}</td><td class="${n.heavyBusy ? 'accent' : 'muted'}">${n.heavyBusy ? 'busy' : 'free'}</td><td class="mono">${esc(n.agentsCount)}</td><td class="nowrap"><span class="pill ${n.online ? 'pill-active' : 'pill-paused'}">${n.online ? 'online' : 'stale'}</span> ${esc(n.lastSeen)} ago</td></tr>`).join('\n') : '<tr><td colspan="6" class="muted">No node heartbeats yet (run coop sync to populate nodes/).</td></tr>'}</tbody></table></div></div>
+  </section>
+</div>
+<h2>Wake targets <span class="hint">sanitized · safe links</span></h2>
+<div class="card"><div class="scroll"><table><thead><tr><th>Thread (title + ID)</th><th>Via</th><th>Agents</th><th>Status</th></tr></thead>
+<tbody id="targets-body">${targets.length ? targets.map((t) => `<tr><td>${t.link ? `<a class="tlink" href="${esc(t.link)}" rel="noopener noreferrer" target="_blank">${esc(t.title || t.name)}</a>` : `<span class="strong">${esc(t.title || t.name)}</span>`}${t.threadId ? `<small class="mono">${esc(t.threadId)}</small>` : ''}${t.note ? `<small>${esc(t.note)}</small>` : ''}</td><td class="muted">${esc(t.via)}</td><td class="muted">${esc(t.agents.join(', '))}</td><td class="nowrap"><span class="pill ${t.paused ? 'pill-paused' : 'pill-active'}">${t.paused ? 'paused' : 'active'}</span>${t.architect ? '<span class="pill pill-arch">architect</span>' : ''}</td></tr>`).join('\n') : '<tr><td colspan="4" class="muted">No targets configured in wake.json.</td></tr>'}</tbody></table></div></div>` : ''}
+</main>${LIVE_CLIENT_SCRIPT}</body></html>`;
 }
 
 const git = (args, cwd) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
