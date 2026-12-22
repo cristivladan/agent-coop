@@ -1274,6 +1274,8 @@ function cmdInit(flags) {
     `Initialized agent-coop state at: ${result.stateDir}`,
     `  maxHeavySlots: ${result.config.maxHeavySlots}, lockTtlSec: ${result.config.lockTtlSec}, maxDebateRounds: ${result.config.maxDebateRounds}`,
     `  decisions.md:  ${result.decisionsMd}`,
+    `  Live status:   node "${path.join(path.dirname(fileURLToPath(import.meta.url)), "coop-status.mjs")}" serve --watch --port 4317  (0 tokens, pin http://127.0.0.1:4317/)`,
+    `  Pin threads:   Antigravity can auto-pin via --pin-antigravity; Claude & Codex require 1 manual pin click in their UI.`,
   ]);
 }
 
