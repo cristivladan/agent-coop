@@ -231,6 +231,15 @@ const LIVE_CLIENT_SCRIPT = `<script>
     root.dataset.theme=next;try{localStorage.setItem('agent-coop-theme',next);}catch(_){}
     syncThemeBtn();
   });}
+  var savedSec={};try{savedSec=JSON.parse(localStorage.getItem('agent-coop-sections')||'{}')||{};}catch(_){}
+  document.querySelectorAll('details[data-section]').forEach(function(d){
+    var k=d.getAttribute('data-section');
+    if(Object.prototype.hasOwnProperty.call(savedSec,k))d.open=Boolean(savedSec[k]);
+    d.addEventListener('toggle',function(){
+      savedSec[k]=d.open;try{localStorage.setItem('agent-coop-sections',JSON.stringify(savedSec));}catch(_){}
+    });
+  });
+  var setCount=function(id,n){var e=document.getElementById(id);if(e)e.textContent=String(n);};
   if(location.protocol!=='http:'&&location.protocol!=='https:')return;
   var dot=document.getElementById('live-dot'),lbl=document.getElementById('live-label');
   var el=function(t,c,txt){var n=document.createElement(t);if(c)n.className=c;if(txt!==undefined)n.textContent=txt;return n;};
@@ -253,18 +262,19 @@ const LIVE_CLIENT_SCRIPT = `<script>
       tr.append(tdA,tdS,tdD,tdN,tdL);ab.appendChild(tr);
     });
     if(!rows.length){var tr0=el('tr'),td0=el('td','muted','No active agents right now.');td0.colSpan=5;tr0.appendChild(td0);ab.appendChild(tr0);}
+    setCount('count-agents',rows.length);
     var idleNames=(s.agents||[]).filter(function(r){return r.state==='idle';}).map(function(r){return r.agent;}).join(', ');
     var il=document.getElementById('idle-line');if(il)il.textContent=idleNames?'Idle: '+idleNames+'.':'';
     var cb=document.getElementById('claims-body');if(cb){clear(cb);(s.claims||[]).forEach(function(c){
       var tr=el('tr');tr.append(el('td','strong',c.agent),el('td','mono accent',c.branch||'—'),el('td','mono',String(c.files||0)),el('td','mono muted',fmt(c.expiresAt)));cb.appendChild(tr);
-    });if(!(s.claims||[]).length){var trc=el('tr'),tdc=el('td','muted','No active claims.');tdc.colSpan=4;trc.appendChild(tdc);cb.appendChild(trc);}}
+    });if(!(s.claims||[]).length){var trc=el('tr'),tdc=el('td','muted','No active claims.');tdc.colSpan=4;trc.appendChild(tdc);cb.appendChild(trc);}setCount('count-claims',(s.claims||[]).length);}
     var mb=document.getElementById('messages-body');if(mb){clear(mb);(s.messages||[]).forEach(function(m){
       var tr=el('tr'),tdK=el('td','nowrap');tdK.appendChild(el('span',pillClass(m),m.channel+':'+m.kind));
       var tdR=el('td','nowrap',m.from+' → '+m.to);
       var tdI=el('td','mono',m.id);if(m.topic)tdI.appendChild(el('small','',m.topic));
       var tdT=el('td','',m.text||'—');if(m.sha)tdT.appendChild(el('small','mono',m.sha));
       tr.append(el('td','mono muted',fmt(m.at)),tdK,tdR,tdI,tdT);mb.appendChild(tr);
-    });if(!(s.messages||[]).length){var trm=el('tr'),tdm=el('td','muted','No recent messages.');tdm.colSpan=5;trm.appendChild(tdm);mb.appendChild(trm);}}
+    });if(!(s.messages||[]).length){var trm=el('tr'),tdm=el('td','muted','No recent messages.');tdm.colSpan=5;trm.appendChild(tdm);mb.appendChild(trm);}setCount('count-messages',(s.messages||[]).length);}
     var nb=document.getElementById('nodes-body');if(nb){clear(nb);(s.nodes||[]).forEach(function(n){
       var tr=el('tr'),tdM=el('td','nowrap'),tdH=el('td','nowrap');
       tdM.appendChild(el('span','pill '+(n.scope==='local'?'pill-active':'pill-arch'),n.scope));
@@ -272,7 +282,7 @@ const LIVE_CLIENT_SCRIPT = `<script>
       tdH.appendChild(document.createTextNode(' '+n.lastSeen+' ago'));
       tr.append(el('td','strong',n.nodeId),tdM,el('td','mono muted',n.arch?n.platform+'/'+n.arch:n.platform),el('td',n.heavyBusy?'accent':'muted',n.heavyBusy?'busy':'free'),el('td','mono',String(n.agentsCount||0)),tdH);
       nb.appendChild(tr);
-    });if(!(s.nodes||[]).length){var trn=el('tr'),tdn=el('td','muted','No node heartbeats yet (run coop sync to populate nodes/).');tdn.colSpan=6;trn.appendChild(tdn);nb.appendChild(trn);}}
+    });if(!(s.nodes||[]).length){var trn=el('tr'),tdn=el('td','muted','No node heartbeats yet (run coop sync to populate nodes/).');tdn.colSpan=6;trn.appendChild(tdn);nb.appendChild(trn);}setCount('count-nodes',(s.nodes||[]).length);}
     var tb=document.getElementById('targets-body');if(tb){clear(tb);(s.targets||[]).forEach(function(t){
       var tr=el('tr'),tdSt=el('td','nowrap');tdSt.appendChild(el('span','pill '+(t.paused?'pill-paused':'pill-active'),t.paused?'paused':'active'));
       if(t.architect)tdSt.appendChild(el('span','pill pill-arch','architect'));
@@ -280,7 +290,7 @@ const LIVE_CLIENT_SCRIPT = `<script>
       if(t.threadId)tdN.appendChild(el('small','mono',t.threadId));
       if(t.note)tdN.appendChild(el('small','',t.note));
       tr.append(tdN,el('td','muted',t.via),el('td','muted',t.agents.join(', ')),tdSt);tb.appendChild(tr);
-    });if(!(s.targets||[]).length){var trt=el('tr'),tdt=el('td','muted','No targets configured in wake.json.');tdt.colSpan=4;trt.appendChild(tdt);tb.appendChild(trt);}}
+    });if(!(s.targets||[]).length){var trt=el('tr'),tdt=el('td','muted','No targets configured in wake.json.');tdt.colSpan=4;trt.appendChild(tdt);tb.appendChild(trt);}setCount('count-targets',(s.targets||[]).length);}
   }
   function connect(){
     var es=new EventSource('/events');
@@ -342,6 +352,16 @@ h1{margin:0;font-size:23px;font-weight:700;letter-spacing:-.02em;color:var(--tex
 .dot.warn{background:var(--warn-fg)}
 h2{margin:22px 0 8px;font-size:14.5px;font-weight:700;color:var(--text);letter-spacing:-.01em;display:flex;align-items:center;gap:8px}
 h2 .hint{font-weight:500;font-size:11.5px;color:var(--subtle)}
+details.sec{margin-top:18px}
+details.sec:first-of-type{margin-top:0}
+details.sec>summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:8px;padding:4px 2px 8px;font-size:14.5px;font-weight:700;color:var(--text);letter-spacing:-.01em;user-select:none}
+details.sec>summary::-webkit-details-marker{display:none}
+details.sec>summary:hover{color:var(--sky-fg)}
+.chev{display:inline-block;width:12px;color:var(--subtle);font-size:11px;transition:transform .16s ease}
+details.sec[open]>summary .chev{transform:rotate(90deg)}
+.count{font-size:11px;font-weight:600;padding:1px 7px;border-radius:999px;background:var(--thead);color:var(--muted);border:1px solid var(--border-strong);font-family:Consolas,ui-monospace,monospace}
+summary .hint{font-weight:500;font-size:11.5px;color:var(--subtle)}
+.grid-2 details.sec{margin-top:18px}
 .card{background:var(--card);border:1px solid var(--border);border-radius:12px;overflow:hidden;box-shadow:var(--shadow)}
 .scroll{overflow-x:auto}
 table{border-collapse:collapse;width:100%}
@@ -398,25 +418,34 @@ export function page(rows, now, extra = {}) {
     <button id="theme-toggle" class="btn" type="button" aria-label="Toggle color theme">☀ Light</button>
   </div>
 </header>
-<div class="card"><div class="scroll"><table><thead><tr><th>Agent</th><th>State</th><th>Done (last 5 min)</th><th>Doing now</th><th>Still needs</th></tr></thead>
-<tbody id="agents-body">${agentsRows}</tbody></table></div></div>
-<p id="idle-line">${idle(rows) ? `Idle: ${esc(idle(rows))}.` : ''}</p>${hasExtended ? `
-<h2>Recent messages <span class="hint">handoffs &amp; mail</span></h2>
-<div class="card"><div class="scroll"><table><thead><tr><th>Time</th><th>Type</th><th>From → To</th><th>ID / Topic</th><th>Summary</th></tr></thead>
-<tbody id="messages-body">${messages.length ? messages.map((m) => `<tr><td class="mono muted">${esc(fmtTime(m.at))}</td><td class="nowrap"><span class="pill ${msgPillClass(m)}">${esc(`${m.channel}:${m.kind}`)}</span></td><td class="nowrap">${esc(`${m.from} → ${m.to}`)}</td><td class="mono">${esc(m.id)}${m.topic ? `<small>${esc(m.topic)}</small>` : ''}</td><td>${esc(m.text || '—')}${m.sha ? `<small class="mono">${esc(m.sha)}</small>` : ''}</td></tr>`).join('\n') : '<tr><td colspan="5" class="muted">No recent messages.</td></tr>'}</tbody></table></div></div>
+<details class="sec" data-section="agents" open>
+  <summary><span class="chev">▸</span>Agents <span id="count-agents" class="count">${shown(rows).length}</span></summary>
+  <div class="card"><div class="scroll"><table><thead><tr><th>Agent</th><th>State</th><th>Done (last 5 min)</th><th>Doing now</th><th>Still needs</th></tr></thead>
+  <tbody id="agents-body">${agentsRows}</tbody></table></div></div>
+  <p id="idle-line">${idle(rows) ? `Idle: ${esc(idle(rows))}.` : ''}</p>
+</details>${hasExtended ? `
+<details class="sec" data-section="messages" open>
+  <summary><span class="chev">▸</span>Recent messages <span class="hint">handoffs &amp; mail</span> <span id="count-messages" class="count">${messages.length}</span></summary>
+  <div class="card"><div class="scroll"><table><thead><tr><th>Time</th><th>Type</th><th>From → To</th><th>ID / Topic</th><th>Summary</th></tr></thead>
+  <tbody id="messages-body">${messages.length ? messages.map((m) => `<tr><td class="mono muted">${esc(fmtTime(m.at))}</td><td class="nowrap"><span class="pill ${msgPillClass(m)}">${esc(`${m.channel}:${m.kind}`)}</span></td><td class="nowrap">${esc(`${m.from} → ${m.to}`)}</td><td class="mono">${esc(m.id)}${m.topic ? `<small>${esc(m.topic)}</small>` : ''}</td><td>${esc(m.text || '—')}${m.sha ? `<small class="mono">${esc(m.sha)}</small>` : ''}</td></tr>`).join('\n') : '<tr><td colspan="5" class="muted">No recent messages.</td></tr>'}</tbody></table></div></div>
+</details>
 <div class="grid-2">
-  <section><h2>Active claims</h2>
+  <details class="sec" data-section="claims" open>
+    <summary><span class="chev">▸</span>Active claims <span id="count-claims" class="count">${claims.length}</span></summary>
     <div class="card"><div class="scroll"><table><thead><tr><th>Agent</th><th>Branch</th><th>Files</th><th>Expires</th></tr></thead>
     <tbody id="claims-body">${claims.length ? claims.map((c) => `<tr><td class="strong">${esc(c.agent)}</td><td class="mono accent">${esc(c.branch || '—')}</td><td class="mono">${esc(c.files)}</td><td class="mono muted">${esc(fmtTime(c.expiresAt))}</td></tr>`).join('\n') : '<tr><td colspan="4" class="muted">No active claims.</td></tr>'}</tbody></table></div></div>
-  </section>
-  <section><h2>Connected nodes (local &amp; remote)</h2>
+  </details>
+  <details class="sec" data-section="nodes" open>
+    <summary><span class="chev">▸</span>Connected nodes (local &amp; remote) <span id="count-nodes" class="count">${nodes.length}</span></summary>
     <div class="card"><div class="scroll"><table><thead><tr><th>Node</th><th>Mode</th><th>Platform</th><th>Heavy</th><th>Agents</th><th>Heartbeat</th></tr></thead>
     <tbody id="nodes-body">${nodes.length ? nodes.map((n) => `<tr><td class="strong">${esc(n.nodeId)}</td><td class="nowrap"><span class="pill ${n.scope === 'local' ? 'pill-active' : 'pill-arch'}">${esc(n.scope)}</span></td><td class="mono muted">${esc(n.arch ? `${n.platform}/${n.arch}` : n.platform)}</td><td class="${n.heavyBusy ? 'accent' : 'muted'}">${n.heavyBusy ? 'busy' : 'free'}</td><td class="mono">${esc(n.agentsCount)}</td><td class="nowrap"><span class="pill ${n.online ? 'pill-active' : 'pill-paused'}">${n.online ? 'online' : 'stale'}</span> ${esc(n.lastSeen)} ago</td></tr>`).join('\n') : '<tr><td colspan="6" class="muted">No node heartbeats yet (run coop sync to populate nodes/).</td></tr>'}</tbody></table></div></div>
-  </section>
+  </details>
 </div>
-<h2>Wake targets <span class="hint">sanitized · safe links</span></h2>
-<div class="card"><div class="scroll"><table><thead><tr><th>Thread (title + ID)</th><th>Via</th><th>Agents</th><th>Status</th></tr></thead>
-<tbody id="targets-body">${targets.length ? targets.map((t) => `<tr><td>${t.link ? `<a class="tlink" href="${esc(t.link)}" rel="noopener noreferrer" target="_blank">${esc(t.title || t.name)}</a>` : `<span class="strong">${esc(t.title || t.name)}</span>`}${t.threadId ? `<small class="mono">${esc(t.threadId)}</small>` : ''}${t.note ? `<small>${esc(t.note)}</small>` : ''}</td><td class="muted">${esc(t.via)}</td><td class="muted">${esc(t.agents.join(', '))}</td><td class="nowrap"><span class="pill ${t.paused ? 'pill-paused' : 'pill-active'}">${t.paused ? 'paused' : 'active'}</span>${t.architect ? '<span class="pill pill-arch">architect</span>' : ''}</td></tr>`).join('\n') : '<tr><td colspan="4" class="muted">No targets configured in wake.json.</td></tr>'}</tbody></table></div></div>` : ''}
+<details class="sec" data-section="targets" open>
+  <summary><span class="chev">▸</span>Wake targets <span class="hint">sanitized · safe links</span> <span id="count-targets" class="count">${targets.length}</span></summary>
+  <div class="card"><div class="scroll"><table><thead><tr><th>Thread (title + ID)</th><th>Via</th><th>Agents</th><th>Status</th></tr></thead>
+  <tbody id="targets-body">${targets.length ? targets.map((t) => `<tr><td>${t.link ? `<a class="tlink" href="${esc(t.link)}" rel="noopener noreferrer" target="_blank">${esc(t.title || t.name)}</a>` : `<span class="strong">${esc(t.title || t.name)}</span>`}${t.threadId ? `<small class="mono">${esc(t.threadId)}</small>` : ''}${t.note ? `<small>${esc(t.note)}</small>` : ''}</td><td class="muted">${esc(t.via)}</td><td class="muted">${esc(t.agents.join(', '))}</td><td class="nowrap"><span class="pill ${t.paused ? 'pill-paused' : 'pill-active'}">${t.paused ? 'paused' : 'active'}</span>${t.architect ? '<span class="pill pill-arch">architect</span>' : ''}</td></tr>`).join('\n') : '<tr><td colspan="4" class="muted">No targets configured in wake.json.</td></tr>'}</tbody></table></div></div>
+</details>` : ''}
 </main>${LIVE_CLIENT_SCRIPT}</body></html>`;
 }
 
