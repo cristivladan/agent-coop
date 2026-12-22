@@ -202,6 +202,10 @@ test('summarizeNodes marks local vs remote heartbeats and renders them in STATUS
   assert.match(md, /\| old-vm \| remote \| linux\/x64 \| free \| 0 \| stale/);
 
   const html = page([], now, { nodes, live: true });
+  assert.match(html, /data-theme="dark"/);
+  assert.match(html, /id="theme-toggle"/);
+  assert.match(html, /badge-zero/);
+  assert.match(html, /grid-2/);
   assert.match(html, /Connected nodes \(local &amp; remote\)/);
   assert.match(html, /pill-active">local</);
   assert.match(html, /pill-arch">remote</);
