@@ -20,7 +20,7 @@ export async function codexPath(config = {}) {
     '-NoProfile',
     '-Command',
     '(Get-AppxPackage OpenAI.Codex | Sort-Object Version -Descending | Select-Object -First 1).InstallLocation',
-  ]);
+  ], { windowsHide: true, timeout: 15000 });
   const bin = join(stdout.trim(), 'app', 'resources', 'codex.exe');
   return stdout.trim() && existsSync(bin) ? bin : 'codex';
 }
@@ -114,14 +114,20 @@ async function postLoopbackJson(url, payload, { token, timeoutMs = 15_000, fetch
  * Deliver a wake-up text to a configured local agent target.
  * Accepts optional `env` and `fetchImpl` overrides for deterministic unit testing.
  */
-export async function deliver(target, text, config = {}, { env = process.env, fetchImpl = fetch } = {}) {
+export async function deliver(target, text, config = {}, { env = process.env, fetchImpl = fetch, runImpl = run } = {}) {
   if (!canDeliver(target, env)) {
     throw new Error(`Target "${target?.name ?? target?.via ?? 'unknown'}" is unreachable from this process`);
   }
   const options = { timeout: 60_000, windowsHide: true };
 
   if (target.via === 'codex') {
-    return run(await codexPath(config), ['queue', '--thread', target.thread, '--message', text, '--resume'], options);
+    const { stdout, stderr } = await runImpl(await codexPath(config),
+      ['queue', '--thread', target.thread, '--message', text, '--resume'], options);
+    // CLI queue exits successfully even when its separate resume request failed.
+    const warning = /(?:warn|fail|error|unable|could not|cannot|couldn't).*resum|resum.*(?:warn|fail|error|unable|could not|cannot|couldn't)/i;
+    const output = [stdout, stderr].join('\n');
+    const resume = warning.test(output) ? 'failed' : /\bresumed\b/i.test(output) ? 'resumed' : 'requested';
+    return { queued: true, resume };
   }
 
   if (target.via === 'antigravity') {

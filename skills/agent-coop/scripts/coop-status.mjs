@@ -13,6 +13,7 @@ import { pathToFileURL } from 'node:url';
 
 import { getNodeId, sanitizeNodeId } from './coop-sync.mjs';
 import { readBoard } from './coop-wake.mjs';
+import { loadWakeConfig, wakeHealth } from './wake-state.mjs';
 
 const MIN = 60_000;
 /** An agent is listed while it holds something or did something in this time. */
@@ -22,7 +23,7 @@ const NODE_ONLINE_MIN = 5;
 export const DEFAULT_PORT = 4317;
 export const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 const WATCH_IGNORE_RE = /(?:^|[\\/])(?:STATUS\.(?:md|html)|.*\.tmp)$/i;
-const WATCH_ROOT_NAMES = new Set(['handoffs', 'claims', 'locks', 'progress', 'nodes', 'events.jsonl', 'mail.jsonl', 'wake.json', 'sync-state.json']);
+const WATCH_ROOT_NAMES = new Set(['handoffs', 'claims', 'locks', 'progress', 'nodes', 'wake', 'events.jsonl', 'mail.jsonl', 'wake.json', 'sync-state.json']);
 
 const json = (path, fallback = null) => { try { return JSON.parse(readFileSync(path, 'utf8')); } catch { return fallback; } };
 const all = (dir) => { try { return readdirSync(dir).filter((f) => f.endsWith('.json')).map((f) => json(join(dir, f))).filter(Boolean); } catch { return []; } };
@@ -185,13 +186,14 @@ export function markdown(rows, now, extra = {}) {
     ...shown(rows).map((r) => `| ${[agentCell(r), `${r.state}, seen ${r.lastSeen} ago`, r.done.join('; ') || '—', `${r.doing ?? '—'}${r.heavy ? ` (heavy slot for ${r.heavy})` : ''}`, r.left].map(cell).join(' | ')} |`),
     '', ...(idle(rows) ? [`Idle: ${cell(idle(rows))}.`, ''] : []), rows.length ? 'Estimates are each agent\'s own.' : 'No agent was active in the last three hours.', ''];
   const targets = extra.targets ?? [];
+  if (extra.wakeConfig) out.push(cell(extra.wakeConfig), '');
   if (targets.length) {
     out.push('## Threads', '', '| Thread | Agent IDs | Via | Thread ID | Status |', '|---|---|---|---|---|');
     for (const t of targets) {
       const nameCell = mdLink(t.title || t.name, t.link);
       const idCell = t.threadId ? `\`${t.threadId}\`` : '—';
       const statusCell = `${t.paused ? 'paused' : 'active'}${t.architect ? ' (architect)' : ''}`;
-      out.push(`| ${[nameCell, (t.agents ?? []).join(', ') || '—', t.via, idCell, statusCell].map(cell).join(' | ')} |`);
+      out.push(`| ${[nameCell, (t.agents ?? []).join(', ') || '—', t.via, idCell, [statusCell, t.service, t.delivery, t.receipt].filter(Boolean).join(' · ')].map(cell).join(' | ')} |`);
     }
     out.push('');
   }
@@ -283,9 +285,11 @@ const LIVE_CLIENT_SCRIPT = `<script>
       tr.append(el('td','strong',n.nodeId),tdM,el('td','mono muted',n.arch?n.platform+'/'+n.arch:n.platform),el('td',n.heavyBusy?'accent':'muted',n.heavyBusy?'busy':'free'),el('td','mono',String(n.agentsCount||0)),tdH);
       nb.appendChild(tr);
     });if(!(s.nodes||[]).length){var trn=el('tr'),tdn=el('td','muted','No node heartbeats yet (run coop sync to populate nodes/).');tdn.colSpan=6;trn.appendChild(tdn);nb.appendChild(trn);}setCount('count-nodes',(s.nodes||[]).length);}
+    var config=document.getElementById('wake-config');if(config)config.textContent=s.wakeConfig||'';
     var tb=document.getElementById('targets-body');if(tb){clear(tb);(s.targets||[]).forEach(function(t){
       var tr=el('tr'),tdSt=el('td','nowrap');tdSt.appendChild(el('span','pill '+(t.paused?'pill-paused':'pill-active'),t.paused?'paused':'active'));
       if(t.architect)tdSt.appendChild(el('span','pill pill-arch','architect'));
+      [t.service,t.delivery,t.receipt].forEach(function(v){if(v)tdSt.appendChild(el('small','',v));});
       var tdN=el('td');if(t.link){var a=el('a','tlink',t.title||t.name);a.href=t.link;a.rel='noopener noreferrer';a.target='_blank';tdN.appendChild(a);}else{tdN.appendChild(el('span','strong',t.title||t.name));}
       if(t.threadId)tdN.appendChild(el('small','mono',t.threadId));
       if(t.note)tdN.appendChild(el('small','',t.note));
@@ -443,8 +447,9 @@ export function page(rows, now, extra = {}) {
 </div>
 <details class="sec" data-section="targets" open>
   <summary><span class="chev">▸</span>Wake targets <span class="hint">sanitized · safe links</span> <span id="count-targets" class="count">${targets.length}</span></summary>
+  <p id="wake-config" class="muted" role="status">${esc(extra.wakeConfig ?? '')}</p>
   <div class="card"><div class="scroll"><table><thead><tr><th>Thread (title + ID)</th><th>Via</th><th>Agents</th><th>Status</th></tr></thead>
-  <tbody id="targets-body">${targets.length ? targets.map((t) => `<tr><td>${t.link ? `<a class="tlink" href="${esc(t.link)}" rel="noopener noreferrer" target="_blank">${esc(t.title || t.name)}</a>` : `<span class="strong">${esc(t.title || t.name)}</span>`}${t.threadId ? `<small class="mono">${esc(t.threadId)}</small>` : ''}${t.note ? `<small>${esc(t.note)}</small>` : ''}</td><td class="muted">${esc(t.via)}</td><td class="muted">${esc(t.agents.join(', '))}</td><td class="nowrap"><span class="pill ${t.paused ? 'pill-paused' : 'pill-active'}">${t.paused ? 'paused' : 'active'}</span>${t.architect ? '<span class="pill pill-arch">architect</span>' : ''}</td></tr>`).join('\n') : '<tr><td colspan="4" class="muted">No targets configured in wake.json.</td></tr>'}</tbody></table></div></div>
+  <tbody id="targets-body">${targets.length ? targets.map((t) => `<tr><td>${t.link ? `<a class="tlink" href="${esc(t.link)}" rel="noopener noreferrer" target="_blank">${esc(t.title || t.name)}</a>` : `<span class="strong">${esc(t.title || t.name)}</span>`}${t.threadId ? `<small class="mono">${esc(t.threadId)}</small>` : ''}${t.note ? `<small>${esc(t.note)}</small>` : ''}</td><td class="muted">${esc(t.via)}</td><td class="muted">${esc(t.agents.join(', '))}</td><td class="nowrap"><span class="pill ${t.paused ? 'pill-paused' : 'pill-active'}">${t.paused ? 'paused' : 'active'}</span>${t.architect ? '<span class="pill pill-arch">architect</span>' : ''}${[t.service, t.delivery, t.receipt].filter(Boolean).map(v => `<small>${esc(v)}</small>`).join('')}</td></tr>`).join('\n') : '<tr><td colspan="4" class="muted">No targets configured in wake.json.</td></tr>'}</tbody></table></div></div>
 </details>` : ''}
 </main>${LIVE_CLIENT_SCRIPT}</body></html>`;
 }
@@ -472,6 +477,16 @@ function gather(dir, flags, now = Date.now()) {
     try { const [at, sha, subject] = git(['log', '-1', '--format=%ct%x09%h%x09%s', branch, '--'], flags.cwd ?? process.cwd()).split('\t'); commits[branch] = { at: Number(at) * 1000, sha, subject }; } catch { /* Not a branch here. */ }
   }
   const board = readBoard(dir);
+  let targets = [];
+  let wakeConfig;
+  try {
+    const config = loadWakeConfig(dir);
+    wakeConfig = 'wake.json · ' + config.targets.length + ' routes';
+    targets = summarizeWakeTargets(config).map((t, i) => {
+      const health = wakeHealth(dir, config.targets[i].name, now);
+      return { ...t, service: clean(health.service, 100), delivery: clean(health.delivery, 320), receipt: clean(health.receipt, 150) };
+    });
+  } catch (e) { wakeConfig = e.message; }
   const localNodeId = resolveLocalNodeId(dir, flags.node);
   const rows = buildStatus({ board, claims, progress: all(join(dir, 'progress')), commits, now });
   const activeClaims = claims
@@ -484,7 +499,7 @@ function gather(dir, flags, now = Date.now()) {
     claims: activeClaims,
     nodes: summarizeNodes(all(join(dir, 'nodes')), { localNodeId, now }),
     messages: recentMessages(board, { limit: 20 }),
-    targets: summarizeWakeTargets(json(join(dir, 'wake.json'), { targets: [] })),
+    targets, wakeConfig,
     heavy: (board.locks ?? []).map((l) => ({ agent: clean(l.agent ?? '', 64), startedAt: Date.parse(l.startedAt) || 0 })),
   };
 }
@@ -509,7 +524,7 @@ export function watchBoard(dir, onChange, { debounceMs = 200, fallbackMs = 5000 
     } catch { /* Fallback timer keeps dashboard fresh. */ }
   };
   watchTarget(dir, (name) => !name || WATCH_ROOT_NAMES.has(String(name)));
-  for (const sub of ['handoffs', 'claims', 'locks', 'progress', 'nodes']) watchTarget(join(dir, sub));
+  for (const sub of ['handoffs', 'claims', 'locks', 'progress', 'nodes', 'wake']) watchTarget(join(dir, sub));
   const timer = setInterval(() => { if (!closed) onChange(); }, Math.max(500, fallbackMs));
   return () => {
     closed = true;
