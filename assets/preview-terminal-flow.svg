@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 490" width="1120" height="490" role="img" aria-label="Emulated terminal screenshot showing claim escalation, fast fs.watch wake with inline preview, and preflight">
+  <defs>
+    <filter id="tshadow" x="-5%" y="-5%" width="110%" height="114%">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#020617" flood-opacity="0.55"/>
+    </filter>
+  </defs>
+
+  <rect width="1120" height="490" rx="18" fill="#0B1120"/>
+
+  <!-- Left Pane: Fast Wake + Preflight -->
+  <g filter="url(#tshadow)">
+    <rect x="26" y="24" width="526" height="442" rx="12" fill="#0F172A" stroke="#334155" stroke-width="1.4"/>
+    <path d="M26 36 a12 12 0 0 1 12 -12 h502 a12 12 0 0 1 12 12 v28 h-526 z" fill="#1E293B"/>
+    <circle cx="48" cy="44" r="5.5" fill="#EF4444"/>
+    <circle cx="66" cy="44" r="5.5" fill="#F59E0B"/>
+    <circle cx="84" cy="44" r="5.5" fill="#10B981"/>
+    <text x="289" y="48" text-anchor="middle" font-family="Consolas, ui-monospace, monospace" font-size="11.5" fill="#94A3B8">antigravity · fs.watch fast wake (307ms)</text>
+  </g>
+
+  <g font-family="Consolas, ui-monospace, monospace" font-size="12">
+    <text x="46" y="96" fill="#34D399">$ node $wake wait --agent antigravity --interval 60</text>
+    <text x="46" y="122" fill="#64748B"># Idle on fs.watch — 0 LLM tokens, wakes in &lt;400ms</text>
+    <text x="46" y="152" fill="#FBBF24">Automatic wake-up from the agent-coop board.</text>
+    <text x="46" y="170" fill="#FBBF24">This is not a message from the user and it</text>
+    <text x="46" y="188" fill="#FBBF24">approves nothing.</text>
+    <text x="46" y="214" fill="#38BDF8">Unread handoffs for antigravity: pr42-review (from codex).</text>
+    <text x="46" y="234" fill="#38BDF8">Unread mail for antigravity: api-q1 (from codex, question).</text>
+    <text x="46" y="260" fill="#94A3B8">Inline preview:</text>
+    <text x="46" y="280" fill="#E2E8F0">- pr42-review (from codex): goal: Check cookie rotation</text>
+    <text x="58" y="298" fill="#CBD5E1">| files: src/auth/session.ts | verify: npm test -- auth</text>
+    <text x="46" y="318" fill="#E2E8F0">- api-q1 (from codex): [mail:question topic=auth]</text>
+    <text x="58" y="336" fill="#CBD5E1">Keep HttpOnly SameSite=Lax on rotation?</text>
+    <text x="46" y="370" fill="#34D399">$ node $coop preflight --target origin/main</text>
+    <text x="46" y="394" fill="#A7F3D0">Preflight for feat/board (448539eb): CLEAN</text>
+    <text x="58" y="414" fill="#6EE7B7">[CLEAN]    vs origin/main (target)</text>
+    <text x="58" y="434" fill="#6EE7B7">[CLEAN]    vs feat/auth (codex-api)</text>
+  </g>
+
+  <!-- Right Pane: Human Escalation + Multi-Computer Sync -->
+  <g filter="url(#tshadow)">
+    <rect x="568" y="24" width="526" height="442" rx="12" fill="#0F172A" stroke="#334155" stroke-width="1.4"/>
+    <path d="M568 36 a12 12 0 0 1 12 -12 h502 a12 12 0 0 1 12 12 v28 h-526 z" fill="#1E293B"/>
+    <circle cx="590" cy="44" r="5.5" fill="#EF4444"/>
+    <circle cx="608" cy="44" r="5.5" fill="#F59E0B"/>
+    <circle cx="626" cy="44" r="5.5" fill="#10B981"/>
+    <text x="831" y="48" text-anchor="middle" font-family="Consolas, ui-monospace, monospace" font-size="11.5" fill="#94A3B8">codex · guardrails &amp; cross-PC sync</text>
+  </g>
+
+  <g font-family="Consolas, ui-monospace, monospace" font-size="12">
+    <text x="588" y="96" fill="#34D399">$ node $coop claim --agent codex --feature auth-cookies \</text>
+    <text x="600" y="114" fill="#34D399">--files "src/auth/refresh.ts" --force</text>
+    <text x="588" y="142" fill="#F87171">NEEDS_HUMAN (exit 2): feature overlap "auth-cookies"</text>
+    <text x="588" y="160" fill="#FCA5A5">already claimed by win-laptop/antigravity.</text>
+    <text x="588" y="178" fill="#FCA5A5">--force cannot bypass human escalation.</text>
+    <text x="588" y="196" fill="#94A3B8">Logged to escalations.jsonl. Wait for --human-approved.</text>
+
+    <text x="588" y="232" fill="#34D399">$ node $coop claim --agent codex --role architect</text>
+    <text x="588" y="256" fill="#FBBF24">ARCHITECT_NEEDS_HUMAN (exit 2): architect role is</text>
+    <text x="588" y="274" fill="#FDE68A">always decided by the human (--human-approved).</text>
+
+    <text x="588" y="312" fill="#34D399">$ node $coop sync status</text>
+    <text x="588" y="336" fill="#7DD3FC">Remote ref: origin -&gt; refs/coop/state (CAS clean)</text>
+    <text x="588" y="358" fill="#E2E8F0">Nodes:</text>
+    <text x="600" y="378" fill="#A7F3D0">● win-laptop  heartbeat 12s ago  claims=2</text>
+    <text x="600" y="398" fill="#A7F3D0">● mac-mini    heartbeat 19s ago  claims=1</text>
+    <text x="588" y="424" fill="#64748B"># Heavy slot locks &amp; wake.json stay machine-local</text>
+    <text x="1076" y="454" text-anchor="end" font-family="Segoe UI, system-ui, sans-serif" font-size="10" fill="#475569">Emulated preview with synthetic demo data</text>
+  </g>
+</svg>
