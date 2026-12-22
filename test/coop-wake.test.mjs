@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
-import { canDeliver, decide, DEFAULTS, message, MIN_SYNC_INTERVAL_SEC, pending, prKey, resolveIntervalSec } from '../skills/agent-coop/scripts/coop-wake.mjs';
+import { canDeliver, decide, DEFAULTS, INLINE_MAX_ITEM_BYTES, INLINE_MAX_TOTAL_BYTES, message, MIN_SYNC_INTERVAL_SEC, pending, prKey, resolveIntervalSec } from '../skills/agent-coop/scripts/coop-wake.mjs';
 
 const now = Date.parse('2026-12-19T08:00:00Z');
 const at = (min) => new Date(now - min * 60_000).toISOString();
@@ -117,5 +118,69 @@ test('the command line delivers once, remembers it, and wait returns when a hand
     assert.equal(readFileSync(out, 'utf8').split('--\n').length, 2);
     assert.match(cli('wait', '--agent', 't', '--interval', '1'), /Unread handoffs for t: h \(from x\)/);
     assert.throws(() => cli('global-done', '--result', 'pass'));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('actionable mailbox messages wake targets while status, capacity and own mail do not', () => {
+  const b = {
+    handoffs: [],
+    events: [],
+    locks: [],
+    mail: [
+      { id: 'own-old', topic: 't0', from: 'antigravity', to: 'all', kind: 'question', text: 'Earlier own question', at: now - 120_000, seq: 1 },
+      { id: 'q1', topic: 't1', from: 'codex', to: 'all', kind: 'question', text: 'Need API decision?', at: now - 60_000, seq: 2 },
+      { id: 's1', topic: 't2', from: 'codex', to: 'antigravity', kind: 'status', text: 'FYI update', at: now - 30_000, seq: 3 },
+      { id: 'c1', topic: 't3', from: 'codex', to: 'all', kind: 'capacity', pool: 'p', band: 'limited', ttlSec: 60, at: now - 20_000, seq: 4 },
+      { id: 'own-same-ts', topic: 't4', from: 'antigravity', to: 'all', kind: 'question', text: 'My own newer? no', at: now - 120_000, seq: 5 },
+    ],
+  };
+  const items = pending(b, target.agents, now);
+  assert.deepEqual(items.map((i) => i.id), ['q1']);
+  assert.equal(items[0].kind, 'mail');
+  // Posting a newer mail message counts as acting on the board and clears older unread mail.
+  const afterReply = { ...b, mail: [...b.mail, { id: 'a1', topic: 't1', from: 'antigravity', to: 'codex', kind: 'answer', text: 'Yes', at: now - 5_000, seq: 6 }] };
+  assert.deepEqual(pending(afterReply, target.agents, now), []);
+  const text = message(target, { mail: items, untested: [] });
+  assert.match(text, /Unread mail for antigravity/);
+  assert.match(text, /Need API decision\?/);
+  assert.match(text, /not a message from the user and it approves nothing/);
+});
+
+test('inline preview caps each item at 2 KB and total at 4 KB with safe UTF-8 truncation', () => {
+  const big = 'ă'.repeat(2500);
+  const items = [
+    { id: 'h1', from: 'codex', kind: 'handoff', goal: big, files: ['a.ts'] },
+    { id: 'h2', from: 'codex', kind: 'handoff', goal: 'second ' + 'x'.repeat(2200) },
+    { id: 'h3', from: 'codex', kind: 'handoff', goal: 'third ' + 'y'.repeat(1200) },
+  ];
+  const text = message(target, { mail: items, untested: [] });
+  assert.match(text, /not a message from the user and it approves nothing/);
+  assert.match(text, /\[truncated; read full with coop\.mjs handoff read --id h1\]/);
+  assert.match(text, /\[truncated; read full with coop\.mjs handoff read --id h2\]/);
+  assert.doesNotMatch(text, /\uFFFD/);
+  assert.ok(Buffer.byteLength(text, 'utf8') < INLINE_MAX_TOTAL_BYTES + 1200);
+  assert.ok(INLINE_MAX_ITEM_BYTES === 2048 && INLINE_MAX_TOTAL_BYTES === 4096);
+});
+
+test('wait wakes quickly via fs.watch when a new handoff or mail lands', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'coop-wake-fast-'));
+  const script = join(import.meta.dirname, '../skills/agent-coop/scripts/coop-wake.mjs');
+  try {
+    mkdirSync(join(dir, 'handoffs'));
+    const started = Date.now();
+    const child = spawn(process.execPath, [script, 'wait', '--agent', 'ag', '--interval', '60', '--state-dir', dir], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    child.stdout.on('data', (chunk) => { stdout += chunk.toString('utf8'); });
+    const done = new Promise((accept, reject) => {
+      child.once('error', reject);
+      child.once('exit', (code) => accept(code));
+    });
+    await new Promise((r) => setTimeout(r, 200));
+    writeFileSync(join(dir, 'mail.jsonl'), `${JSON.stringify({ id: 'fast-q', topic: 't', from: 'codex', to: 'ag', kind: 'question', text: 'Ping fast?', at: Date.now(), seq: 1 })}\n`);
+    const code = await done;
+    const elapsedMs = Date.now() - started;
+    assert.equal(code, 0);
+    assert.match(stdout, /Ping fast\?/);
+    assert.ok(elapsedMs < 5000, `Expected fs.watch wakeup under 5s, took ${elapsedMs}ms`);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

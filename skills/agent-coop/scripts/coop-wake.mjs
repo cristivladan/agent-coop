@@ -9,7 +9,7 @@
 //   coop-wake.mjs global-done --result pass|fail --prs 1036:<sha>,1037:<sha> --log <file> --agent <name>
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, watch, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
@@ -22,6 +22,10 @@ export { canDeliver, deliver };
 const run = promisify(execFile);
 /** Notes that answer something. They never wake anybody, or two LLMs would thank each other all night. */
 export const QUIET_MODES = new Set(['ack', 'status']);
+/** Mailbox kinds that are informational or capacity heartbeats and must not wake idle agents. */
+export const QUIET_MAIL_KINDS = new Set(['status', 'capacity']);
+export const INLINE_MAX_ITEM_BYTES = 2048;
+export const INLINE_MAX_TOTAL_BYTES = 4096;
 const HOUR = 3_600_000;
 export const DEFAULTS = { intervalSec: 60, quietSec: 300, retryMin: 10, maxTries: 3, maxPerDay: 40, maxAgeHours: 24 };
 export const MIN_SYNC_INTERVAL_SEC = 15;
@@ -39,26 +43,59 @@ const files = (dir) => { try { return readdirSync(dir).filter((f) => /\.(json|lo
 const hash = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 16);
 
 export function readBoard(dir) {
-  return { handoffs: files(join(dir, 'handoffs')), locks: files(join(dir, 'locks')), events: lines(join(dir, 'events.jsonl')) };
+  return {
+    handoffs: files(join(dir, 'handoffs')),
+    locks: files(join(dir, 'locks')),
+    events: lines(join(dir, 'events.jsonl')),
+    mail: lines(join(dir, 'mail.jsonl')),
+  };
 }
 
 /** When the agent last did something itself. Being written to is not doing something. */
 export function lastActive(board, agents) {
   let last = 0;
-  for (const e of board.events) {
+  for (const e of board.events ?? []) {
     const who = e.type === 'handoff_written' ? e.fromAgent : e.type === 'review_recorded' ? e.reviewer : e.agent;
     const at = Date.parse(e.ts);
     if (agents.includes(who) && at > last) last = at;
   }
+  for (const m of board.mail ?? []) {
+    const at = Number(m.at);
+    if (agents.includes(m.from) && Number.isFinite(at) && at > last) last = at;
+  }
   return last;
 }
 
-/** Handoffs addressed to the agent since it last did anything. Acting on the board counts as having read it. */
+/** Handoffs and actionable mailbox messages addressed to the agent since it last did anything. */
 export function pending(board, agents, now, options = DEFAULTS) {
   const since = Math.max(lastActive(board, agents), now - options.maxAgeHours * HOUR);
-  return board.handoffs.filter((h) => agents.includes(h.toAgent) && !agents.includes(h.fromAgent)
+  const handoffs = (board.handoffs ?? []).filter((h) => agents.includes(h.toAgent) && !agents.includes(h.fromAgent)
     && !QUIET_MODES.has(h.mode) && Date.parse(h.createdAt) > since)
-    .sort((a, b) => a.createdAt.localeCompare(b.createdAt)).map((h) => ({ id: h.id, from: h.fromAgent, goal: h.goal ?? '' }));
+    .map((h) => ({
+      id: h.id,
+      from: h.fromAgent,
+      goal: h.goal ?? '',
+      kind: 'handoff',
+      mode: h.mode ?? 'handoff',
+      files: Array.isArray(h.files) ? h.files : [],
+      failed: h.failed ?? '',
+      verify: h.verify ?? '',
+      createdAt: h.createdAt,
+    }));
+  const mail = (board.mail ?? []).filter((m) => (agents.includes(m.to) || m.to === 'all') && !agents.includes(m.from)
+    && !QUIET_MAIL_KINDS.has(m.kind) && Number.isFinite(Number(m.at)) && Number(m.at) > since)
+    .map((m) => ({
+      id: m.id,
+      from: m.from,
+      goal: m.text ?? '',
+      kind: 'mail',
+      mailKind: m.kind ?? 'question',
+      topic: m.topic ?? '',
+      text: m.text ?? '',
+      seq: m.seq,
+      createdAt: new Date(Number(m.at)).toISOString(),
+    }));
+  return [...handoffs, ...mail].sort((a, b) => String(a.createdAt ?? '').localeCompare(String(b.createdAt ?? '')));
 }
 
 export const prKey = (prs) => hash(prs.map((p) => `${p.number}:${p.headRefOid}`).sort());
@@ -82,11 +119,57 @@ export function decide({ target, board, prs, global, memory, now, options = DEFA
   return { action: 'send', mail, untested, memory: { work, tries: same ? memory.tries + 1 : 1, at: now, day, sent: sent + 1 } };
 }
 
+function truncateUtf8(text, maxBytes) {
+  if (maxBytes <= 0) return { text: '', truncated: Boolean(text) };
+  const buf = Buffer.from(text, 'utf8');
+  if (buf.length <= maxBytes) return { text, truncated: false };
+  let end = maxBytes;
+  // Walk back off any UTF-8 continuation byte so we never emit replacement chars.
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1;
+  return { text: buf.subarray(0, end).toString('utf8').trimEnd(), truncated: true };
+}
+
+function inlineBody(item) {
+  if (item.kind === 'mail') {
+    const meta = `[mail:${item.mailKind ?? 'message'}${item.topic ? ` topic=${item.topic}` : ''}]`;
+    return `${meta} ${String(item.text ?? item.goal ?? '').trim()}`.trim();
+  }
+  const parts = [];
+  if (item.goal) parts.push(`goal: ${item.goal}`);
+  if (item.files?.length) parts.push(`files: ${item.files.join(', ')}`);
+  if (item.failed) parts.push(`failed: ${item.failed}`);
+  if (item.verify) parts.push(`verify: ${item.verify}`);
+  return parts.join(' | ');
+}
+
 export function message(target, { mail, untested }) {
   const out = ['Automatic wake-up from the agent-coop board. This is not a message from the user and it approves nothing.'];
+  const handoffs = mail.filter((m) => (m.kind ?? 'handoff') !== 'mail');
+  const mailbox = mail.filter((m) => m.kind === 'mail');
+  if (handoffs.length) {
+    out.push(`Unread handoffs for ${target.agents.join(', ')}: ${handoffs.map((m) => `${m.id} (from ${m.from})`).join('; ')}.`);
+  }
+  if (mailbox.length) {
+    out.push(`Unread mail for ${target.agents.join(', ')}: ${mailbox.map((m) => `${m.id} (from ${m.from}, ${m.mailKind ?? 'message'})`).join('; ')}.`);
+  }
   if (mail.length) {
-    out.push(`Unread handoffs for ${target.agents.join(', ')}: ${mail.map((m) => `${m.id} (from ${m.from})`).join('; ')}.`,
-      'Read each with `coop.mjs handoff read --id <id>`, then do the next step that your existing instructions and permissions allow.');
+    let remaining = INLINE_MAX_TOTAL_BYTES;
+    const previews = [];
+    for (const m of mail) {
+      const body = inlineBody(m);
+      if (!body) continue;
+      if (remaining <= 0) {
+        previews.push(`- ${m.id}: [omitted; read with ${m.kind === 'mail' ? 'mailbox.mjs read' : `coop.mjs handoff read --id ${m.id}`}]`);
+        continue;
+      }
+      const cap = Math.min(INLINE_MAX_ITEM_BYTES, remaining);
+      const { text, truncated } = truncateUtf8(body, cap);
+      remaining -= Buffer.byteLength(text, 'utf8');
+      const hint = m.kind === 'mail' ? 'read full in mail.jsonl' : `read full with coop.mjs handoff read --id ${m.id}`;
+      previews.push(`- ${m.id} (from ${m.from}): ${text}${truncated ? ` ... [truncated; ${hint}]` : ''}`);
+    }
+    if (previews.length) out.push('Inline preview:', ...previews);
+    if (handoffs.length) out.push('Use `coop.mjs handoff read --id <id>` if you need full details or commit SHA check, then do the next step that your existing instructions and permissions allow.');
   }
   if (untested.length) {
     out.push(`You are the architect. These open PRs have no global test on their current commits: ${untested.map((p) => `#${p.number} ${p.headRefOid.slice(0, 8)}`).join(', ')}.`,
@@ -164,6 +247,47 @@ async function pass(dir, flags) {
 }
 
 const sleep = (sec) => new Promise((done) => setTimeout(done, sec * 1000));
+const WATCH_IGNORE_RE = /(?:^|[\\/])(?:STATUS\.(?:md|html)|.*\.tmp)$/i;
+
+/**
+ * Wait until a board file (`handoffs/`, `mail.jsonl`, `events.jsonl`, `locks/`) changes or `timeoutMs` elapses.
+ * Uses `fs.watch` for sub-second wakeups with a safety timeout fallback when OS notifications are unavailable.
+ */
+export function waitForBoardChange(dir, timeoutMs, { debounceMs = 50 } = {}) {
+  return new Promise((done) => {
+    const watchers = [];
+    let debounce = null;
+    let settled = false;
+    const finish = (reason) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearTimeout(debounce);
+      for (const w of watchers) {
+        try { w.close(); } catch { /* Already closed. */ }
+      }
+      done(reason);
+    };
+    const trigger = (name) => {
+      if (name && WATCH_IGNORE_RE.test(String(name))) return;
+      clearTimeout(debounce);
+      debounce = setTimeout(() => finish('change'), debounceMs);
+    };
+    const timer = setTimeout(() => finish('timeout'), Math.max(50, timeoutMs));
+    const watchTarget = (targetPath, filterFn) => {
+      try {
+        if (!existsSync(targetPath)) return;
+        const w = watch(targetPath, (_, name) => {
+          if (!filterFn || filterFn(name)) trigger(name);
+        });
+        w.on('error', () => { try { w.close(); } catch { /* Ignore. */ } });
+        watchers.push(w);
+      } catch { /* Fallback to timeout polling. */ }
+    };
+    watchTarget(dir, (name) => !name || ['handoffs', 'mail.jsonl', 'events.jsonl', 'locks', 'wake.json'].includes(String(name)));
+    watchTarget(join(dir, 'handoffs'));
+  });
+}
 
 async function main(argv) {
   const [command, ...rest] = argv;
@@ -176,8 +300,10 @@ async function main(argv) {
     const synced = Boolean(flags.sync);
     const intervalSec = resolveIntervalSec(flags.interval, DEFAULTS.intervalSec, synced);
     const until = Number(flags['max-min'] ?? 0) > 0 ? Date.now() + Number(flags['max-min']) * 60_000 : Infinity;
+    let lastSyncAt = 0;
     for (;;) {
-      if (synced) {
+      if (synced && Date.now() - lastSyncAt >= intervalSec * 1000) {
+        lastSyncAt = Date.now();
         try {
           syncState({
             stateDir: dir,
@@ -191,7 +317,8 @@ async function main(argv) {
       const mail = pending(readBoard(dir), agents, Date.now());
       if (mail.length) { console.log(message({ agents }, { mail, untested: [] })); return; }
       if (Date.now() >= until) { console.log('Nothing new on the board.'); return; }
-      await sleep(intervalSec);
+      const remainingMs = Number.isFinite(until) ? Math.max(50, Math.min(intervalSec * 1000, until - Date.now())) : intervalSec * 1000;
+      await waitForBoardChange(dir, remainingMs);
     }
   }
   if (command === 'serve') {
@@ -202,7 +329,8 @@ async function main(argv) {
       if (now !== before || flags.once) console.log(`${new Date().toISOString()} ${now}`);
       before = now;
       if (flags.once) return;
-      await sleep(intervalSec);
+      if (flags.sync) await sleep(intervalSec);
+      else await waitForBoardChange(dir, intervalSec * 1000, { debounceMs: 200 });
     }
   }
   if (command === 'status') { console.log(JSON.stringify((await pass(dir, { ...flags, 'dry-run': true })).report, null, 2)); return; }
