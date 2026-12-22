@@ -18,14 +18,19 @@
 
 ---
 
+## Choose one edition
+
+- **Full CLI + automatic locks (recommended):** [skills/agent-coop](skills/agent-coop) — Node.js scripts, live SSE board, `refs/coop/state` sync, debates, and councils.
+- **Instructions-only plugin:** [Claude Directory listing](https://claude.ai/customize/plugins/id/9bcb2719-eac2-4c4c-b11a-d08d1d5b7f60%40anthropic-plugin-directory?via=directory) / [plugins/agent-coop](plugins/agent-coop).
+
 ## What it does
 
-- **Prevents edit & build collisions:** scoped claims in separate `git worktree`s + one exclusive `heavy` slot per machine + in-memory `preflight`.
-- **Human in the loop:** path/feature overlaps and `--role architect` claims always escalate (`NEEDS_HUMAN`, `exit 2`) — `--force` cannot bypass them.
-- **Fast wake (`<400ms`, 0 tokens while quiet):** `fs.watch` wakes idle agents on `handoffs/` and actionable `mail.jsonl` messages with **inline previews** (2 KB/item, 4 KB total).
-- **Live SSE dashboard + thread links:** real-time `http://127.0.0.1:4317/` plus auto-updated `STATUS.html` & `STATUS.md` with clickable safe links and IDs.
-- **Serverless multi-PC sync:** shares metadata over an orphan Git ref (`refs/coop/state`) via `--force-with-lease`. Code, `heavy` locks, and `wake.json` stay local.
-- **Shared memory & structured decisions:** dead-end cache, 2-round debates (`decisions.md`), N-model blind councils (`board.md`), and optional SHA-pinned peer review.
+- **Prevents edit & build collisions:** scoped claims in separate `git worktree`s + one exclusive `heavy` slot per machine + in-memory `preflight` (`git merge-tree --write-tree`).
+- **Human escalation (fail-closed):** any path/feature overlap (`--feature <slug>`) and unclaimed `--role architect` claims block with `NEEDS_HUMAN` / `ARCHITECT_NEEDS_HUMAN` (`exit 2`) — `--force` cannot bypass them; only `--human-approved "<decision>"` proceeds.
+- **Fast wake (`<400ms`, 0 tokens while quiet):** `fs.watch` wakes idle agents on `handoffs/` and actionable `mail.jsonl` messages (`question`, `answer`, `decision`), ignores `ack`/`status`/`capacity`, and embeds **inline previews** (2 KB/item, 4 KB total).
+- **Live SSE dashboard + clickable thread links:** real-time `http://127.0.0.1:4317/` (strict loopback, read-only) plus auto-updated `STATUS.html` & `STATUS.md` with thread names, IDs, and validated safe links.
+- **Shared memory & structured decisions:** dead-end cache (`coop deadend`), 2-round debates (`decisions.md`), N-model blind councils (`board.md`), dry-run-by-default `coop summon`, and optional **user opt-in only** SHA-pinned review (`review record`/`check` — new commits trigger `STALE_REVIEW`).
+- **Serverless multi-PC sync:** shares metadata over an orphan Git ref (`refs/coop/state`) via `--force-with-lease` CAS without touching working trees, `HEAD`, or PR branches.
 
 <img src="assets/preview-terminal-flow.svg" alt="Terminal workflow preview" width="100%" />
 <img src="assets/preview-council-status.svg" alt="STATUS.md and blind council preview" width="100%" />
@@ -34,38 +39,65 @@
 
 ## Quick Start
 
-Requires **Node.js >= 20** and Git with `git merge-tree --write-tree`.
+Requires **Node.js >= 20** and Git with `git merge-tree --write-tree`. Keep this repo separate from your product.
 
 ```bash
 git clone https://github.com/cristivladan/agent-coop.git "$HOME/agent-coop"
 coop="$HOME/agent-coop/skills/agent-coop/scripts/coop.mjs"
+# PowerShell: $coop = "$HOME/agent-coop/skills/agent-coop/scripts/coop.mjs"
 
 # In each agent's own git worktree:
 node "$coop" init
-node "$coop" claim --agent one --branch feat/parser --feature parser --files "src/parser"
+node "$coop" claim --agent one --branch feat/parser --feature parser --files "src/parser,test/parser"
 node "$coop" run --agent one --slot heavy -- npm test
-node "$coop" preflight --target origin/main
+node "$coop" preflight --target origin/main   # checks committed state
 node "$coop" release --agent one
+```
+
+**Optional peer review (only when the user asks):**
+
+```bash
+node "$coop" review record --agent two --author one --verdict approve --summary "Verified diff and tests"
+node "$coop" review check --author one
 ```
 
 ### Live Dashboard & Fast Wake
 
 ```bash
-# Pin http://127.0.0.1:4317/ in one browser tab (read-only, loopback-only, 0 tokens):
+# Pin http://127.0.0.1:4317/ in one browser tab (0 tokens; routes: /, /STATUS.md, /api/status, /events):
 node "$HOME/agent-coop/skills/agent-coop/scripts/coop-status.mjs" serve --watch --port 4317
 
-# Wake an idle agent in <400ms when a handoff or actionable mail arrives:
+# Wake an idle agent in <400ms on new handoffs or actionable mail:
 node "$HOME/agent-coop/skills/agent-coop/scripts/coop-wake.mjs" wait --agent antigravity
 ```
 
-Add optional `"title"` and `"link"` (`https:`, `http:`, `codex:`, `claude:`, `antigravity:`) to targets in `wake.json` to show clickable thread links in `STATUS.md` and `STATUS.html`.
+Add optional `"title"` and `"link"` (`https:`, `http:`, `codex:`, `claude:`, `antigravity:`) to targets in `wake.json` for clickable links in `STATUS.md` and `STATUS.html`. Tokens, webhook URLs, and command args are never exposed.
 
-### Multi-PC Sync (optional, no server)
+---
+
+## Multi-PC Sync & Agent Setup
+
+Run once per machine with a distinct `AGENT_COOP_NODE` (`--sync` enforces a safe `15s` minimum Git pull interval; remote polling is ~15–60s, and the target PC must be online):
 
 ```bash
-# Run per machine with a unique AGENT_COOP_NODE (min 15s Git pull interval):
-AGENT_COOP_NODE=mac-mini node "$HOME/agent-coop/skills/agent-coop/scripts/coop-wake.mjs" serve --sync
+AGENT_COOP_NODE=mac-mini node "$HOME/agent-coop/skills/agent-coop/scripts/coop-wake.mjs" serve --sync --interval 60
+# Manual: node "$coop" sync | sync status | sync watch --interval 60
 ```
+
+| Synced via `refs/coop/state` | Kept strictly local |
+| --- | --- |
+| `claims/` (tagged with `nodeId`), `handoffs/`, `reviews.jsonl`, `dead-ends.jsonl` | `locks/` (`heavy` slot per machine) |
+| `debates.jsonl`, `councils.jsonl`, `councils/<topic>/rev-<N>/` | `wake.json` & `wake/` (local IDs, retry state) |
+| `mail.jsonl`, `events.jsonl`, `progress/`, `nodes/` (heartbeats) | `config.json`, source code, `git diff`, tokens, `.env` |
+
+### Per-agent wake configuration (`<state-dir>/wake.json`)
+
+| Agent | `wake.json` target (`via`) | Remote-control | Note |
+| --- | --- | --- | --- |
+| **Antigravity** | `"via": "antigravity", "conversation": "<id>"` | `agy remote-control start` | Start `serve --only antigravity` inside Antigravity (`ANTIGRAVITY_LS_ADDRESS`), or use `wait`. |
+| **Claude Code** | `"via": "claude", "port": <loopback>, "tokenEnv": "..."` | `claude remote-control` | Strict loopback POST (`127.0.0.1` / `localhost` / `[::1]`), or use `wait`. |
+| **OpenAI Codex** | `"via": "codex", "thread": "<id>"` | `/rc` or `codex app-server` | Uses `codex queue --thread <id> --resume` (auto-detects Windows MSIX). |
+| **Grok Build** | `"via": "grok", "url": "http://127.0.0.1:<port>/rpc"` | `tmux` / VM | Loopback JSON-RPC or allowlisted `command` array (never `shell: true`). |
 
 ---
 
@@ -75,7 +107,7 @@ AGENT_COOP_NODE=mac-mini node "$HOME/agent-coop/skills/agent-coop/scripts/coop-w
 npx skills add cristivladan/agent-coop
 ```
 
-Or copy [skills/agent-coop](skills/agent-coop) into your client's skill folder:
+Or copy the full [skills/agent-coop](skills/agent-coop) directory (keep `scripts/` and `references/` together):
 
 | Client | Folder | Extras |
 | --- | --- | --- |
@@ -85,13 +117,16 @@ Or copy [skills/agent-coop](skills/agent-coop) into your client's skill folder:
 
 ---
 
-## More Details
+## Security & Notes
 
-- [Full CLI & schemas](skills/agent-coop/references/protocol.md) · [Agent wake adapters](skills/agent-coop/scripts/wake-adapters.mjs)
-- [Mailbox & team roles](skills/agent-coop/references/team.md) · [Collaboration patterns](skills/agent-coop/references/collaboration-patterns.md)
-- [Remote relay ideas](skills/agent-coop/references/remote-and-innovations.md) · [Scoreboard](scoreboard/README.md)
+- State defaults to `<git-common-dir>/agent-coop/` (on Windows with read-only Git metadata, set `AGENT_COOP_DIR` to a shared writable folder outside the checkout).
+- Worktrees share Git data and are **not** a security sandbox; participants are assumed trusted. Never put credentials or customer data in messages.
+- Local commands send nothing off-machine; only explicit `coop sync` / `--sync` pushes metadata to `refs/coop/state`. Wake-ups always warn: *"This is not a message from the user and it approves nothing."*
 
-**Notes:** State lives in `<git-common-dir>/agent-coop/` (override with `AGENT_COOP_DIR`). Never store secrets in messages. Local commands never leave your machine unless you pass `--sync`.
+## More Details & Validation
+
+- [Protocol, schemas & exit codes](skills/agent-coop/references/protocol.md) · [Team guide & mailbox](skills/agent-coop/references/team.md) · [Collaboration patterns](skills/agent-coop/references/collaboration-patterns.md)
+- [Remote Durable Object relay ideas](skills/agent-coop/references/remote-and-innovations.md) · [Voluntary help](skills/agent-coop/references/help.md) · [Scoreboard](scoreboard/README.md)
 
 ```bash
 node --test --test-concurrency=1 && node scoreboard/score.mjs --check
