@@ -24,7 +24,7 @@ Record one row per assignment. A useful example is below.
 ## Coordinate work
 
 1. Check active changes and reservations before editing. Include interfaces and shared test fixtures in the comparison. Two changes to different files can still disagree about the same input.
-2. Agree on one writer for each overlap. Acknowledge the contract and example once. Other contributors can review or work in disjoint areas.
+2. Agree on one writer for each overlap. **Escalate any feature or path overlap to the human before editing.** **The architect role is always decided by the human** — especially when two or more sessions claim it, stop and ask the human to choose. Acknowledge the contract and example once. Other contributors can work in disjoint areas.
 3. On each machine, designate one scheduler for expensive work. Ask the scheduler to grant one job at a time in arrival order. Wait for a confirmed grant before starting. Release the slot on success, failure or cancellation. Check that the previous job has actually stopped before reassigning a stalled slot.
 4. Run focused regression checks for each change. For a defect, show the failure on the old revision and success after the fix. Record the revision, environment, result and any skipped checks.
 5. At a natural checkpoint, send the owner a short update with completed work, remaining work, blockers, expected time and next action. Reuse an existing answer when nothing has changed.

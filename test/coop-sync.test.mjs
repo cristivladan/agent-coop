@@ -190,9 +190,18 @@ test('mergeSnapshots respects owner authority for released claims and detects cr
   });
   assert.equal(remoteReleased.has('claims/mac--codex.json'), false);
 
-  // Conflict detector catches overlap across distinct nodes sharing the same agent name.
+  // Conflict detector catches path overlap, feature overlap, and architect role collisions across distinct nodes.
   const conflicts = findClaimConflicts(new Map([['claims/win--codex.json', claimA], ['claims/mac--codex.json', claimB]]));
   assert.equal(conflicts.length, 1);
+  assert.equal(conflicts[0].type, 'path_overlap');
+  assert.equal(conflicts[0].needsHuman, true);
   assert.equal(conflicts[0].ownerA, 'win/codex');
   assert.equal(conflicts[0].ownerB, 'mac/codex');
+
+  const featA = Buffer.from(JSON.stringify({ agent: 'codex', nodeId: 'win', role: 'architect', feature: 'billing', paths: ['src/a.ts'], expiresAt: future }));
+  const featB = Buffer.from(JSON.stringify({ agent: 'claude', nodeId: 'mac', role: 'architect', feature: 'billing', paths: ['src/b.ts'], expiresAt: future }));
+  const govConflicts = findClaimConflicts(new Map([['claims/win--codex.json', featA], ['claims/mac--claude.json', featB]]));
+  assert.ok(govConflicts.some((c) => c.type === 'architect_conflict' && c.needsHuman === true));
+  assert.ok(govConflicts.some((c) => c.type === 'feature_overlap' && c.feature === 'billing' && c.needsHuman === true));
+  assert.equal(isSyncedRelPath('escalations.jsonl'), true);
 });

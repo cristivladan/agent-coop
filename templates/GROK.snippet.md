@@ -5,7 +5,7 @@ You are collaborating in parallel with other LLM coding agents (Antigravity/Gemi
 1. Read `.agents/skills/agent-coop/SKILL.md` first (or locate `coop.mjs` in the installed skill directory).
 2. Always work in your own dedicated `git worktree` (never share a checkout with another agent).
 3. Use a unique per-session agent ID (e.g., `grok-redteam-1`) with `--model <grok-model> --role <builder|red-team|reviewer>`.
-4. Claim target paths before editing and always release when finished:
+4. Claim target paths (and optional `--feature <slug>`) before editing and always release when finished. Escalate any feature or path overlap to the human (`NEEDS_HUMAN`; `--force` cannot bypass it). The `architect` role is always decided by the human (especially if 2+ agents claim it — requires `--human-approved "<decision>"`):
    - `node .agents/skills/agent-coop/scripts/coop.mjs claim --agent grok-redteam-1 --model grok-4 --role red-team --branch <branch> --files "<paths>"`
    - `node .agents/skills/agent-coop/scripts/coop.mjs release --agent grok-redteam-1`
 5. Check proven dead ends before retrying failed approaches and log your own failures (noting `staleSha` when commits advance):

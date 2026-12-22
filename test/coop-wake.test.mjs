@@ -81,6 +81,22 @@ test('default wake interval is 60 seconds and --sync enforces a safe floor', () 
   assert.equal(resolveIntervalSec('90', DEFAULTS.intervalSec, true), 90);
 });
 
+test('multiple active architect targets pause automatic wake-up and escalate to the human', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'coop-wake-arch-'));
+  const script = join(import.meta.dirname, '../skills/agent-coop/scripts/coop-wake.mjs');
+  try {
+    writeFileSync(join(dir, 'wake.json'), JSON.stringify({
+      targets: [
+        { name: 'ag', agents: ['antigravity'], via: 'command', command: [process.execPath, '-v'], architect: true },
+        { name: 'cx', agents: ['codex'], via: 'command', command: [process.execPath, '-v'], architect: true },
+      ],
+    }));
+    const out = JSON.parse(execFileSync(process.execPath, [script, 'status', '--state-dir', dir], { encoding: 'utf8' }));
+    assert.equal(out.length, 2);
+    assert.ok(out.every((r) => r.action === 'needs_human' && /human must decide/.test(r.why)));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('the command line delivers once, remembers it, and wait returns when a handoff arrives', () => {
   const dir = mkdtempSync(join(tmpdir(), 'coop-wake-'));
   const script = join(import.meta.dirname, '../skills/agent-coop/scripts/coop-wake.mjs');

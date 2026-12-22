@@ -319,6 +319,7 @@ function getPaths(stateDir) {
     deadEndsLog: path.join(stateDir, "dead-ends.jsonl"),
     reviewsLog: path.join(stateDir, "reviews.jsonl"),
     eventsLog: path.join(stateDir, "events.jsonl"),
+    escalationsLog: path.join(stateDir, "escalations.jsonl"),
     decisionsMd: path.join(stateDir, "decisions.md"),
   };
 }
@@ -1305,6 +1306,7 @@ function cmdStatus(flags) {
   const councils = Array.from(councilsLoaded.map.values());
   const deadEnds = readJsonLines(paths.deadEndsLog);
   const reviews = readJsonLines(paths.reviewsLog);
+  const escalations = readJsonLines(paths.escalationsLog);
 
   const summary = {
     initialized: true,
@@ -1315,6 +1317,7 @@ function cmdStatus(flags) {
     expiredClaimCount: expiredClaims.length,
     deadEndCount: deadEnds.length,
     reviewCount: reviews.length,
+    escalationCount: escalations.length,
     councilError: councilsLoaded.error,
     debates: debates.map((d) => ({
       topicId: d.topicId,
@@ -1364,6 +1367,7 @@ function cmdStatus(flags) {
       const meta = [
         claim.model ? `model=${claim.model}` : null,
         claim.role ? `role=${claim.role}` : null,
+        claim.feature ? `feature=${claim.feature}` : null,
         `branch=${claim.branch || "-"}`,
       ]
         .filter(Boolean)
@@ -1373,6 +1377,9 @@ function cmdStatus(flags) {
   }
   lines.push(`Dead-ends logged: ${deadEnds.length}`);
   lines.push(`Reviews logged:   ${reviews.length}`);
+  if (escalations.length > 0) {
+    lines.push(`Escalations (NEEDS_HUMAN): ${escalations.length}`);
+  }
   lines.push(`Debates (${debates.length}):`);
   if (debates.length === 0) {
     lines.push("  (none)");
@@ -1425,10 +1432,27 @@ function cmdClaim(flags) {
   const pr = getStringFlag(flags, "pr", "") || null;
   const model = getStringFlag(flags, "model", "") || null;
   const role = getStringFlag(flags, "role", "") || null;
+  const rawFeature = getStringFlag(flags, "feature", "");
+  const feature = rawFeature
+    ? String(rawFeature)
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9._-]+/g, "-")
+        .replace(/^[-._]+|[-._]+$/g, "")
+        .slice(0, 80) || null
+    : null;
+  const rawHumanApproved = flags["human-approved"];
+  const humanApproved =
+    typeof rawHumanApproved === "string" &&
+    rawHumanApproved.trim() &&
+    rawHumanApproved.trim().toLowerCase() !== "false"
+      ? rawHumanApproved.trim().slice(0, 240)
+      : null;
   const force = parseBool(flags.force, false);
   const ttlOverride = flags.ttl
     ? parsePositiveNumber(getStringFlag(flags, "ttl"), "--ttl")
     : null;
+  const isArchitectRole = Boolean(role && role.trim().toLowerCase() === "architect");
 
   const outcome = withTxnLock(stateDir, (paths, cfg) => {
     const nowMs = Date.now();
@@ -1444,6 +1468,8 @@ function cmdClaim(flags) {
     }
 
     const overlaps = [];
+    const featureOverlaps = [];
+    const architectContenders = [];
     for (const { claim } of active) {
       if (claim.agent === agent && (!claim.nodeId || claim.nodeId === nodeId)) continue;
       for (const myPath of normalizedPaths) {
@@ -1460,11 +1486,68 @@ function cmdClaim(flags) {
           }
         }
       }
+      if (feature && claim.feature && claim.feature.toLowerCase() === feature) {
+        featureOverlaps.push({
+          feature,
+          otherAgent: claim.agent,
+          otherNode: claim.nodeId || null,
+          otherBranch: claim.branch || null,
+          otherPaths: claim.paths || [],
+          expiresAt: claim.expiresAt,
+        });
+      }
+      if (isArchitectRole && claim.role && claim.role.toLowerCase() === "architect") {
+        architectContenders.push({
+          otherAgent: claim.agent,
+          otherNode: claim.nodeId || null,
+          otherBranch: claim.branch || null,
+          expiresAt: claim.expiresAt,
+        });
+      }
     }
 
-    if (overlaps.length > 0 && !force) {
-      logEvent(paths, "claim_blocked", { agent, normalizedPaths, overlaps });
-      return { claimed: false, agent, overlaps };
+    // Architect role is ALWAYS decided by the human (especially when 2+ agents claim it).
+    if (isArchitectRole && !humanApproved) {
+      const reason = architectContenders.length > 0 ? "architect_conflict" : "architect_assignment";
+      const code = architectContenders.length > 0 ? "ARCHITECT_CONFLICT" : "ARCHITECT_NEEDS_HUMAN";
+      const escalation = {
+        id: `esc-${crypto.randomUUID().slice(0, 12)}`,
+        ts: new Date(nowMs).toISOString(),
+        status: "NEEDS_HUMAN",
+        kind: reason,
+        code,
+        agent,
+        nodeId,
+        role,
+        feature,
+        paths: normalizedPaths,
+        contenders: architectContenders,
+      };
+      appendJsonLineAtomic(paths.escalationsLog, escalation);
+      logEvent(paths, "human_escalation", { id: escalation.id, kind: reason, code, agent, nodeId, contenders: architectContenders.length });
+      return { claimed: false, needsHuman: true, code, escalationReason: reason, escalationId: escalation.id, agent, nodeId, overlaps, featureOverlaps, architectContenders };
+    }
+
+    // Any feature or path overlap MUST be escalated to the human (--force cannot bypass human approval).
+    if ((overlaps.length > 0 || featureOverlaps.length > 0) && !humanApproved) {
+      const reason = featureOverlaps.length > 0 ? "feature_overlap" : "path_overlap";
+      const escalation = {
+        id: `esc-${crypto.randomUUID().slice(0, 12)}`,
+        ts: new Date(nowMs).toISOString(),
+        status: "NEEDS_HUMAN",
+        kind: reason,
+        code: "OVERLAP_NEEDS_HUMAN",
+        agent,
+        nodeId,
+        feature,
+        paths: normalizedPaths,
+        overlaps,
+        featureOverlaps,
+      };
+      appendJsonLineAtomic(paths.escalationsLog, escalation);
+      logEvent(paths, "claim_blocked", { agent, normalizedPaths, feature, overlaps, featureOverlaps });
+      logEvent(paths, "human_escalation", { id: escalation.id, kind: reason, agent, nodeId, feature, overlapCount: overlaps.length, featureOverlapCount: featureOverlaps.length });
+      return { claimed: false, needsHuman: true, code: "OVERLAP_NEEDS_HUMAN", escalationReason: reason, escalationId: escalation.id, agent, nodeId, overlaps, featureOverlaps, architectContenders };
     }
 
     const ttlSec = ttlOverride || cfg.claimTtlSec || DEFAULT_CONFIG.claimTtlSec;
@@ -1473,44 +1556,69 @@ function cmdClaim(flags) {
       nodeId,
       model,
       role,
+      ...(feature ? { feature } : {}),
+      ...(humanApproved ? { humanApproved } : {}),
       branch,
       pr,
       paths: normalizedPaths,
       updatedAt: new Date(nowMs).toISOString(),
       expiresAt: new Date(nowMs + ttlSec * 1000).toISOString(),
-      forced: force && overlaps.length > 0,
+      forced: force && (overlaps.length > 0 || featureOverlaps.length > 0),
     };
     const claimFile = path.join(paths.claimsDir, `${agent}.json`);
     atomicWriteJson(claimFile, record);
     logEvent(paths, "claim_acquired", {
       agent,
+      nodeId,
       branch,
+      role,
+      feature,
       paths: normalizedPaths,
       forced: record.forced,
+      humanApproved: Boolean(humanApproved),
       overlapCount: overlaps.length,
+      featureOverlapCount: featureOverlaps.length,
     });
-    return { claimed: true, record, overlaps };
+    return { claimed: true, record, overlaps, featureOverlaps, architectContenders };
   });
 
   if (!outcome.claimed) {
-    const lines = [
-      `Claim BLOCKED for ${agent}: overlap with active claims (pass --force only after coordinating):`,
-      ...outcome.overlaps.map(
-        (o) =>
+    const lines = [];
+    if (outcome.code === "ARCHITECT_CONFLICT") {
+      lines.push(
+        `NEEDS_HUMAN [${outcome.escalationId}] ARCHITECT_CONFLICT: multiple agents claim role=architect. Ask the human to decide who is architect, then re-run only the chosen agent with --human-approved "<decision>":`,
+        ...outcome.architectContenders.map(
+          (c) => `  contender: ${c.otherNode ? `${c.otherNode}/` : ""}${c.otherAgent} (branch=${c.otherBranch || "-"}, expires=${c.expiresAt})`
+        )
+      );
+    } else if (outcome.code === "ARCHITECT_NEEDS_HUMAN") {
+      lines.push(
+        `NEEDS_HUMAN [${outcome.escalationId}] ARCHITECT_NEEDS_HUMAN: the architect role is always decided by the human. Ask the human first, then re-run with --human-approved "<decision>".`
+      );
+    } else {
+      lines.push(
+        `NEEDS_HUMAN [${outcome.escalationId}] Claim BLOCKED for ${agent}: feature/path overlap must be escalated to the human (--force cannot bypass). Re-run only after human approval with --human-approved "<decision>":`
+      );
+      for (const f of outcome.featureOverlaps) {
+        lines.push(
+          `  feature "${f.feature}" overlaps active claim held by ${f.otherNode ? `${f.otherNode}/` : ""}${f.otherAgent} (branch=${f.otherBranch || "-"}, paths=${f.otherPaths.join(",") || "-"}, expires=${f.expiresAt})`
+        );
+      }
+      for (const o of outcome.overlaps) {
+        lines.push(
           `  "${o.requestedPath}" overlaps "${o.otherPath}" held by ${o.otherNode ? `${o.otherNode}/` : ""}${o.otherAgent} (branch=${o.otherBranch || "-"}, expires=${o.expiresAt})`
-      ),
-    ];
+        );
+      }
+    }
     emit(outcome, asJson, lines);
     process.exitCode = 2;
     return;
   }
 
   emit(outcome, asJson, [
-    `Claimed ${outcome.record.paths.length} path(s) for ${agent} (branch=${outcome.record.branch || "-"}): ${outcome.record.paths.join(", ")}`,
-    ...(outcome.overlaps.length > 0
-      ? [
-          `WARNING: --force used despite ${outcome.overlaps.length} overlap(s).`,
-        ]
+    `Claimed ${outcome.record.paths.length} path(s) for ${agent} (branch=${outcome.record.branch || "-"}${outcome.record.feature ? `, feature=${outcome.record.feature}` : ""}${outcome.record.role ? `, role=${outcome.record.role}` : ""}): ${outcome.record.paths.join(", ")}`,
+    ...(outcome.record.humanApproved
+      ? [`Human approval recorded: ${outcome.record.humanApproved}`]
       : []),
   ]);
 }
