@@ -5,7 +5,7 @@
 //   coop-status.mjs progress --agent <name> --doing "<text>" --eta <minutes> [--done "<text>"]   an agent says where it is
 //   coop-status.mjs report [--json]                                                              print the status once
 //   coop-status.mjs serve [--every 5] [--watch] [--port 4317] [--host 127.0.0.1]                 write STATUS.md/STATUS.html & optional live SSE
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, watch, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join, resolve } from 'node:path';
@@ -378,6 +378,69 @@ export function watchBoard(dir, onChange, { debounceMs = 200, fallbackMs = 5000 
   };
 }
 
+/**
+ * Ensure one pinned `agent-coop · Live Status` thread exists in Antigravity (idempotent).
+ * Safe no-op outside Antigravity (never reads tokens from disk).
+ */
+export async function ensureAntigravityStatusThread(url, { env = process.env, fetchImpl = fetch, stateDir: dir } = {}) {
+  if (!env.ANTIGRAVITY_LS_ADDRESS || !env.ANTIGRAVITY_CSRF_TOKEN) {
+    return { status: 'skipped', reason: 'not-in-antigravity' };
+  }
+  const base = env.ANTIGRAVITY_LS_ADDRESS.startsWith('http') ? env.ANTIGRAVITY_LS_ADDRESS : `http://${env.ANTIGRAVITY_LS_ADDRESS}`;
+  const headers = {
+    'content-type': 'application/json; charset=utf-8',
+    'connect-protocol-version': '1',
+    'x-antigravity-csrf-token': env.ANTIGRAVITY_CSRF_TOKEN,
+  };
+  const call = async (method, body) => {
+    const res = await fetchImpl(`${base}/product.v1.ConversationService/${method}`, {
+      method: 'POST', headers, body: JSON.stringify(body),
+    });
+    if (!res.ok) throw new Error(`ConversationService/${method} returned HTTP ${res.status}`);
+    return res.json();
+  };
+  const title = 'agent-coop · Live Status';
+  const listed = await call('ListConversations', { pageSize: 50, includeArchived: false });
+  const existing = (listed.conversations ?? []).find((c) => c.annotations?.title === title || c.metadata?.tags?.includes('agent-coop-status'));
+  if (existing) {
+    if (!existing.annotations?.pinned) {
+      await call('UpdateConversation', { conversationId: existing.id, annotations: { title, pinned: true } });
+      return { status: 'pinned', id: existing.id };
+    }
+    return { status: 'exists', id: existing.id };
+  }
+  const statusMd = dir ? join(dir, 'STATUS.md') : 'STATUS.md';
+  const body = {
+    title,
+    model: 'flash_lite',
+    tags: ['agent-coop', 'agent-coop-status'],
+    prompt: [{ text: `Pinned agent-coop status thread.\n- Live SSE dashboard (0 tokens): ${url}\n- Markdown report: ${statusMd}\nReply with just those links.` }],
+  };
+  if (env.ANTIGRAVITY_PROJECT_ID) body.projectId = env.ANTIGRAVITY_PROJECT_ID;
+  const created = await call('CreateConversation', body);
+  const id = created.conversation?.id;
+  if (id) await call('UpdateConversation', { conversationId: id, annotations: { title, pinned: true } });
+  return { status: 'created', id };
+}
+
+function openBrowser(url) {
+  const cmd = process.platform === 'win32' ? 'explorer.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open';
+  try {
+    const child = spawn(cmd, [url], { detached: true, stdio: 'ignore', windowsHide: true });
+    child.on('error', () => {});
+    child.unref();
+  } catch { /* Opening the browser is strictly best-effort. */ }
+}
+
+/** Format startup guidance so every user knows how to pin the dashboard & coordinator threads. */
+export function startupNotice(url, dir) {
+  return [
+    `agent-coop live board: ${url}  (STATUS.md: ${join(dir, 'STATUS.md')})`,
+    '  Pin this tab in your browser (0 LLM tokens, live SSE updates).',
+    '  Antigravity: pass --pin-antigravity to auto-pin one status thread. Claude & Codex: pin manually (no external pin API).',
+  ].join('\n');
+}
+
 /** Start a read-only strict-loopback HTTP + SSE live board server. */
 export async function startLiveServer({ dir, cwd, node, port = DEFAULT_PORT, host = '127.0.0.1', debounceMs = 200, fallbackMs = 5000, keepAliveMs = 15_000 }) {
   if (!LOOPBACK_HOSTS.has(host)) {
@@ -494,7 +557,14 @@ async function main([command, ...rest]) {
       const host = typeof flags.host === 'string' ? flags.host : '127.0.0.1';
       const fallbackMs = flags.watch ? 5000 : Math.max(1, Number(flags.every ?? 5)) * MIN;
       const live = await startLiveServer({ dir, cwd: flags.cwd, node: flags.node, port, host, fallbackMs });
-      console.log(`agent-coop live board: ${live.url}`);
+      console.log(startupNotice(live.url, dir));
+      if (flags['pin-antigravity']) {
+        try {
+          const pin = await ensureAntigravityStatusThread(live.url, { stateDir: dir });
+          console.log(`  Antigravity status thread: ${pin.status}${pin.id ? ` (${pin.id})` : pin.reason ? ` (${pin.reason})` : ''}`);
+        } catch (e) { console.log(`  Antigravity auto-pin skipped: ${e.message}`); }
+      }
+      if (flags.open) openBrowser(live.url);
       const shutdown = async () => { await live.close(); process.exit(0); };
       process.once('SIGINT', shutdown);
       process.once('SIGTERM', shutdown);

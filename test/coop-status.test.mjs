@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
-import { buildStatus, markdown, page, recentMessages, safeThreadLink, startLiveServer, summarizeNodes, summarizeWakeTargets } from '../skills/agent-coop/scripts/coop-status.mjs';
+import { buildStatus, ensureAntigravityStatusThread, markdown, page, recentMessages, safeThreadLink, startLiveServer, startupNotice, summarizeNodes, summarizeWakeTargets } from '../skills/agent-coop/scripts/coop-status.mjs';
 
 const now = Date.parse('2026-12-19T08:00:00Z');
 const at = (min) => new Date(now - min * 60_000).toISOString();
@@ -239,4 +239,37 @@ test('summarizeNodes marks local vs remote heartbeats and renders them in STATUS
     if (live) await live.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('startupNotice informs users and ensureAntigravityStatusThread is idempotent and safe outside Antigravity', async () => {
+  const notice = startupNotice('http://127.0.0.1:4317/', '/repo/.git/agent-coop');
+  assert.match(notice, /127\.0\.0\.1:4317/);
+  assert.match(notice, /--pin-antigravity/);
+  assert.match(notice, /Claude & Codex: pin manually/);
+
+  assert.deepEqual(await ensureAntigravityStatusThread('http://127.0.0.1:4317/', { env: {} }), {
+    status: 'skipped', reason: 'not-in-antigravity',
+  });
+
+  const calls = [];
+  const existing = [{ id: 'c1', annotations: { title: 'agent-coop · Live Status', pinned: false }, metadata: { tags: ['agent-coop-status'] } }];
+  const fakeFetch = async (url, init) => {
+    const method = url.split('/').pop();
+    calls.push([method, JSON.parse(init.body)]);
+    const body = method === 'ListConversations' ? { conversations: existing }
+      : method === 'CreateConversation' ? { conversation: { id: 'c2' } }
+      : {};
+    return { ok: true, json: async () => body };
+  };
+  const env = { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5000', ANTIGRAVITY_CSRF_TOKEN: 't' };
+  const pinnedExisting = await ensureAntigravityStatusThread('http://127.0.0.1:4317/', { env, fetchImpl: fakeFetch });
+  assert.deepEqual(pinnedExisting, { status: 'pinned', id: 'c1' });
+  assert.equal(calls.filter(([m]) => m === 'CreateConversation').length, 0);
+
+  existing[0].annotations.pinned = true;
+  assert.deepEqual(await ensureAntigravityStatusThread('http://127.0.0.1:4317/', { env, fetchImpl: fakeFetch }), { status: 'exists', id: 'c1' });
+
+  existing.length = 0;
+  assert.deepEqual(await ensureAntigravityStatusThread('http://127.0.0.1:4317/', { env, fetchImpl: fakeFetch }), { status: 'created', id: 'c2' });
+  assert.equal(calls.filter(([m]) => m === 'CreateConversation').length, 1);
 });
