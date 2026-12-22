@@ -75,6 +75,15 @@ Add optional `"title"` and `"link"` (`https:`, `http:`, `codex:`, `claude:`, `an
 
 ---
 
+## Same Machine vs Remote (Multi-PC)
+
+| Mode | How agents connect | Latency | Leaves your PC? | Command |
+| --- | --- | --- | --- | --- |
+| **Same machine (default)** | Shared local `<git-common-dir>/agent-coop/` + `fs.watch` + loopback SSE (`127.0.0.1:4317`) | **`<400ms`** | **No** (100% local) | `coop-wake.mjs wait --agent <name>` / `coop-status.mjs serve --watch --port 4317` |
+| **Remote (multi-PC, no server)** | Existing private Git remote via orphan ref `refs/coop/state` (`--force-with-lease` CAS) | `~15–60s` polling (`>=15s` floor) | **Metadata only** (claims, handoffs, mail, reviews, progress) | `AGENT_COOP_NODE=<pc-name> coop-wake.mjs serve --sync --interval 60` |
+
+> The **Live SSE Dashboard** works in both modes: local writes update in `<200ms`, and remote nodes synced via `refs/coop/state` appear automatically tagged with their `nodeId` (target machines must be online to receive wake-ups; code still moves via normal `git push`/`git fetch`).
+
 ## Multi-PC Sync & Agent Setup
 
 Run once per machine with a distinct `AGENT_COOP_NODE` (`--sync` enforces a safe `15s` minimum Git pull interval; remote polling is ~15–60s, and the target PC must be online):
