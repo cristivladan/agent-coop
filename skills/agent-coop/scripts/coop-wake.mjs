@@ -337,6 +337,7 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
     let prs = [];
     if (!architectConflict && targets.some((t) => t.architect)) try { prs = await openPrs(config); } catch { /* Board only. */ }
     const report = [];
+    const finalHeartbeats = [];
     for (const target of targets) {
       const path = join(home, target.name + '.json');
       const now = Date.now();
@@ -369,13 +370,23 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
       if (reviews.length) row.reviews = reviews;
       report.push({ target: target.name, ...row, ...(dry ? wakeHealth(dir, target.name, now) : {}) });
       if (!dry) {
-        const summary = reviews.map(r => r.sha.slice(0, 8) + ' ' + r.state).join(', ');
-        write(join(home, target.name + '.service.json'), { at: Date.now(), pid: process.pid, intervalSec, action: row.action,
-          ...(summary ? { reviews: 'Reviews · ' + summary.slice(0, 240) } : {}) });
+        const heartbeat = () => {
+          const summary = reviews.map(r => r.sha.slice(0, 8) + ' ' + r.state).join(', ');
+          write(join(home, target.name + '.service.json'), { at: Date.now(), pid: process.pid, intervalSec, action: row.action,
+            ...(summary ? { reviews: 'Reviews · ' + summary.slice(0, 240) } : {}) });
+        };
+        heartbeat();
+        if (!background && reviews.length) finalHeartbeats.push(heartbeat);
         if (attempted) {
           appendFileSync(join(home, 'log.jsonl'), JSON.stringify({ ts: new Date(now).toISOString(), target: target.name, ...row }) + '\n');
         }
       }
+    }
+    // A one-shot worker has no following pass to publish settled job states.
+    // Wait here only after dispatching every route so peers still run together.
+    if (finalHeartbeats.length) {
+      await Promise.all(tasks.values());
+      for (const heartbeat of finalHeartbeats) heartbeat();
     }
     return { report, intervalSec, ...(syncError ? { syncError } : {}) };
   } finally {

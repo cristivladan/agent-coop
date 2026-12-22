@@ -285,3 +285,14 @@ test('an interrupted review is visible after restart and never silently replayed
   }
   assert.equal(sent.length, 0);
 });
+
+test('one-shot service health reports the final result instead of a stale running job', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  configure([{ ...route, reviewPool: pool }]);
+  request('unavailable');
+  const [row] = await step({}, { cwd: dir, once: true });
+  assert.equal(row.reviews[0].state, 'diff-unavailable');
+  const [status] = await step({}, { 'dry-run': true });
+  assert.match(status.delivery, /aaaaaaaa diff-unavailable/);
+  assert.doesNotMatch(status.delivery, /running/);
+});
