@@ -21,14 +21,15 @@ export function reviewKeys(dir) {
 
 // A capsule's default HEAD may be unrelated to a batch listed in its body.
 // Leave ambiguous or unpinned requests on the existing delivery path.
+const requestText = h => [h.goal, h.notes, h.verifyCmd, h.verify].join('\n');
 function reviewable(h) {
   if (!['review', 'blind-review'].includes(h.mode) || typeof h.commitSha !== 'string'
-      || !fullSha.test(h.commitSha) || !/^[a-z0-9_][a-z0-9_.-]*$/i.test(h.fromAgent)
-      || typeof h.fromAgent !== 'string' || typeof h.toAgent !== 'string') return false;
-  const text = [h.goal, h.notes, h.verifyCmd].join('\n');
+      || !fullSha.test(h.commitSha) || typeof h.fromAgent !== 'string'
+      || !/^[a-z0-9_][a-z0-9_.-]*$/i.test(h.fromAgent) || typeof h.toAgent !== 'string') return false;
+  const text = requestText(h);
   // A legacy handoff may have inherited the sender's checkout HEAD even
   // though its goal names another PR head using a short SHA.
-  for (const [, head] of text.matchAll(/\bhead(?:\s+sha)?[\s:=]+([a-f0-9]{7,40})\b/gi)) {
+  for (const [, head] of text.matchAll(/\bhead(?:\s+sha)?[\s:=]+['"`]*([a-f0-9]{7,40})\b/gi)) {
     if (!h.commitSha.toLowerCase().startsWith(head.toLowerCase())) return false;
   }
   return (text.match(/\b[a-f0-9]{40}\b/gi) ?? []).every(s => s.toLowerCase() === h.commitSha.toLowerCase());
@@ -36,7 +37,7 @@ function reviewable(h) {
 
 const handoffKey = h => deliveryKey({ id: h.id, from: h.fromAgent, to: h.toAgent, created: Date.parse(h.createdAt) });
 
-export function splitReviews(board, target, now, options) {
+export function splitReviews(board, target, now, options, consumed = () => false) {
   const pool = target.reviewPool;
   const cutoff = Math.max(Date.parse(target.since) || 0, now - options.maxAgeHours * 3600000);
   const requests = new Map(), resolved = new Set(), seen = new Set();
@@ -46,8 +47,8 @@ export function splitReviews(board, target, now, options) {
     // Board prose must never choose the identity recorded by the gate.
     const aliases = pool?.authorAliases ?? {};
     const author = Object.hasOwn(aliases, h.fromAgent) ? aliases[h.fromAgent] : h.fromAgent;
-    if (pool && [...String(h.goal).matchAll(/--author[=\s]+([\w.-]+)/gi)]
-      .some(([, requested]) => requested.toLowerCase() !== author.toLowerCase())) return true;
+    if (pool && [...requestText(h).matchAll(/--author\b(?:[=\s]+['"`]*([\w.-]+))?/gi)]
+      .some(([, requested]) => requested?.toLowerCase() !== author.toLowerCase())) return true;
     const sha = h.commitSha.toLowerCase();
     const id = key(author, reviewer, sha);
     if (target.agents.some(a => typeof a === 'string' && [author.toLowerCase(), h.fromAgent.toLowerCase()].includes(a.toLowerCase()))
@@ -58,6 +59,9 @@ export function splitReviews(board, target, now, options) {
     }
     const created = Date.parse(h.createdAt);
     if (!(created > cutoff)) return false;
+    // A previous delivery may be confirmed without a review. It cannot
+    // stand in for a subsequent request, even across a pool cutover.
+    if (consumed(h)) return false;
     if (seen.has(id)) return false;
     if (!pool || created <= Date.parse(pool.since)) {
       seen.add(id);
@@ -107,7 +111,9 @@ export async function reviewSession(target, config, prompt, execute = spawnWithS
     if (!command) {
       switch (target.via) {
         case 'codex':
-          command = [await codexPath(config), 'exec', '--ephemeral', '--skip-git-repo-check', '--sandbox', 'read-only', '-'];
+          command = [await codexPath(config), 'exec', '--ephemeral', '--skip-git-repo-check', '--sandbox', 'read-only',
+            '--ignore-user-config', '--no-subagents', '--disable', 'shell_tool', '--disable', 'unified_exec',
+            '--disable', 'view_image', '--disable', 'apps', '--disable', 'plugins', '-c', 'web_search="disabled"', '-'];
           break;
         case 'claude':
           command = ['claude', '-p', '--tools', '', '--strict-mcp-config', '--no-session-persistence'];
@@ -122,6 +128,7 @@ export async function reviewSession(target, config, prompt, execute = spawnWithS
         case 'grok':
           // Grok headless does not consume stdin. Never put source in argv.
           writeFileSync(join(cwd, 'review.txt'), prompt, { mode: 0o600 });
+          // Use a nonempty allowlist, deny its only entry, and deny MCP separately.
           command = ['grok', '--prompt-file', 'review.txt', '--max-turns', '1', '--no-subagents',
             '--disable-web-search', '--tools', 'read_file', '--deny', 'Read(*)', '--deny', 'MCPTool(*)'];
           stdinText = '';
@@ -189,7 +196,7 @@ export function scheduleReviews({ dir, cwd, target, board, config, options, now,
   let changed = false;
   for (const [id, item] of Object.entries(state.items)) {
     if (item.state === 'running') {
-      if (dry || tasks.has(file + id)) running++;
+      if (dry || tasks.has(file + ':' + id)) running++;
       else { item.state = 'unknown'; changed = true; }
     } else if (!requested.has(id) && item.at < now - options.maxAgeHours * 3600000) {
       delete state.items[id];
@@ -235,8 +242,8 @@ export function scheduleReviews({ dir, cwd, target, board, config, options, now,
         row.state = outcome;
       })
       .catch(() => { row.state = 'unknown'; })
-      .finally(() => tasks.delete(file + id));
-    tasks.set(file + id, task);
+      .finally(() => tasks.delete(file + ':' + id));
+    tasks.set(file + ':' + id, task);
   }
   if (changed && !dry) save(file, state);
   return jobs;

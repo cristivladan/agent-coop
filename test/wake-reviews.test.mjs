@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { pass } from '../skills/agent-coop/scripts/coop-wake.mjs';
+import { lastActive, pass } from '../skills/agent-coop/scripts/coop-wake.mjs';
 import { reviewSession } from '../skills/agent-coop/scripts/wake-reviews.mjs';
 
 const sha = 'a'.repeat(40);
@@ -228,6 +228,31 @@ test('native providers use isolated sessions and provider-specific input formats
   }
 });
 
+test('unreadable verdicts block automated reviews without blocking unrelated delivery or manual wait', async t => {
+  const { dir, configure, put, request, step } = fixture(t);
+  configure([{ ...route, reviewPool:pool }]);
+  request('review');
+  request('ordinary',{mode:'handoff'});
+  put('reviews.jsonl','{broken\n');
+  const [row] = await step({}, {cwd:dir});
+  assert.equal(row.reviews, undefined);
+  assert.match(row.reviewError,/unavailable/);
+  assert.deepEqual(row.mail.sort(), ['ordinary','review']);
+  const script=join(import.meta.dirname,'../skills/agent-coop/scripts/coop-wake.mjs');
+  put('wake.json','{broken\n');
+  const out=execFileSync(process.execPath,[script,'wait','--agent','codex','--max-min','0.001','--state-dir',dir],{encoding:'utf8'});
+  assert.match(out,/ordinary/);
+  assert.match(out,/review/);
+});
+test('Codex sessions disable shell execution and user integrations', async () => {
+  await reviewSession({...route, reviewPool:pool},{codexPath:process.execPath},'review',async ({args})=>{
+    assert.ok(args.includes('--ignore-user-config'));
+    assert.ok(args.includes('shell_tool') && args.includes('--disable'));
+    assert.ok(args.includes('read-only'));
+    return { exitCode:0, stdout:'{}' };
+  });
+});
+
 test('bad limits, ambiguous reviewers and unsafe commands are rejected before any dispatch', async t => {
   const { configure, request, step } = fixture(t);
   request('bad');
@@ -359,6 +384,56 @@ test('a concurrent verdict by a sibling alias is final for the whole pool', asyn
   await step({ session }, { cwd });
   assert.deepEqual(records(dir).map(r => r.reviewer), ['desk']);
   assert.equal((await step({}, { cwd, 'dry-run': true }))[0].reviews, undefined);
+});
+
+test('a follow-up after an ack stays actionable with or without a pool cutover', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const ago = ms => new Date(Date.now() - ms).toISOString();
+  request('first', { createdAt: ago(60000) });
+  await step();
+  const [id] = Object.keys(JSON.parse(readFileSync(join(dir, 'wake/audit.json'), 'utf8')).items);
+  request(id, { fromAgent: 'codex', toAgent: 'alice', mode: 'ack' });
+  request('follow-up');
+  const [plain] = await step({}, { 'dry-run': true });
+  assert.deepEqual(plain.mail, ['follow-up']);
+  configure([{ ...route, reviewPool: { ...pool, since: ago(30000) } }]);
+  const [after] = await step({}, { 'dry-run': true });
+  assert.deepEqual(after.reviews.map(r => r.ids), [['follow-up']]);
+});
+
+test('activity consumes older primary requests without hiding a follow-up, background verdicts do not', async t => {
+  const { configure, request, step, put } = fixture(t);
+  configure([{ via: 'claude', agents: ['claude'], port: 4321, name: 'reviewer' }]);
+  request('first', { toAgent: 'claude', createdAt: new Date(Date.now() - 60000).toISOString() });
+  const event = { type: 'review_recorded', reviewer: 'claude', ts: new Date(Date.now() - 30000).toISOString() };
+  assert.equal(lastActive({ events: [{ ...event, source: 'review-pool' }] }, ['claude']), 0);
+  put('events.jsonl', JSON.stringify(event) + '\n');
+  request('second', { toAgent: 'claude' });
+  assert.deepEqual((await step())[0].mail, ['second']);
+});
+
+test('a custom reviewer cannot omit the provider or map its own aliases into the author', async t => {
+  const { configure, step } = fixture(t);
+  const reviewPool = { ...pool, reviewer: 'ag' };
+  const target = { name: 'ag', via: 'antigravity', agents: ['ag'], reviewPool };
+  configure([target]);
+  await assert.rejects(step(), /invalid reviewPool/);
+  for (const authorAliases of [{ 'antigravity-bot': 'bob' }, { bob: 'antigravity-bot' }, { bob: 'desk' }]) {
+    configure([{ ...target, agents: ['ag', 'antigravity', 'Desk'], reviewPool: { ...reviewPool, authorAliases } }]);
+    await assert.rejects(step(), /invalid reviewPool/);
+  }
+});
+
+test('quoted, conflicting author or head in any request field stays on the primary route', async t => {
+  const { configure, request, step } = fixture(t);
+  configure([{ ...route, reviewPool: pool }]);
+  request('one', { notes: '--author "bob"' });
+  request('two', { verifyCmd: "--author='bob'" });
+  request('three', { goal: 'PR head `bbbbbbbb`' });
+  request('four', { goal: 'Please record --author="alice"' });
+  const [row] = await step({}, { 'dry-run': true });
+  assert.deepEqual(row.mail.sort(), ['one', 'three', 'two']);
+  assert.deepEqual(row.reviews.map(r => r.ids), [['four']]);
 });
 
 test('a duplicate across the cutover stays on one route', async t => {

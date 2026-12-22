@@ -53,6 +53,14 @@ export function readBoard(dir) {
   };
 }
 
+// A damaged review log disables automatic verdicts. Ordinary messages
+// and manual wait must still reach their recipients.
+function wakeSnapshot(dir) {
+  const board = readBoard(dir);
+  try { return { ...board, reviewed: reviewKeys(dir) }; }
+  catch { return { ...board, reviewed: new Set(), reviewError: 'Review log unavailable' }; }
+}
+
 /** When the agent last did something itself. Being written to is not doing something. */
 export function lastActive(board, agents) {
   let last = 0;
@@ -211,6 +219,24 @@ function write(path, value) {
   renameSync(tmp, path);
 }
 
+function splitForDelivery(dir, board, target, now, options) {
+  if (target.via !== 'codex' || target.architect) {
+    const active = new Map(target.agents.map(a => [a, lastActive(board, [a])]));
+    return splitReviews(board, target, now, options, h => {
+      const created = Date.parse(h.createdAt);
+      return (!target.reviewPool || created <= Date.parse(target.reviewPool.since)) && created <= active.get(h.toAgent);
+    });
+  }
+  const items = readJson(join(dir, 'wake', target.name + '.json'), {}).items ?? {};
+  const acks = new Map(board.handoffs.filter(h => h.mode === 'ack').map(h => [h.id, h]));
+  return splitReviews(board, target, now, options, h => {
+    const id = 'wake-ack-' + hash([target.thread, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent]);
+    const reply = acks.get(id);
+    return items[id]?.state === 'confirmed' || (reply?.fromAgent === h.toAgent && reply.toAgent === h.fromAgent
+      && Date.parse(reply.createdAt) >= (items[id]?.at ?? Date.parse(h.createdAt)));
+  });
+}
+
 // A queue acceptance is durable. Never enqueue it again to recover a missing receipt.
 // Only a matching ack from the addressed alias to the original sender confirms an item.
 async function codexPass({ dir, path, target, board, options, now, config, dry, send }) {
@@ -326,14 +352,14 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
     if (!dry) {
       for (const [name, release] of workers) {
         if (!targets.some(t => t.name === name)
-            && ![...tasks.keys()].some(k => k.startsWith(join(home, 'reviews', name + '.json')))) {
+            && ![...tasks.keys()].some(k => k.startsWith(join(home, 'reviews', name + '.json') + ':'))) {
           release();
           workers.delete(name);
         }
       }
       for (const { name } of targets) if (!workers.has(name)) workers.set(name, claimWorker(home, name));
     }
-    const snapshot = { ...readBoard(dir), reviewed: reviewKeys(dir) };
+    const snapshot = wakeSnapshot(dir);
     let prs = [];
     if (!architectConflict && targets.some((t) => t.architect)) try { prs = await openPrs(config); } catch { /* Board only. */ }
     const report = [];
@@ -341,8 +367,9 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
     for (const target of targets) {
       const path = join(home, target.name + '.json');
       const now = Date.now();
-      const board = splitReviews(snapshot, target, now, options);
-      const reviews = target.reviewPool && !(architectConflict && target.architect)
+      const routing = snapshot.reviewError ? { ...target, reviewPool: undefined } : target;
+      const board = splitForDelivery(dir, snapshot, routing, now, options);
+      const reviews = routing.reviewPool && !(architectConflict && target.architect)
         ? scheduleReviews({ dir, cwd: resolve(flags.cwd ?? process.cwd()), target, board,
           config, options, now, dry, tasks, session }) : [];
       let row, attempted = false;
@@ -368,10 +395,11 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
         row = { action, ...(result.why ? { why: result.why } : {}), mail: (result.mail ?? []).map(m => m.id), prs: (result.untested ?? []).map(p => p.number) };
       }
       if (reviews.length) row.reviews = reviews;
+      if (snapshot.reviewError) row.reviewError = snapshot.reviewError;
       report.push({ target: target.name, ...row, ...(dry ? wakeHealth(dir, target.name, now) : {}) });
       if (!dry) {
         const heartbeat = () => {
-          const summary = reviews.map(r => r.sha.slice(0, 8) + ' ' + r.state).join(', ');
+          const summary = row.reviewError ?? reviews.map(r => r.sha.slice(0, 8) + ' ' + r.state).join(', ');
           write(join(home, target.name + '.service.json'), { at: Date.now(), pid: process.pid, intervalSec, action: row.action,
             ...(summary ? { reviews: 'Reviews · ' + summary.slice(0, 240) } : {}) });
         };
@@ -465,19 +493,20 @@ async function main(argv) {
         } catch { /* Remote unavailable right now; keep checking local board and retry next tick. */ }
       }
       const now = Date.now();
-      let board = { ...readBoard(dir), reviewed: reviewKeys(dir) };
-      const config = existsSync(join(dir, 'wake.json')) ? loadWakeConfig(dir) : null;
+      let board = wakeSnapshot(dir);
+      let config;
+      try { config = loadWakeConfig(dir); } catch { /* wait also works without a valid local service. */ }
       const options = { ...DEFAULTS, ...config?.options };
-      if (config) {
+      if (config && !board.reviewError) {
         for (const target of config.targets) {
           if (!target.paused && target.reviewPool && target.agents.some(a => agents.includes(a))
               && wakeHealth(dir, target.name, now).service.startsWith('Running')) {
-            board = splitReviews(board, target, now, options);
+            board = splitForDelivery(dir, board, target, now, options);
             scheduleReviews({ dir, target, board, options, now, dry: true, tasks: new Map(), waitingFor: agents });
           }
         }
       }
-      const mail = pending(splitReviews(board, { agents }, now, options), agents, now, options);
+      const mail = pending(splitForDelivery(dir, board, { agents }, now, options), agents, now, options);
       if (mail.length) { console.log(message({ agents }, { mail, untested: [] })); return; }
       if (Date.now() >= until) { console.log('Nothing new on the board.'); return; }
       const remainingMs = Number.isFinite(until) ? Math.max(50, Math.min(intervalSec * 1000, until - Date.now())) : intervalSec * 1000;

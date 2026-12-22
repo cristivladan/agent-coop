@@ -32,14 +32,16 @@ export function loadWakeConfig(dir, flags = {}) {
       const reviewer = pool?.reviewer ?? (t.via === 'command' ? undefined : t.via);
       const provider = t.via === 'command' ? reviewer : t.via;
       const authorNames = pool?.authorAliases;
+      const isReviewer = name => name.startsWith(provider + '-')
+        || t.agents.some(alias => typeof alias === 'string' && alias.toLowerCase() === name);
       const validName = s => typeof s === 'string' && /^[a-z0-9][a-z0-9._-]{0,79}$/.test(s);
       if (!pool || typeof pool !== 'object' || Array.isArray(pool)
           || !['codex', 'claude', 'antigravity', 'grok', 'command'].includes(t.via)
-          || !validName(reviewer) || !t.agents.includes(reviewer)
+          || !validName(reviewer) || !t.agents.includes(reviewer) || !t.agents.includes(provider)
           || (!t.paused && (reviewers.has(provider) || reviewers.has(reviewer)))
           || (authorNames !== undefined && (!authorNames || typeof authorNames !== 'object'
             || Array.isArray(authorNames) || Object.entries(authorNames).some(([sender, author]) =>
-              !validName(sender) || !validName(author) || t.agents.includes(sender) || t.agents.includes(author)
+              !validName(sender) || !validName(author) || isReviewer(sender) || isReviewer(author)
               || Object.hasOwn(authorNames, author))))
           || !Number.isInteger(pool.maxParallel) || pool.maxParallel < 1 || pool.maxParallel > 3
           || (pool.since !== undefined && (typeof pool.since !== 'string' || !Number.isFinite(Date.parse(pool.since))))
