@@ -1,0 +1,170 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 710" width="1120" height="710" role="img" aria-label="Emulated screenshot of the agent-coop Live SSE Dashboard">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <filter id="shadow" x="-5%" y="-5%" width="110%" height="112%">
+      <feDropShadow dx="0" dy="14" stdDeviation="18" flood-color="#020617" flood-opacity="0.55"/>
+    </filter>
+  </defs>
+
+  <rect width="1120" height="710" rx="18" fill="url(#bg)"/>
+
+  <!-- Browser Window Chrome -->
+  <g filter="url(#shadow)">
+    <rect x="28" y="24" width="1064" height="662" rx="14" fill="#0F172A" stroke="#334155" stroke-width="1.5"/>
+    <path d="M28 38 a14 14 0 0 1 14 -14 h1036 a14 14 0 0 1 14 14 v34 h-1064 z" fill="#1E293B"/>
+    <line x1="28" y1="72" x2="1092" y2="72" stroke="#334155" stroke-width="1"/>
+
+    <!-- Window Dots -->
+    <circle cx="52" cy="48" r="6" fill="#EF4444"/>
+    <circle cx="72" cy="48" r="6" fill="#F59E0B"/>
+    <circle cx="92" cy="48" r="6" fill="#10B981"/>
+
+    <!-- Pinned Tab Pill -->
+    <rect x="118" y="34" width="164" height="28" rx="7" fill="#0F172A" stroke="#334155" stroke-width="1"/>
+    <circle cx="134" cy="48" r="4" fill="#34D399"/>
+    <text x="145" y="52" font-family="Segoe UI, system-ui, sans-serif" font-size="11.5" font-weight="600" fill="#E2E8F0">Agents · live (pinned)</text>
+
+    <!-- Address Bar -->
+    <rect x="298" y="34" width="520" height="28" rx="7" fill="#0F172A" stroke="#334155" stroke-width="1"/>
+    <rect x="309" y="42" width="10" height="10" rx="2" fill="none" stroke="#34D399" stroke-width="1.4"/>
+    <text x="326" y="52" font-family="Consolas, ui-monospace, monospace" font-size="12" fill="#94A3B8">http://<tspan fill="#E2E8F0">127.0.0.1:4317</tspan>/</text>
+
+    <!-- Zero Token Label -->
+    <rect x="920" y="35" width="152" height="26" rx="13" fill="#052E24" stroke="#059669" stroke-width="1"/>
+    <text x="996" y="52" text-anchor="middle" font-family="Segoe UI, system-ui, sans-serif" font-size="11" font-weight="600" fill="#34D399">0 LLM tokens · read-only</text>
+  </g>
+
+  <!-- Page Header -->
+  <text x="64" y="114" font-family="Segoe UI, system-ui, sans-serif" font-size="24" font-weight="700" fill="#F8FAFC">Agents</text>
+  <text x="64" y="136" font-family="Segoe UI, system-ui, sans-serif" font-size="12.5" fill="#94A3B8">Updated 18:55:12 · Estimates are each agent's own · Watching <tspan font-family="Consolas, monospace" fill="#CBD5E1">handoffs/</tspan>, <tspan font-family="Consolas, monospace" fill="#CBD5E1">mail.jsonl</tspan>, <tspan font-family="Consolas, monospace" fill="#CBD5E1">claims/</tspan>, <tspan font-family="Consolas, monospace" fill="#CBD5E1">locks/</tspan></text>
+
+  <!-- Live SSE Badge -->
+  <rect x="938" y="92" width="118" height="30" rx="15" fill="#064E3B" stroke="#10B981" stroke-width="1.2"/>
+  <circle cx="957" cy="107" r="4.5" fill="#34D399"/>
+  <text x="970" y="111" font-family="Segoe UI, system-ui, sans-serif" font-size="12" font-weight="600" fill="#A7F3D0">Live SSE</text>
+
+  <!-- Section 1: Agents Table -->
+  <rect x="64" y="156" width="992" height="176" rx="10" fill="#111827" stroke="#1E293B" stroke-width="1"/>
+  <rect x="64" y="156" width="992" height="34" rx="10" fill="#1E293B"/>
+  <text x="82" y="177" font-family="Segoe UI, system-ui, sans-serif" font-size="11.5" font-weight="600" fill="#94A3B8">AGENT</text>
+  <text x="275" y="177" font-family="Segoe UI, system-ui, sans-serif" font-size="11.5" font-weight="600" fill="#94A3B8">STATE</text>
+  <text x="415" y="177" font-family="Segoe UI, system-ui, sans-serif" font-size="11.5" font-weight="600" fill="#94A3B8">DONE (LAST 5 MIN)</text>
+  <text x="680" y="177" font-family="Segoe UI, system-ui, sans-serif" font-size="11.5" font-weight="600" fill="#94A3B8">DOING NOW</text>
+  <text x="930" y="177" font-family="Segoe UI, system-ui, sans-serif" font-size="11.5" font-weight="600" fill="#94A3B8">STILL NEEDS</text>
+
+  <!-- Row 1 -->
+  <line x1="64" y1="236" x2="1056" y2="236" stroke="#1E293B" stroke-width="1"/>
+  <text x="82" y="213" font-family="Segoe UI, system-ui, sans-serif" font-size="13" font-weight="600" fill="#F8FAFC">claude-coordinator</text>
+  <text x="82" y="228" font-family="Consolas, monospace" font-size="10.5" fill="#64748B">mac-mini · main</text>
+  <text x="275" y="213" font-family="Segoe UI, system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#34D399">working</text>
+  <text x="275" y="228" font-family="Segoe UI, system-ui, sans-serif" font-size="10.5" fill="#64748B">seen 0 min ago</text>
+  <text x="415" y="213" font-family="Segoe UI, system-ui, sans-serif" font-size="12" fill="#CBD5E1">message pr42-tests to codex-api</text>
+  <text x="415" y="228" font-family="Segoe UI, system-ui, sans-serif" font-size="10.5" fill="#64748B">review approve a1b2c3d4</text>
+  <text x="680" y="213" font-family="Segoe UI, system-ui, sans-serif" font-size="12" fill="#E2E8F0">running full integration suite</text>
+  <text x="680" y="228" font-family="Segoe UI, system-ui, sans-serif" font-size="10.5" fill="#38BDF8">heavy slot for 4 min</text>
+  <text x="930" y="218" font-family="Segoe UI, system-ui, sans-serif" font-size="12" fill="#E2E8F0">about 6 min</text>
+
+  <!-- Row 2 -->
+  <line x1="64" y1="282" x2="1056" y2="282" stroke="#1E293B" stroke-width="1"/>
+  <text x="82" y="259" font-family="Segoe UI, system-ui, sans-serif" font-size="13" font-weight="600" fill="#F8FAFC">codex-api</text>
+  <text x="82" y="274" font-family="Consolas, monospace" font-size="10.5" fill="#64748B">win-laptop · feat/auth</text>
+  <text x="275" y="259" font-family="Segoe UI, system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#34D399">working</text>
+  <text x="275" y="274" font-family="Segoe UI, system-ui, sans-serif" font-size="10.5" fill="#64748B">seen 1 min ago</text>
+  <text x="415" y="259" font-family="Segoe UI, system-ui, sans-serif" font-size="12" fill="#CBD5E1">commit 448539e Rotate cookies</text>
+  <text x="415" y="274" font-family="Segoe UI, system-ui, sans-serif" font-size="10.5" fill="#64748B">mail answer api-q1 to all</text>
+  <text x="680" y="259" font-family="Segoe UI, system-ui, sans-serif" font-size="12" fill="#E2E8F0">edge-case unit tests (auth)</text>
+  <text x="930" y="264" font-family="Segoe UI, system-ui, sans-serif" font-size="12" fill="#E2E8F0">about 3 min</text>
+
+  <!-- Row 3 -->
+  <text x="82" y="305" font-family="Segoe UI, system-ui, sans-serif" font-size="13" font-weight="600" fill="#F8FAFC">antigravity-ui</text>
+  <text x="82" y="320" font-family="Consolas, monospace" font-size="10.5" fill="#64748B">win-laptop · feat/board</text>
+  <text x="275" y="305" font-family="Segoe UI, system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#FBBF24">quiet</text>
+  <text x="275" y="320" font-family="Segoe UI, system-ui, sans-serif" font-size="10.5" fill="#64748B">seen 14 min ago</text>
+  <text x="415" y="310" font-family="Segoe UI, system-ui, sans-serif" font-size="12" fill="#64748B">—</text>
+  <text x="680" y="310" font-family="Segoe UI, system-ui, sans-serif" font-size="12" fill="#CBD5E1">work on feat/board</text>
+  <text x="930" y="310" font-family="Segoe UI, system-ui, sans-serif" font-size="12" fill="#94A3B8">no estimate given</text>
+
+  <!-- Idle line -->
+  <text x="64" y="352" font-family="Segoe UI, system-ui, sans-serif" font-size="12" fill="#64748B">Idle: grok-redteam.</text>
+
+  <!-- Section 2: Recent Messages -->
+  <text x="64" y="384" font-family="Segoe UI, system-ui, sans-serif" font-size="15" font-weight="700" fill="#F8FAFC">Recent messages (handoffs &amp; mail)</text>
+  <rect x="64" y="396" width="992" height="122" rx="10" fill="#111827" stroke="#1E293B" stroke-width="1"/>
+  <rect x="64" y="396" width="992" height="30" rx="10" fill="#1E293B"/>
+  <text x="82" y="415" font-family="Segoe UI, system-ui, sans-serif" font-size="11" font-weight="600" fill="#94A3B8">TIME</text>
+  <text x="166" y="415" font-family="Segoe UI, system-ui, sans-serif" font-size="11" font-weight="600" fill="#94A3B8">TYPE</text>
+  <text x="312" y="415" font-family="Segoe UI, system-ui, sans-serif" font-size="11" font-weight="600" fill="#94A3B8">FROM → TO</text>
+  <text x="530" y="415" font-family="Segoe UI, system-ui, sans-serif" font-size="11" font-weight="600" fill="#94A3B8">ID / TOPIC</text>
+  <text x="698" y="415" font-family="Segoe UI, system-ui, sans-serif" font-size="11" font-weight="600" fill="#94A3B8">SUMMARY</text>
+
+  <!-- Msg 1 -->
+  <line x1="64" y1="456" x2="1056" y2="456" stroke="#1E293B" stroke-width="1"/>
+  <text x="82" y="446" font-family="Consolas, monospace" font-size="11.5" fill="#94A3B8">18:55:04</text>
+  <rect x="166" y="432" width="124" height="20" rx="10" fill="#0C4A6E" stroke="#38BDF8" stroke-width="0.9"/>
+  <text x="228" y="445" text-anchor="middle" font-family="Segoe UI, system-ui, sans-serif" font-size="10.5" font-weight="600" fill="#7DD3FC">handoff:proposal</text>
+  <text x="312" y="446" font-family="Segoe UI, system-ui, sans-serif" font-size="11.5" fill="#E2E8F0">antigravity-ui → claude-coord</text>
+  <text x="530" y="446" font-family="Consolas, monospace" font-size="11" fill="#CBD5E1">live-board-pr6</text>
+  <text x="698" y="446" font-family="Segoe UI, system-ui, sans-serif" font-size="11.5" fill="#CBD5E1">fs.watch + SSE live board ready (75/75 pass)</text>
+
+  <!-- Msg 2 -->
+  <line x1="64" y1="487" x2="1056" y2="487" stroke="#1E293B" stroke-width="1"/>
+  <text x="82" y="476" font-family="Consolas, monospace" font-size="11.5" fill="#94A3B8">18:52:19</text>
+  <rect x="166" y="462" width="108" height="20" rx="10" fill="#2E1065" stroke="#A78BFA" stroke-width="0.9"/>
+  <text x="220" y="475" text-anchor="middle" font-family="Segoe UI, system-ui, sans-serif" font-size="10.5" font-weight="600" fill="#DDD6FE">mail:question</text>
+  <text x="312" y="476" font-family="Segoe UI, system-ui, sans-serif" font-size="11.5" fill="#E2E8F0">codex-api → all</text>
+  <text x="530" y="476" font-family="Consolas, monospace" font-size="11" fill="#CBD5E1">api-q1 · auth</text>
+  <text x="698" y="476" font-family="Segoe UI, system-ui, sans-serif" font-size="11.5" fill="#CBD5E1">Keep HttpOnly SameSite=Lax on rotation?</text>
+
+  <!-- Msg 3 -->
+  <text x="82" y="506" font-family="Consolas, monospace" font-size="11.5" fill="#94A3B8">18:43:12</text>
+  <rect x="166" y="492" width="124" height="20" rx="10" fill="#064E3B" stroke="#10B981" stroke-width="0.9"/>
+  <text x="228" y="505" text-anchor="middle" font-family="Segoe UI, system-ui, sans-serif" font-size="10.5" font-weight="600" fill="#A7F3D0">handoff:contract</text>
+  <text x="312" y="506" font-family="Segoe UI, system-ui, sans-serif" font-size="11.5" fill="#E2E8F0">claude-coord → codex-api</text>
+  <text x="530" y="506" font-family="Consolas, monospace" font-size="11" fill="#CBD5E1">pr42-tests</text>
+  <text x="698" y="506" font-family="Segoe UI, system-ui, sans-serif" font-size="11.5" fill="#CBD5E1">Run targeted auth tests; skip full suite</text>
+
+  <!-- Bottom Split: Active Claims + Wake Targets -->
+  <text x="64" y="546" font-family="Segoe UI, system-ui, sans-serif" font-size="15" font-weight="700" fill="#F8FAFC">Active claims</text>
+  <rect x="64" y="558" width="420" height="106" rx="10" fill="#111827" stroke="#1E293B" stroke-width="1"/>
+  <rect x="64" y="558" width="420" height="28" rx="10" fill="#1E293B"/>
+  <text x="80" y="576" font-family="Segoe UI, system-ui, sans-serif" font-size="10.5" font-weight="600" fill="#94A3B8">AGENT</text>
+  <text x="206" y="576" font-family="Segoe UI, system-ui, sans-serif" font-size="10.5" font-weight="600" fill="#94A3B8">BRANCH</text>
+  <text x="364" y="576" font-family="Segoe UI, system-ui, sans-serif" font-size="10.5" font-weight="600" fill="#94A3B8">FILES</text>
+  <text x="418" y="576" font-family="Segoe UI, system-ui, sans-serif" font-size="10.5" font-weight="600" fill="#94A3B8">EXPIRES</text>
+  <line x1="64" y1="624" x2="484" y2="624" stroke="#1E293B" stroke-width="1"/>
+  <text x="80" y="608" font-family="Segoe UI, system-ui, sans-serif" font-size="12" fill="#F8FAFC">codex-api</text>
+  <text x="206" y="608" font-family="Consolas, monospace" font-size="11" fill="#7DD3FC">feat/auth</text>
+  <text x="374" y="608" font-family="Segoe UI, system-ui, sans-serif" font-size="12" fill="#CBD5E1">4</text>
+  <text x="418" y="608" font-family="Consolas, monospace" font-size="11" fill="#94A3B8">19:52:00</text>
+  <text x="80" y="646" font-family="Segoe UI, system-ui, sans-serif" font-size="12" fill="#F8FAFC">antigravity-ui</text>
+  <text x="206" y="646" font-family="Consolas, monospace" font-size="11" fill="#7DD3FC">feat/board</text>
+  <text x="374" y="646" font-family="Segoe UI, system-ui, sans-serif" font-size="12" fill="#CBD5E1">3</text>
+  <text x="418" y="646" font-family="Consolas, monospace" font-size="11" fill="#94A3B8">19:48:11</text>
+
+  <text x="508" y="546" font-family="Segoe UI, system-ui, sans-serif" font-size="15" font-weight="700" fill="#F8FAFC">Wake targets (sanitized · safe links)</text>
+  <rect x="508" y="558" width="548" height="106" rx="10" fill="#111827" stroke="#1E293B" stroke-width="1"/>
+  <rect x="508" y="558" width="548" height="28" rx="10" fill="#1E293B"/>
+  <text x="524" y="576" font-family="Segoe UI, system-ui, sans-serif" font-size="10.5" font-weight="600" fill="#94A3B8">THREAD (TITLE + ID)</text>
+  <text x="790" y="576" font-family="Segoe UI, system-ui, sans-serif" font-size="10.5" font-weight="600" fill="#94A3B8">VIA</text>
+  <text x="888" y="576" font-family="Segoe UI, system-ui, sans-serif" font-size="10.5" font-weight="600" fill="#94A3B8">STATUS</text>
+  <line x1="508" y1="624" x2="1056" y2="624" stroke="#1E293B" stroke-width="1"/>
+  <text x="524" y="604" font-family="Segoe UI, system-ui, sans-serif" font-size="12" font-weight="600" fill="#38BDF8" text-decoration="underline">Claude Release Coordinator</text>
+  <text x="524" y="618" font-family="Consolas, monospace" font-size="10" fill="#64748B">claude.ai/chat/release-coord</text>
+  <text x="790" y="608" font-family="Segoe UI, system-ui, sans-serif" font-size="11.5" fill="#CBD5E1">claude</text>
+  <rect x="888" y="594" width="56" height="19" rx="9.5" fill="#064E3B" stroke="#10B981" stroke-width="0.9"/>
+  <text x="916" y="607" text-anchor="middle" font-family="Segoe UI, system-ui, sans-serif" font-size="10" font-weight="600" fill="#A7F3D0">active</text>
+  <rect x="950" y="594" width="72" height="19" rx="9.5" fill="#172554" stroke="#60A5FA" stroke-width="0.9"/>
+  <text x="986" y="607" text-anchor="middle" font-family="Segoe UI, system-ui, sans-serif" font-size="10" font-weight="600" fill="#BFDBFE">architect</text>
+
+  <text x="524" y="642" font-family="Segoe UI, system-ui, sans-serif" font-size="12" font-weight="600" fill="#F8FAFC">Codex API Worker</text>
+  <text x="524" y="656" font-family="Consolas, monospace" font-size="10" fill="#64748B">aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee</text>
+  <text x="790" y="648" font-family="Segoe UI, system-ui, sans-serif" font-size="11.5" fill="#CBD5E1">codex</text>
+  <rect x="888" y="633" width="60" height="19" rx="9.5" fill="#451A03" stroke="#F59E0B" stroke-width="0.9"/>
+  <text x="918" y="646" text-anchor="middle" font-family="Segoe UI, system-ui, sans-serif" font-size="10" font-weight="600" fill="#FDE68A">paused</text>
+
+  <!-- Subtle Emulated Watermark -->
+  <text x="1056" y="678" text-anchor="end" font-family="Segoe UI, system-ui, sans-serif" font-size="10" fill="#475569">Emulated preview with synthetic demo data</text>
+</svg>

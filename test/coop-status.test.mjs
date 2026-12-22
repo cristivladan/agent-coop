@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
-import { buildStatus, markdown, page, recentMessages, safeThreadLink, startLiveServer, summarizeWakeTargets } from '../skills/agent-coop/scripts/coop-status.mjs';
+import { buildStatus, markdown, page, recentMessages, safeThreadLink, startLiveServer, summarizeNodes, summarizeWakeTargets } from '../skills/agent-coop/scripts/coop-status.mjs';
 
 const now = Date.parse('2026-12-19T08:00:00Z');
 const at = (min) => new Date(now - min * 60_000).toISOString();
@@ -176,6 +176,64 @@ test('startLiveServer serves status HTML/MD/JSON over loopback and streams SSE u
     assert.match(mdAfter, /SSE updated!/);
 
     await assert.rejects(() => startLiveServer({ dir, port: 0, host: '0.0.0.0' }), /non-loopback/);
+  } finally {
+    controller.abort();
+    if (live) await live.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('summarizeNodes marks local vs remote heartbeats and renders them in STATUS.md, HTML, and live SSE', async () => {
+  const nodes = summarizeNodes([
+    { nodeId: 'mac-mini', platform: 'darwin', arch: 'arm64', heavyBusy: false, agents: ['claude'], heartbeatAt: at(2) },
+    { nodeId: 'win-laptop', platform: 'win32', arch: 'x64', heavyBusy: true, agents: ['codex', 'antigravity'], heartbeatAt: at(1) },
+    { nodeId: 'old-vm', platform: 'linux', arch: 'x64', heavyBusy: false, agents: [], heartbeatAt: at(30) },
+  ], { localNodeId: 'win-laptop', now });
+  assert.deepEqual(nodes.map((n) => [n.nodeId, n.scope, n.online, n.heavyBusy]), [
+    ['win-laptop', 'local', true, true],
+    ['mac-mini', 'remote', true, false],
+    ['old-vm', 'remote', false, false],
+  ]);
+
+  const md = markdown([], now, { nodes });
+  assert.match(md, /## Connected nodes/);
+  assert.match(md, /\| win-laptop \| local \| win32\/x64 \| busy \| 2 \| online/);
+  assert.match(md, /\| mac-mini \| remote \| darwin\/arm64 \| free \| 1 \| online/);
+  assert.match(md, /\| old-vm \| remote \| linux\/x64 \| free \| 0 \| stale/);
+
+  const html = page([], now, { nodes, live: true });
+  assert.match(html, /Connected nodes \(local &amp; remote\)/);
+  assert.match(html, /pill-active">local</);
+  assert.match(html, /pill-arch">remote</);
+
+  const dir = mkdtempSync(join(tmpdir(), 'coop-nodes-'));
+  let live;
+  const controller = new AbortController();
+  try {
+    mkdirSync(join(dir, 'nodes'));
+    writeFileSync(join(dir, 'sync-state.json'), JSON.stringify({ nodeId: 'win-laptop' }));
+    live = await startLiveServer({ dir, port: 0, host: '127.0.0.1', debounceMs: 40, fallbackMs: 60_000 });
+    const sseRes = await fetch(`${live.url}events`, { signal: controller.signal });
+    const reader = sseRes.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    const readUntil = async (needle) => {
+      const deadline = Date.now() + 4000;
+      while (!buffer.includes(needle) && Date.now() < deadline) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+      }
+      assert.ok(buffer.includes(needle), `Expected SSE to include "${needle}"`);
+    };
+    await readUntil('event: status');
+    writeFileSync(join(dir, 'nodes', 'mac-mini.json'), JSON.stringify({
+      nodeId: 'mac-mini', platform: 'darwin', arch: 'arm64', heavyBusy: false, agents: ['claude'], heartbeatAt: new Date().toISOString(),
+    }));
+    await readUntil('mac-mini');
+    const snap = await (await fetch(`${live.url}api/status`)).json();
+    assert.equal(snap.nodes.length, 1);
+    assert.equal(snap.nodes[0].scope, 'remote');
   } finally {
     controller.abort();
     if (live) await live.close();
