@@ -1,0 +1,95 @@
+// Local configuration, worker ownership and sanitized dashboard diagnostics.
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, readFileSync, readdirSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+export function readJson(file, fallback) {
+  try { return JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, '')); }
+  catch (error) {
+    if (error.code === 'ENOENT' && arguments.length > 1) return fallback;
+    const why = error.code === 'ENOENT' ? 'missing' : error instanceof SyntaxError ? 'invalid JSON' : 'unreadable';
+    throw new Error(file.split(/[\\/]/).pop() + ': ' + why);
+  }
+}
+
+export function loadWakeConfig(dir, flags = {}) {
+  const config = readJson(join(dir, 'wake.json'));
+  if (!Array.isArray(config?.targets) || !config.targets.length) throw new Error('wake.json: no routes configured');
+  const names = new Set();
+  const aliases = new Set();
+  for (const t of config.targets) {
+    if (typeof t?.name !== 'string' || !/^[\w-][\w.-]{0,79}$/.test(t.name) || /^(global$)|\.service$/i.test(t.name)
+        || names.has(t.name.toLowerCase()) || !Array.isArray(t.agents) || !t.agents.length
+        || (t.paused !== undefined && typeof t.paused !== 'boolean')
+        || (t.since !== undefined && !Number.isFinite(Date.parse(t.since)))
+        || (t.via === 'codex' && (typeof t.thread !== 'string' || !t.thread.trim()))) {
+      throw new Error('wake.json: invalid or duplicate route');
+    }
+    names.add(t.name.toLowerCase());
+    for (const agent of t.agents) {
+      if (typeof agent !== 'string' || !agent.trim() || (!t.paused && aliases.has(agent))) {
+        throw new Error('wake.json: invalid or duplicate active alias');
+      }
+      if (!t.paused) aliases.add(agent);
+    }
+  }
+  const route = config.targets.find(t => t.name === flags.only);
+  if (flags.only && !route) throw new Error('wake.json: unknown route for --only');
+  if (route?.paused) throw new Error('wake.json: selected route is paused');
+  if (flags['expect-agent'] || flags['expect-thread']) {
+    if (!route || route.via !== 'codex' || route.architect || route.agents.length !== 1
+        || route.agents[0] !== flags['expect-agent'] || route.thread !== flags['expect-thread']) {
+      throw new Error('wake.json: route does not match pinned Codex alias and thread');
+    }
+  }
+  return config;
+}
+
+function alive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (e) { return e.code !== 'ESRCH'; }
+}
+
+// Publish only a non-empty directory. A stale owner can only remove its own unique file.
+// Concurrent cleaners cannot remove a successor's non-empty directory.
+export function claimWorker(home, name) {
+  const lock = join(home, name + '.worker');
+  const id = process.pid + '-' + randomUUID();
+  const stage = join(home, '.' + id);
+  mkdirSync(stage);
+  writeFileSync(join(stage, id), '');
+  const release = (dir, owner) => {
+    try { unlinkSync(join(dir, owner)); rmdirSync(dir); }
+    catch (e) { if (!['ENOENT', 'ENOTEMPTY'].includes(e.code)) throw e; }
+  };
+  try {
+    try { renameSync(stage, lock); }
+    catch (e) {
+      if (!['EEXIST', 'ENOTEMPTY', 'EPERM', 'EACCES'].includes(e.code)) throw e;
+      const [owner] = readdirSync(lock);
+      if (owner && alive(Number(owner.split('-')[0]))) throw new Error(name + ': worker already running');
+      if (owner) release(lock, owner);
+      else rmdirSync(lock);
+      renameSync(stage, lock);
+    }
+    return () => release(lock, id);
+  } catch (e) { release(stage, id); throw e; }
+}
+
+export function wakeHealth(dir, name, now) {
+  const home = join(dir, 'wake');
+  try {
+    const beat = readJson(join(home, name + '.service.json'), null);
+    const memory = readJson(join(home, name + '.json'), null);
+    const running = beat && alive(beat.pid) && now - beat.at < 2 * beat.intervalSec * 1000 + 30000;
+    const service = beat ? (running ? 'Running' : 'Stopped') + ' · ' + new Date(beat.at).toISOString() : 'No heartbeat';
+    const pending = Object.values(memory?.items ?? {}).filter(i => i.state !== 'confirmed');
+    const states = pending.slice(0, 4).map(i => (i.state === 'resume_failed' ? 'queued · ' : '') + i.state + ' · ' + i.id);
+    if (pending.length > 4) states.push('+' + (pending.length - 4));
+    if (beat?.action && !['none', 'queued', 'waiting', 'send'].includes(beat.action)
+        && !pending.some(i => i.state === beat.action)) states.unshift(beat.action);
+    const last = memory?.lastReceipt;
+    return { service, delivery: [...new Set(states)].join(' / '),
+      receipt: last ? 'Last receipt · ' + last.id + ' · ' + new Date(last.at).toISOString() : '' };
+  } catch { return { service: 'Invalid worker state', delivery: '', receipt: '' }; }
+}
