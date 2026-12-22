@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
-import { buildStatus, markdown, page } from '../skills/agent-coop/scripts/coop-status.mjs';
+import { buildStatus, markdown, page, recentMessages, safeThreadLink, startLiveServer, summarizeWakeTargets } from '../skills/agent-coop/scripts/coop-status.mjs';
 
 const now = Date.parse('2026-12-19T08:00:00Z');
 const at = (min) => new Date(now - min * 60_000).toISOString();
@@ -72,4 +72,113 @@ test('the command line keeps the last progress of an agent and refuses one witho
     assert.throws(() => cli('progress', '--agent', '../x', '--doing', 'x', '--eta', '1'));
     cli('serve', '--once');
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('markdown and html render thread names, IDs and safe links while rejecting unsafe schemes and redacting secrets', () => {
+  assert.equal(safeThreadLink('https://claude.ai/chat/abc'), 'https://claude.ai/chat/abc');
+  assert.equal(safeThreadLink('javascript:alert(1)'), '');
+  const targets = summarizeWakeTargets({
+    targets: [
+      {
+        name: 'antigravity-orchestrator',
+        title: 'ContaDuo Master Orchestrator',
+        via: 'antigravity',
+        conversation: 'c572a67d-80d3-4c4c-b047-5804212cef88',
+        agents: ['antigravity-orchestrator'],
+        tokenEnv: 'SECRET_TOKEN',
+        url: 'http://127.0.0.1:9999/secret',
+        command: ['node', '-e', 'secret'],
+      },
+      {
+        name: 'claude-coordinator',
+        title: 'Claude Coordinator',
+        via: 'claude',
+        link: 'https://claude.ai/chat/example-123',
+        agents: ['claude-coordinator'],
+      },
+      {
+        name: 'evil',
+        title: 'Evil <img src=x>',
+        via: 'command',
+        link: 'javascript:alert(1)',
+        agents: ['evil'],
+      },
+    ],
+  });
+  assert.equal(targets[0].threadId, 'c572a67d-80d3-4c4c-b047-5804212cef88');
+  assert.equal('tokenEnv' in targets[0], false);
+  assert.equal('command' in targets[0], false);
+  assert.equal('url' in targets[0], false);
+  assert.equal(targets[2].link, '');
+
+  const messages = recentMessages({
+    handoffs: [{ id: 'h1', mode: 'plan', fromAgent: 'codex', toAgent: 'claude-coordinator', goal: 'Ship it', createdAt: at(1) }],
+    mail: [{ id: 'm1', kind: 'question', topic: 'api', from: 'antigravity', to: 'all', text: 'Ready?', at: now - 10_000 }],
+  });
+  assert.deepEqual(messages.map((m) => m.id), ['m1', 'h1']);
+
+  const rows = one({ progress: [{ agent: 'claude-coordinator', doing: 'Tests', etaMin: 5, at: at(1) }] });
+  const md = markdown(rows, now, { targets, messages });
+  assert.match(md, /## Threads/);
+  assert.match(md, /\[Claude Coordinator\]\(https:\/\/claude\.ai\/chat\/example-123\)/);
+  assert.match(md, /\[claude-coordinator\]\(https:\/\/claude\.ai\/chat\/example-123\)/);
+  assert.match(md, /c572a67d-80d3-4c4c-b047-5804212cef88/);
+  assert.match(md, /## Recent messages/);
+  assert.match(md, /Ready\?/);
+
+  const html = page(rows, now, { targets, messages, live: true });
+  assert.match(html, /href="https:\/\/claude\.ai\/chat\/example-123"/);
+  assert.doesNotMatch(html, /javascript:/);
+  assert.doesNotMatch(html, /<img/);
+  assert.doesNotMatch(html, /SECRET_TOKEN/);
+});
+
+test('startLiveServer serves status HTML/MD/JSON over loopback and streams SSE updates on disk change', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'coop-live-'));
+  let live;
+  const controller = new AbortController();
+  try {
+    mkdirSync(join(dir, 'handoffs'));
+    writeFileSync(join(dir, 'wake.json'), JSON.stringify({
+      targets: [{ name: 'claude-coordinator', title: 'Claude Coord', via: 'claude', link: 'https://claude.ai/chat/c1', agents: ['claude-coordinator'] }],
+    }));
+    live = await startLiveServer({ dir, port: 0, host: '127.0.0.1', debounceMs: 40, fallbackMs: 60_000 });
+
+    const htmlRes = await fetch(live.url);
+    assert.equal(htmlRes.status, 200);
+    assert.match(await htmlRes.text(), /EventSource\('\/events'\)/);
+
+    const mdRes = await fetch(`${live.url}STATUS.md`);
+    assert.equal(mdRes.status, 200);
+    assert.match(await mdRes.text(), /Claude Coord/);
+
+    const sseRes = await fetch(`${live.url}events`, { signal: controller.signal });
+    assert.equal(sseRes.status, 200);
+    assert.match(sseRes.headers.get('content-type') ?? '', /text\/event-stream/);
+    const reader = sseRes.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    const readUntil = async (needle) => {
+      const deadline = Date.now() + 4000;
+      while (!buffer.includes(needle) && Date.now() < deadline) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+      }
+      assert.ok(buffer.includes(needle), `Expected SSE stream to include "${needle}", got: ${buffer.slice(0, 400)}`);
+    };
+
+    await readUntil('event: status');
+    writeFileSync(join(dir, 'mail.jsonl'), `${JSON.stringify({ id: 'live-m1', topic: 'sync', from: 'codex', to: 'all', kind: 'question', text: 'SSE updated!', at: Date.now(), seq: 1 })}\n`);
+    await readUntil('SSE updated!');
+
+    const mdAfter = readFileSync(join(dir, 'STATUS.md'), 'utf8');
+    assert.match(mdAfter, /SSE updated!/);
+
+    await assert.rejects(() => startLiveServer({ dir, port: 0, host: '0.0.0.0' }), /non-loopback/);
+  } finally {
+    controller.abort();
+    if (live) await live.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
