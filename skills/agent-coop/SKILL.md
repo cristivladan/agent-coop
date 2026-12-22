@@ -23,9 +23,7 @@ Use this zero-dependency Node.js CLI for local work.
 2. **Serialize heavy CPU/RAM jobs.** Wrap builds, typechecks, test suites, Docker, and E2E runs
    in `coop run --slot heavy`. Lightweight read-only commands (`git status`, search, single-file
    lint) may run directly or with `--slot light`.
-3. **Claim before editing.** Declare repository-relative files/directories with `coop claim`
-   before editing. If exit code `2` reports an active overlap with another agent, do not edit
-   those paths — work on disjoint paths, coordinate via a Context Capsule, or open a debate.
+3. **Claim before editing & escalate overlaps / architect role to the human.** Declare repository-relative files/directories (and optional `--feature <slug>`) with `coop claim` before editing. If exit code `2` reports a path or feature overlap (`NEEDS_HUMAN`), do **not** edit those paths — escalate to the human (`--force` cannot bypass human approval; only `--human-approved "<decision>"` after explicit human direction unblocks it). **The `architect` role is always decided by the human:** claiming `--role architect` without `--human-approved "<decision>"` blocks with `ARCHITECT_NEEDS_HUMAN` / `ARCHITECT_CONFLICT` (especially when 2+ agents claim it) and must be decided by the human.
 4. **Preflight before push/PR.** Run `coop preflight` to detect merge conflicts in memory via
    `git merge-tree --write-tree` against `origin/main` and peer branches.
 5. **Non-recursive debates (max 2 rounds).** Never argue in circles. Record substantive
@@ -85,7 +83,8 @@ node skills/agent-coop/scripts/coop.mjs claim \
   --files "src/auth,test/auth"
 ```
 - Use exact file paths or directory prefixes (no arbitrary glob intersections).
-- Optional `--model` and `--role` (`architect`, `builder`, `reviewer`, `red-team`) identify which LLM family owns the scope.
+- Optional `--feature <slug>` detects feature-level overlaps even on disjoint files; any path or feature overlap escalates to the human (`escalations.jsonl`, `NEEDS_HUMAN`).
+- Optional `--model` and `--role` (`architect`, `builder`, `reviewer`, `red-team`) identify which LLM family owns the scope. **`architect` always requires human approval** (`--human-approved "<decision>"`), especially when 2+ agents claim it.
 - Release when done or merged:
 ```bash
 node skills/agent-coop/scripts/coop.mjs release --agent antigravity

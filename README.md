@@ -57,6 +57,9 @@ node "$coop" review check --author one
 
 A new commit needs a new review. A pending request for changes blocks the check. These local records assume trusted participants and do not authenticate identities. Use repository permissions and required checks to enforce your policy.
 
+- **Any feature or path overlap escalates to the human:** pass `--feature <slug>` on `coop claim` to catch overlapping features even on disjoint files. Overlaps fail closed (`exit 2`, `NEEDS_HUMAN`, logged in `escalations.jsonl`) and cannot be bypassed with `--force` — only `--human-approved "<decision>"` after explicit human direction proceeds.
+- **The `architect` role is always decided by the human:** claiming `--role architect` without `--human-approved "<decision>"` blocks (`ARCHITECT_NEEDS_HUMAN` / `ARCHITECT_CONFLICT`, especially when two or more agents claim it) and `coop-wake.mjs` pauses automatic architect wake-ups if multiple active targets mark `"architect": true`.
+
 ## Coordinate across multiple computers (no server required)
 
 Use `coop sync` (or `coop-wake.mjs serve --sync`) to coordinate agents on different machines through your existing private Git remote (`origin`) with **zero servers, zero extra accounts, and zero npm dependencies**.

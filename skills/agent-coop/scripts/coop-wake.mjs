@@ -135,10 +135,16 @@ async function pass(dir, flags) {
   mkdirSync(home, { recursive: true });
   const board = readBoard(dir);
   const targets = config.targets.filter((t) => !t.paused && (!flags.only || t.name === flags.only));
+  const architectTargets = config.targets.filter((t) => !t.paused && t.architect);
+  const architectConflict = architectTargets.length > 1;
   let prs = [];
-  if (targets.some((t) => t.architect)) try { prs = await openPrs(config); } catch { /* GitHub is away: the board still counts. */ }
+  if (!architectConflict && targets.some((t) => t.architect)) try { prs = await openPrs(config); } catch { /* GitHub is away: the board still counts. */ }
   const report = [];
   for (const target of targets) {
+    if (architectConflict && target.architect) {
+      report.push({ target: target.name, action: 'needs_human', why: 'multiple targets claim architect; human must decide', mail: [], prs: [] });
+      continue;
+    }
     const path = join(home, `${target.name}.json`);
     const result = decide({ target, board, prs, global: json(join(home, 'global.json'), null), memory: json(path, null), now: Date.now(), options,
       busyAt: target.via === 'codex' ? codexActivity(target.thread) : 0 });

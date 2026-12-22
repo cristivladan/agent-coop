@@ -46,6 +46,7 @@ const SYNC_JSONL_FILES = new Set([
   'debates.jsonl',
   'councils.jsonl',
   'mail.jsonl',
+  'escalations.jsonl',
   'events.jsonl',
 ]);
 const SAFE_SEGMENT_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
@@ -112,6 +113,7 @@ function jsonlKey(kind, obj, rawLine) {
   if (kind === 'debates.jsonl' && obj?.eventId) return `debate:${obj.eventId}`;
   if (kind === 'councils.jsonl' && obj?.eventId) return `council:${obj.eventId}`;
   if (kind === 'mail.jsonl' && obj?.id) return `mail:${obj.id}`;
+  if (kind === 'escalations.jsonl' && obj?.id) return `escalation:${obj.id}`;
   return `line:${sha256(rawLine)}`;
 }
 
@@ -192,7 +194,7 @@ export function localClaimPath(claim, remoteFileName, myNodeId) {
   return `claims/${remoteFileName}`;
 }
 
-/** Detect active overlapping claims across distinct (nodeId, agent) owners. */
+/** Detect active overlapping paths, overlapping features, and architect role collisions across distinct (nodeId, agent) owners. */
 export function findClaimConflicts(filesMap, nowMs = Date.now(), caseInsensitive = true) {
   const active = [];
   for (const [relPath, buf] of filesMap.entries()) {
@@ -211,6 +213,23 @@ export function findClaimConflicts(filesMap, nowMs = Date.now(), caseInsensitive
       const aNode = a.nodeId || 'local';
       const bNode = b.nodeId || 'local';
       if (a.agent === b.agent && aNode === bNode) continue;
+      if (a.role && b.role && String(a.role).toLowerCase() === 'architect' && String(b.role).toLowerCase() === 'architect') {
+        conflicts.push({
+          type: 'architect_conflict',
+          needsHuman: true,
+          ownerA: `${aNode}/${a.agent}`,
+          ownerB: `${bNode}/${b.agent}`,
+        });
+      }
+      if (a.feature && b.feature && String(a.feature).trim().toLowerCase() === String(b.feature).trim().toLowerCase()) {
+        conflicts.push({
+          type: 'feature_overlap',
+          needsHuman: true,
+          feature: String(a.feature).trim().toLowerCase(),
+          ownerA: `${aNode}/${a.agent}`,
+          ownerB: `${bNode}/${b.agent}`,
+        });
+      }
       for (const ap of a.paths) {
         let normA;
         try { normA = normalizeClaimPath(ap); } catch { continue; }
@@ -219,6 +238,8 @@ export function findClaimConflicts(filesMap, nowMs = Date.now(), caseInsensitive
           try { normB = normalizeClaimPath(bp); } catch { continue; }
           if (pathsOverlap(normA, normB, caseInsensitive)) {
             conflicts.push({
+              type: 'path_overlap',
+              needsHuman: true,
               pathA: normA,
               ownerA: `${aNode}/${a.agent}`,
               pathB: normB,

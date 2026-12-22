@@ -1687,3 +1687,135 @@ test("coop review gate enforces author identity, blocks self-approval, tracks pe
     rmSafe(tmp);
   }
 });
+
+test("regression: feature/path overlaps and architect role ALWAYS escalate to the human (--force cannot bypass)", () => {
+  const tmp = makeTempDir("coop-human-esc");
+  try {
+    const stateDir = path.join(tmp, "state");
+    assert.equal(runCoop(["init", "--state-dir", stateDir]).status, 0);
+
+    // 1. Agent A claims feature "billing" on src/billing-a.ts
+    assert.equal(
+      runCoop([
+        "claim",
+        "--state-dir",
+        stateDir,
+        "--agent",
+        "antigravity",
+        "--feature",
+        "Billing",
+        "--files",
+        "src/billing-a.ts",
+      ]).status,
+      0
+    );
+
+    // 2. Agent B claims SAME feature "billing" on a DISJOINT file -> BLOCKED (NEEDS_HUMAN), even with --force!
+    const featBlocked = runCoop([
+      "claim",
+      "--state-dir",
+      stateDir,
+      "--agent",
+      "codex",
+      "--feature",
+      "billing",
+      "--files",
+      "src/billing-b.ts",
+      "--force",
+      "--json",
+    ]);
+    assert.equal(featBlocked.status, 2);
+    const featJson = JSON.parse(featBlocked.stdout);
+    assert.equal(featJson.needsHuman, true);
+    assert.equal(featJson.escalationReason, "feature_overlap");
+    assert.equal(featJson.code, "OVERLAP_NEEDS_HUMAN");
+
+    // 3. Explicit --human-approved resolves the escalation cleanly
+    const featApproved = runCoop([
+      "claim",
+      "--state-dir",
+      stateDir,
+      "--agent",
+      "codex",
+      "--feature",
+      "billing",
+      "--files",
+      "src/billing-b.ts",
+      "--human-approved",
+      "Human split billing into A and B",
+      "--json",
+    ]);
+    assert.equal(featApproved.status, 0);
+    assert.equal(JSON.parse(featApproved.stdout).record.humanApproved, "Human split billing into A and B");
+
+    // 4. Architect role without --human-approved -> BLOCKED (ARCHITECT_NEEDS_HUMAN), even with --force!
+    const archSelf = runCoop([
+      "claim",
+      "--state-dir",
+      stateDir,
+      "--agent",
+      "claude",
+      "--role",
+      "architect",
+      "--files",
+      "docs/arch.md",
+      "--force",
+      "--json",
+    ]);
+    assert.equal(archSelf.status, 2);
+    assert.equal(JSON.parse(archSelf.stdout).code, "ARCHITECT_NEEDS_HUMAN");
+
+    // 5. Human approves claude as architect -> succeeds
+    assert.equal(
+      runCoop([
+        "claim",
+        "--state-dir",
+        stateDir,
+        "--agent",
+        "claude",
+        "--role",
+        "architect",
+        "--files",
+        "docs/arch.md",
+        "--human-approved",
+        "Human picked claude as architect",
+      ]).status,
+      0
+    );
+
+    // 6. Second agent claims role=architect -> ARCHITECT_CONFLICT listing claude as contender, even with --force!
+    const archConflict = runCoop([
+      "claim",
+      "--state-dir",
+      stateDir,
+      "--agent",
+      "grok",
+      "--role",
+      "architect",
+      "--files",
+      "docs/arch-2.md",
+      "--force",
+      "--json",
+    ]);
+    assert.equal(archConflict.status, 2);
+    const conflictJson = JSON.parse(archConflict.stdout);
+    assert.equal(conflictJson.code, "ARCHITECT_CONFLICT");
+    assert.equal(conflictJson.needsHuman, true);
+    assert.equal(conflictJson.architectContenders[0].otherAgent, "claude");
+
+    // 7. escalations.jsonl recorded all 3 human escalations and status reports the count
+    const escalations = fs
+      .readFileSync(path.join(stateDir, "escalations.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    assert.deepEqual(
+      escalations.map((e) => e.kind),
+      ["feature_overlap", "architect_assignment", "architect_conflict"]
+    );
+    const statusText = runCoop(["status", "--state-dir", stateDir]).stdout;
+    assert.match(statusText, /Escalations \(NEEDS_HUMAN\): 3/);
+  } finally {
+    rmSafe(tmp);
+  }
+});
