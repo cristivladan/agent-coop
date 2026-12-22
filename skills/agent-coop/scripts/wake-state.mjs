@@ -17,6 +17,7 @@ export function loadWakeConfig(dir, flags = {}) {
   if (!Array.isArray(config?.targets) || !config.targets.length) throw new Error('wake.json: no routes configured');
   const names = new Set();
   const aliases = new Set();
+  const reviewers = new Set();
   for (const t of config.targets) {
     if (typeof t?.name !== 'string' || !/^[\w-][\w.-]{0,79}$/.test(t.name) || /^(global$)|\.service$/i.test(t.name)
         || names.has(t.name.toLowerCase()) || !Array.isArray(t.agents) || !t.agents.length
@@ -26,6 +27,24 @@ export function loadWakeConfig(dir, flags = {}) {
       throw new Error('wake.json: invalid or duplicate route');
     }
     names.add(t.name.toLowerCase());
+    if (t.reviewPool !== undefined) {
+      const pool = t.reviewPool;
+      const reviewer = t.via === 'command' ? pool?.reviewer : t.via;
+      if (!pool || typeof pool !== 'object' || Array.isArray(pool)
+          || !['codex', 'claude', 'antigravity', 'grok', 'command'].includes(t.via)
+          || typeof reviewer !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,79}$/.test(reviewer)
+          || !t.agents.includes(reviewer) || (!t.paused && reviewers.has(reviewer))
+          || !Number.isInteger(pool.maxParallel) || pool.maxParallel < 1 || pool.maxParallel > 3
+          || typeof pool.base !== 'string' || !/^[\w][\w./-]*$/.test(pool.base) || pool.base.includes('..')
+          || (pool.timeoutSec !== undefined && (!Number.isInteger(pool.timeoutSec) || pool.timeoutSec < 1 || pool.timeoutSec > 3600))
+          || pool.shell !== undefined || (t.via === 'command' && !pool.command)
+          || (pool.command !== undefined && (!Array.isArray(pool.command) || !pool.command.length
+            || !pool.command.every(s => typeof s === 'string' && !s.includes('\0'))
+            || !pool.command[0].trim() || /\.(?:cmd|bat)$/i.test(pool.command[0])))) {
+        throw new Error('wake.json: invalid reviewPool or duplicate active reviewer');
+      }
+      if (!t.paused) reviewers.add(reviewer);
+    }
     for (const agent of t.agents) {
       if (typeof agent !== 'string' || !agent.trim() || (!t.paused && aliases.has(agent))) {
         throw new Error('wake.json: invalid or duplicate active alias');
@@ -83,9 +102,10 @@ export function wakeHealth(dir, name, now) {
     const memory = readJson(join(home, name + '.json'), null);
     const running = beat && alive(beat.pid) && now - beat.at < 2 * beat.intervalSec * 1000 + 30000;
     const service = beat ? (running ? 'Running' : 'Stopped') + ' · ' + new Date(beat.at).toISOString() : 'No heartbeat';
-    const pending = Object.values(memory?.items ?? {}).filter(i => i.state !== 'confirmed');
+    const pending = Object.values(memory?.items ?? {}).filter(i => !['confirmed', 'reviewed'].includes(i.state));
     const states = pending.slice(0, 4).map(i => (i.state === 'resume_failed' ? 'queued · ' : '') + i.state + ' · ' + i.id);
     if (pending.length > 4) states.push('+' + (pending.length - 4));
+    if (beat?.reviews) states.push(beat.reviews);
     if (beat?.action && !['none', 'queued', 'waiting', 'send'].includes(beat.action)
         && !pending.some(i => i.state === beat.action)) states.unshift(beat.action);
     const last = memory?.lastReceipt;

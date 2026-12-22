@@ -804,6 +804,7 @@ function createSummonHandler(ctx) {
 }
 
 export {
+  spawnWithStdinTimeout,
   BUILTIN_ADAPTERS,
   VALID_TASKS,
   SAFE_OPTION_RE,

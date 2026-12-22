@@ -1,0 +1,287 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { pass } from '../skills/agent-coop/scripts/coop-wake.mjs';
+import { reviewSession } from '../skills/agent-coop/scripts/wake-reviews.mjs';
+
+const sha = 'a'.repeat(40);
+const other = 'b'.repeat(40);
+const route = { name: 'audit', via: 'codex', agents: ['codex'], thread: 'primary' };
+const pool = { maxParallel: 2, base: 'main' };
+const approve = { author: 'alice', reviewer: 'codex', commitSha: sha, verdict: 'approve' };
+
+function fixture(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'coop-parallel-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+  mkdirSync(join(dir, 'handoffs'));
+  const put = (path, data) => writeFileSync(join(dir, path), typeof data === 'string' ? data : JSON.stringify(data));
+  const configure = (targets = [route], options = {}) => put('wake.json', { targets, options: { quietSec: 0, ...options } });
+  configure();
+  const request = (id, fields = {}) => put('handoffs/' + id + '.json', {
+    id, mode: 'review', createdAt: new Date().toISOString(), fromAgent: 'alice', toAgent: 'codex',
+    goal: 'Please review', commitSha: sha, ...fields,
+  });
+  const sent = [];
+  const step = async (deps = {}, flags = {}) => (await pass(dir, flags, {
+    send: async (_, text) => { sent.push(text); return { queued: true }; }, ...deps,
+  })).report;
+  return { dir, put, configure, request, step, sent };
+}
+
+test('a verdict clears matching review and blind-review notices, never a new SHA, different reviewer, author or batch', async t => {
+  const { put, request, step } = fixture(t);
+  request('done');
+  request('blind', { mode: 'blind-review', commitSha: sha.toUpperCase() });
+  request('fixed', { commitSha: other });
+  request('another', { fromAgent: 'bob' });
+  request('batch', { goal: 'Review ' + sha + ' and ' + other });
+  request('message', { mode: 'handoff' });
+  put('reviews.jsonl', [approve, { ...approve, verdict: 'request-changes', reviewer: 'CODEX' },
+    { ...approve, reviewer: 'claude', commitSha: other }].map(r => JSON.stringify(r)).join('\n'));
+  assert.deepEqual((await step())[0].mail.sort(), ['another', 'batch', 'fixed', 'message']);
+});
+
+test('a completed review disappears from previously queued Codex deliveries without inventing a receipt', async t => {
+  const { put, request, step, sent } = fixture(t);
+  request('was-queued');
+  await step();
+  put('reviews.jsonl', { ...approve, verdict: 'request-changes' });
+  assert.equal((await step())[0].action, 'none');
+  const [status] = await step({}, { 'dry-run': true });
+  assert.equal(status.receipt, '');
+  assert.doesNotMatch(status.delivery, /was-queued/);
+  assert.equal(sent.length, 1);
+});
+
+function repository(dir, count) {
+  const cwd = join(dir, 'repo');
+  mkdirSync(cwd);
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=Tests', '-c', 'user.email=a@example.invalid',
+    '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', ...args], { cwd, encoding: 'utf8', windowsHide: true }).trim();
+  git('init', '-q', '-b', 'main');
+  git('commit', '-q', '--allow-empty', '-m', 'base');
+  git('switch', '-qc', 'feature');
+  const commits = [];
+  for (let i = 1; i <= count; i++) {
+    writeFileSync(join(cwd, 'example.js'), 'export const value = ' + i + ';\n');
+    git('add', 'example.js');
+    git('commit', '-qm', 'change ' + i);
+    commits.push(git('rev-parse', 'HEAD'));
+  }
+  writeFileSync(join(cwd, 'example.js'), 'UNCOMMITTED');
+  return { cwd, commits };
+}
+
+function records(dir) {
+  return readFileSync(join(dir, 'reviews.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+}
+
+test('two reviews start while the primary is busy, duplicate requests join, overflow waits and restarts do not replay', async t => {
+  const { dir, configure, put, request, step, sent } = fixture(t);
+  const { cwd, commits } = repository(dir, 3);
+  const workers = new Map(), tasks = new Map();
+  const active = [];
+  const session = async (_, __, prompt) => {
+    const commit = commits.find(c => prompt.includes(c));
+    assert.ok(commit);
+    assert.doesNotMatch(prompt, /UNCOMMITTED|malicious/);
+    assert.match(prompt, /example\.js/);
+    return new Promise(resolve => active.push(() => resolve({ sha: commit, summary: 'checked diff', verdict: 'approve' })));
+  };
+  t.after(() => { for (const release of workers.values()) release(); });
+  configure([{ ...route, reviewPool: pool }], { quietSec: 300 });
+  put('events.jsonl', JSON.stringify({ type: 'claim_acquired', agent: 'codex', ts: new Date().toISOString() }) + '\n');
+  commits.forEach((commitSha, i) => request('pr-' + i, { commitSha, createdAt: new Date(Date.now() - 3000 + i).toISOString() }));
+  request('again', { mode: 'blind-review', commitSha: commits[0], goal: 'malicious' });
+  request('ordinary', { mode: 'handoff' });
+  const deps = { workers, tasks, session };
+  const [preview] = await step(deps, { cwd, 'dry-run': true });
+  assert.deepEqual(preview.reviews.map(r => r.state), ['ready', 'ready', 'waiting']);
+  assert.equal(existsSync(join(dir, 'wake')), false);
+  const [first] = await step(deps, { cwd });
+  assert.equal(first.action, 'busy');
+  assert.deepEqual(first.mail, ['ordinary']);
+  assert.equal(first.reviews[0].ids.length, 2);
+  assert.deepEqual(first.reviews.map(r => r.state), ['running', 'running', 'waiting']);
+  await step(deps, { cwd });
+  assert.equal(tasks.size, 2);
+  const [live] = await step({}, { cwd, 'dry-run': true });
+  assert.deepEqual(live.reviews.map(r => r.state), ['running', 'running', 'waiting']);
+  const waitFor = async count => {
+    for (let i = 0; i < 1500 && active.length < count; i++) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(active.length, count);
+  };
+  await waitFor(2);
+  active[0]();
+  await Promise.race(tasks.values());
+  await step(deps, { cwd });
+  await waitFor(3);
+  active[1]();
+  active[2]();
+  await Promise.all(tasks.values());
+  assert.equal(records(dir).length, 3);
+  assert.deepEqual(records(dir).map(r => r.commitSha).sort(), commits.sort());
+  assert.ok(records(dir).every(r => r.reviewer === 'codex' && r.author === 'alice'));
+  for (const release of workers.values()) release();
+  workers.clear();
+  assert.equal((await step({ session }, { cwd }))[0].reviews, undefined);
+  assert.equal(sent.length, 0);
+});
+
+test('one independent session per provider with canonical aliases, including an actual custom stdin subprocess', async t => {
+  const { dir, configure, request, step, sent } = fixture(t);
+  const { cwd, commits: [commitSha] } = repository(dir, 1);
+  const script = join(dir, 'peer.mjs');
+  writeFileSync(script, [
+    "import { readFileSync } from 'node:fs';",
+    "const prompt = readFileSync(0, 'utf8');",
+    "if (!prompt.includes('example.js') || prompt.includes('UNCOMMITTED')) process.exit(1);",
+    "console.log(JSON.stringify({sha: prompt.match(/[a-f0-9]{40}/)[0], verdict:'request-changes', summary:'demo finding'}));",
+  ].join('\n'));
+  const reviewers = ['codex', 'claude', 'antigravity', 'grok', 'other'];
+  configure(reviewers.map(reviewer => ({
+    ...route, name: reviewer, via: reviewer === 'other' ? 'command' : reviewer,
+    agents: [reviewer, reviewer + '-desk'], reviewPool: { ...pool, reviewer, command: [process.execPath, script] },
+  })));
+  for (const name of reviewers) {
+    request(name, { toAgent: name, commitSha });
+    request(name + '-two', { toAgent: name + '-desk', commitSha, mode: 'blind-review' });
+  }
+  const rows = await step({}, { cwd });
+  assert.deepEqual(rows.map(row => row.reviews[0].state), reviewers.map(() => 'reviewed'));
+  assert.deepEqual(records(dir).map(r => r.reviewer).sort(), reviewers.sort());
+  assert.ok(records(dir).every(r => r.verdict === 'request-changes'));
+  assert.equal(sent.length, 0);
+  assert.ok((await step({}, { cwd })).every(row => !row.reviews));
+});
+
+test('a late peer result cannot replace a verdict recorded while the subprocess was running', async t => {
+  const { dir, configure, put, request, step } = fixture(t);
+  const { cwd, commits: [commitSha] } = repository(dir, 1);
+  configure([{ ...route, reviewPool: pool }]);
+  request('racing', { commitSha });
+  const session = async () => {
+    put('reviews.jsonl', { ...approve, commitSha, verdict: 'request-changes' });
+    return { sha: commitSha, verdict: 'approve', summary: 'late result' };
+  };
+  await step({ session }, { cwd });
+  assert.deepEqual(records(dir).map(r => r.verdict), ['request-changes']);
+});
+
+test('wrong SHA, failed process, missing diff and unpinned batches never create approvals', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { cwd, commits } = repository(dir, 2);
+  configure([{ ...route, reviewPool: { ...pool, maxParallel: 3 } }]);
+  request('wrong', { commitSha: commits[0] });
+  request('failure', { commitSha: commits[1] });
+  request('missing');
+  request('invalid', { commitSha: 'HEAD' });
+  request('batch', { goal: sha + ' and ' + other });
+  request('self', { fromAgent: 'CODEX' });
+  request('self-alias', { fromAgent: 'codex-other' });
+  let calls = 0;
+  const session = async () => {
+    if (++calls === 1) return { sha, verdict: 'approve', summary: 'wrong SHA' };
+    throw new Error('inaccessible CLI');
+  };
+  const [row] = await step({ session }, { cwd });
+  assert.deepEqual(row.reviews.map(r => r.state).sort(), ['diff-unavailable', 'failed', 'needs-review']);
+  assert.deepEqual(row.mail.sort(), ['batch', 'invalid']);
+  const [next] = await step({ session }, { cwd });
+  assert.deepEqual(next.mail.sort(), ['failure', 'missing', 'wrong']);
+  assert.ok(next.reviews.every(r => r.fallback === 'primary'));
+  assert.equal(calls, 2);
+  assert.equal(existsSync(join(dir, 'reviews.jsonl')), false);
+});
+
+test('native providers use isolated sessions and provider-specific input formats without interpolating source into argv', async () => {
+  const prompt = 'private text $(x) | echo %PATH%\n"quotes"';
+  const result = { sha, verdict: 'request-changes', summary: 'fix' };
+  const expected = { claude: 'claude', antigravity: 'agy', grok: 'grok', codex: process.execPath };
+  for (const [via, cmd] of Object.entries(expected)) {
+    let path;
+    const run = async ({ resolvedExec, args, stdinText, cwd, timeoutSec }) => {
+      path = cwd;
+      assert.equal(timeoutSec, 60);
+      assert.equal(resolvedExec.cmd, cmd);
+      assert.equal(resolvedExec.isBatch, false);
+      assert.ok(!args.join(' ').includes('private text'));
+      let stdout = JSON.stringify(result);
+      if (via === 'grok') {
+        assert.equal(readFileSync(join(cwd, args[1]), 'utf8'), prompt);
+        assert.equal(stdinText, '');
+      } else if (via === 'antigravity') {
+        assert.equal(JSON.parse(stdinText).message.content, prompt);
+        stdout = JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: stdout } });
+      } else {
+        assert.equal(stdinText, prompt);
+        assert.ok(args.includes(via === 'codex' ? '--ephemeral' : '--no-session-persistence'));
+      }
+      return { stdout, exitCode: 0 };
+    };
+    assert.deepEqual(await reviewSession({ via, reviewPool: { ...pool, timeoutSec: 60 } },
+      { codexPath: process.execPath }, prompt, run), result);
+    assert.ok(!existsSync(path));
+  }
+});
+
+test('bad limits, ambiguous reviewers and unsafe commands are rejected before any dispatch', async t => {
+  const { configure, request, step } = fixture(t);
+  request('bad');
+  for (const invalid of [{ maxParallel: 0 }, { maxParallel: 4 }, { timeoutSec: -1 }, { base: '--help' },
+    { command: [] }, { command: ['run.cmd'] }, { command: ['bad', 1] }, { shell: true }]) {
+    configure([{ ...route, reviewPool: { ...pool, ...invalid } }]);
+    await assert.rejects(step(), /invalid reviewPool/);
+  }
+  configure([{ ...route, reviewPool: pool, paused: true }]);
+  assert.deepEqual(await step(), []);
+});
+
+test('daily limits, route cutoff and already dispatched parent messages are preserved', async t => {
+  const { configure, request, step, sent } = fixture(t);
+  request('old', { createdAt: new Date(Date.now() - 60000).toISOString(), commitSha: 'c'.repeat(40) });
+  request('parent');
+  await step();
+  configure([{ ...route, reviewPool: pool, since: new Date(Date.now() - 30000).toISOString() }], { maxPerDay: 0 });
+  request('new', { commitSha: other });
+  const [row] = await step();
+  assert.deepEqual(row.reviews.map(r => r.state).sort(), ['limit', 'primary']);
+  assert.equal(sent.length, 1);
+});
+
+test('non-Codex delivery deduplicates unresolved aliases of a request and honors exact verdicts with no pool', async t => {
+  const { configure, request, step, put } = fixture(t);
+  configure([{ via: 'claude', agents: ['claude'], port: 4321, name: 'reviewer' }]);
+  request('a', { toAgent: 'claude' });
+  request('b', { toAgent: 'claude' });
+  request('c', { toAgent: 'claude', commitSha: other });
+  put('reviews.jsonl', { ...approve, reviewer: 'claude', commitSha: other });
+  assert.deepEqual((await step())[0].mail, ['a']);
+});
+
+test('a later duplicate with an earlier filename does not requeue an accepted parent delivery', async t => {
+  const { request, step, sent } = fixture(t);
+  request('z', { createdAt: new Date(Date.now() - 3000).toISOString() });
+  await step();
+  request('a', { mode: 'blind-review' });
+  await step();
+  assert.equal(sent.length, 1);
+});
+
+test('an interrupted review is visible after restart and never silently replayed', async t => {
+  const { configure, request, step, dir, put, sent } = fixture(t);
+  configure([{ ...route, reviewPool: pool }]);
+  request('interrupted');
+  await step();
+  const state = JSON.parse(readFileSync(join(dir, 'wake/reviews/audit.json'), 'utf8'));
+  Object.values(state.items)[0].state = 'running';
+  put('wake/reviews/audit.json', state);
+  for (let i = 0; i < 2; i++) {
+    const [row] = await step();
+    assert.equal(row.reviews[0].state, 'unknown');
+  }
+  assert.equal(sent.length, 0);
+});

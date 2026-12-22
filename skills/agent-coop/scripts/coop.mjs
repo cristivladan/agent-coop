@@ -2418,6 +2418,34 @@ function evaluateReviews(events, targetSha, author) {
   };
 }
 
+// A headless review may finish after a human or another session has already
+// reviewed this SHA. Check and append under the same board transaction.
+function recordReview(stateDir, cwd, { reviewer, model, verdict, summary, commitSha, explicitAuthor }, ifAbsent = false) {
+  return withTxnLock(stateDir, (paths) => {
+    const reviews = readReviewsStrict(paths.reviewsLog);
+    const author = resolveReviewAuthor(explicitAuthor, paths, cwd);
+    if (reviewer.toLowerCase() === author.toLowerCase()) {
+      throw new CliError(
+        `SELF_REVIEW_FORBIDDEN: Reviewer "${reviewer}" cannot review own work (author="${author}"). Request a peer model/agent review instead.`,
+        4
+      );
+    }
+    if (ifAbsent && reviews.some(r => r.commitSha.toLowerCase() === commitSha.toLowerCase()
+      && r.author.toLowerCase() === author.toLowerCase() && r.reviewer.toLowerCase() === reviewer.toLowerCase())) return null;
+    const rec = {
+      schemaVersion: 1, reviewId: crypto.randomUUID(), ts: nowIso(),
+      commitSha, author, reviewer, model, verdict, summary,
+    };
+    validateReviewEvent(rec);
+    appendJsonLineAtomic(paths.reviewsLog, rec);
+    logEvent(paths, "review_recorded", {
+      reviewId: rec.reviewId, commitSha, author, reviewer, model, verdict,
+      ...(ifAbsent ? { source: "review-pool" } : {}),
+    });
+    return rec;
+  });
+}
+
 function cmdReview(subcmd, flags) {
   const cwd = getStringFlag(flags, "cwd")
     ? path.resolve(getStringFlag(flags, "cwd"))
@@ -2453,37 +2481,8 @@ function cmdReview(subcmd, flags) {
     );
     const explicitAuthor = getStringFlag(flags, "author");
 
-    const entry = withTxnLock(stateDir, (paths) => {
-      // Fail closed if reviews.jsonl has corrupted JSON or schema before appending
-      readReviewsStrict(paths.reviewsLog);
-      const author = resolveReviewAuthor(explicitAuthor, paths, cwd);
-      if (reviewer.toLowerCase() === author.toLowerCase()) {
-        throw new CliError(
-          `SELF_REVIEW_FORBIDDEN: Reviewer "${reviewer}" cannot review own work (author="${author}"). Request a peer model/agent review instead.`,
-          4
-        );
-      }
-      const rec = {
-        schemaVersion: 1,
-        reviewId: crypto.randomUUID(),
-        ts: nowIso(),
-        commitSha,
-        author,
-        reviewer,
-        model,
-        verdict,
-        summary,
-      };
-      appendJsonLineAtomic(paths.reviewsLog, rec);
-      logEvent(paths, "review_recorded", {
-        reviewId: rec.reviewId,
-        commitSha,
-        author,
-        reviewer,
-        model,
-        verdict,
-      });
-      return rec;
+    const entry = recordReview(stateDir, cwd, {
+      reviewer, model, verdict, summary, commitSha, explicitAuthor,
     });
 
     emit(entry, asJson, [
@@ -3097,6 +3096,8 @@ export {
   buildAdapterArgv,
   buildSummonPrompt,
   evaluateReviews,
+  readReviewsStrict,
+  recordReview,
   resolveCommitSha,
   parseArgs,
   parseBool,
