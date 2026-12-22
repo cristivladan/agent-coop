@@ -11,16 +11,18 @@ import { createServer } from 'node:http';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
+import { getNodeId, sanitizeNodeId } from './coop-sync.mjs';
 import { readBoard } from './coop-wake.mjs';
 
 const MIN = 60_000;
 /** An agent is listed while it holds something or did something in this time. */
 export const LISTED_MIN = 180;
 const IDLE_MIN = 10;
+const NODE_ONLINE_MIN = 5;
 export const DEFAULT_PORT = 4317;
 export const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 const WATCH_IGNORE_RE = /(?:^|[\\/])(?:STATUS\.(?:md|html)|.*\.tmp)$/i;
-const WATCH_ROOT_NAMES = new Set(['handoffs', 'claims', 'locks', 'progress', 'events.jsonl', 'mail.jsonl', 'wake.json']);
+const WATCH_ROOT_NAMES = new Set(['handoffs', 'claims', 'locks', 'progress', 'nodes', 'events.jsonl', 'mail.jsonl', 'wake.json', 'sync-state.json']);
 
 const json = (path, fallback = null) => { try { return JSON.parse(readFileSync(path, 'utf8')); } catch { return fallback; } };
 const all = (dir) => { try { return readdirSync(dir).filter((f) => f.endsWith('.json')).map((f) => json(join(dir, f))).filter(Boolean); } catch { return []; } };
@@ -141,6 +143,27 @@ export function summarizeWakeTargets(wakeConfig) {
   }));
 }
 
+/** Summarize local and synced remote machine heartbeats from `nodes/*.json`. */
+export function summarizeNodes(nodes, { localNodeId = '', now = Date.now(), onlineMin = NODE_ONLINE_MIN } = {}) {
+  const localNorm = localNodeId ? sanitizeNodeId(localNodeId) : '';
+  return (nodes ?? []).filter((n) => n && n.nodeId).map((n) => {
+    const id = sanitizeNodeId(n.nodeId);
+    const heartbeatAt = Date.parse(n.heartbeatAt) || 0;
+    const online = heartbeatAt > 0 && now - heartbeatAt <= onlineMin * MIN;
+    return {
+      nodeId: clean(n.nodeId, 64),
+      scope: localNorm && id === localNorm ? 'local' : 'remote',
+      platform: clean(n.platform ?? 'unknown', 24),
+      arch: clean(n.arch ?? '', 24),
+      heavyBusy: Boolean(n.heavyBusy),
+      agentsCount: Array.isArray(n.agents) ? n.agents.length : 0,
+      heartbeatAt,
+      lastSeen: heartbeatAt > 0 ? ago(now - heartbeatAt) : 'never',
+      online,
+    };
+  }).sort((a, b) => (a.scope === 'local' ? -1 : 1) - (b.scope === 'local' ? -1 : 1) || b.heartbeatAt - a.heartbeatAt);
+}
+
 const shown = (rows) => rows.filter((r) => r.state !== 'idle');
 const idle = (rows) => rows.filter((r) => r.state === 'idle').map((r) => r.agent).join(', ');
 const mdLink = (label, link) => (link ? `[${String(label).replace(/[[\]|]/g, ' ')}](${link.replaceAll(')', '%29')})` : String(label));
@@ -169,6 +192,16 @@ export function markdown(rows, now, extra = {}) {
       const idCell = t.threadId ? `\`${t.threadId}\`` : '—';
       const statusCell = `${t.paused ? 'paused' : 'active'}${t.architect ? ' (architect)' : ''}`;
       out.push(`| ${[nameCell, (t.agents ?? []).join(', ') || '—', t.via, idCell, statusCell].map(cell).join(' | ')} |`);
+    }
+    out.push('');
+  }
+  const nodes = extra.nodes ?? [];
+  if (nodes.length) {
+    out.push('## Connected nodes', '', '| Node | Mode | Platform | Heavy slot | Agents | Heartbeat |', '|---|---|---|---|---|---|');
+    for (const n of nodes) {
+      const plat = n.arch ? `${n.platform}/${n.arch}` : n.platform;
+      const hb = `${n.online ? 'online' : 'stale'}, ${n.lastSeen} ago`;
+      out.push(`| ${[n.nodeId, n.scope, plat, n.heavyBusy ? 'busy' : 'free', String(n.agentsCount), hb].map(cell).join(' | ')} |`);
     }
     out.push('');
   }
@@ -219,6 +252,14 @@ const LIVE_CLIENT_SCRIPT = `<script>
       var tdT=el('td','',m.text||'—');if(m.sha)tdT.appendChild(el('small','',m.sha));
       tr.append(el('td','mono',fmt(m.at)),tdK,tdR,tdI,tdT);mb.appendChild(tr);
     });if(!(s.messages||[]).length){var trm=el('tr'),tdm=el('td','muted','No recent messages.');tdm.colSpan=5;trm.appendChild(tdm);mb.appendChild(trm);}}
+    var nb=document.getElementById('nodes-body');if(nb){clear(nb);(s.nodes||[]).forEach(function(n){
+      var tr=el('tr'),tdM=el('td'),tdH=el('td');
+      tdM.appendChild(el('span','pill '+(n.scope==='local'?'pill-active':'pill-arch'),n.scope));
+      tdH.appendChild(el('span','pill '+(n.online?'pill-active':'pill-paused'),n.online?'online':'stale'));
+      tdH.appendChild(document.createTextNode(' '+n.lastSeen+' ago'));
+      tr.append(el('td','',n.nodeId),tdM,el('td','',n.arch?n.platform+'/'+n.arch:n.platform),el('td','',n.heavyBusy?'busy':'free'),el('td','',String(n.agentsCount||0)),tdH);
+      nb.appendChild(tr);
+    });if(!(s.nodes||[]).length){var trn=el('tr'),tdn=el('td','muted','No node heartbeats yet (run coop sync to populate nodes/).');tdn.colSpan=6;trn.appendChild(tdn);nb.appendChild(trn);}}
     var tb=document.getElementById('targets-body');if(tb){clear(tb);(s.targets||[]).forEach(function(t){
       var tr=el('tr'),tdSt=el('td');tdSt.appendChild(el('span','pill '+(t.paused?'pill-paused':'pill-active'),t.paused?'paused':'active'));
       if(t.architect)tdSt.appendChild(el('span','pill pill-arch','architect'));
@@ -243,7 +284,8 @@ export function page(rows, now, extra = {}) {
   const claims = extra.claims ?? [];
   const messages = extra.messages ?? [];
   const targets = extra.targets ?? [];
-  const hasExtended = Boolean(extra.live || extra.claims || extra.messages || extra.targets);
+  const nodes = extra.nodes ?? [];
+  const hasExtended = Boolean(extra.live || extra.claims || extra.messages || extra.targets || extra.nodes);
   const metaRefresh = extra.live ? '' : '<meta http-equiv="refresh" content="5">';
   return `<!doctype html><html lang="en"><meta charset="utf-8">${metaRefresh}<title>Agents · agent-coop</title>
 <style>:root{color-scheme:light dark}body{font:14px/1.5 "Segoe UI",system-ui,sans-serif;margin:24px auto;max-width:1280px;padding:0 16px}header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}h1{margin:0;font-size:24px}h2{margin:28px 0 10px;font-size:16px}.badge{display:inline-flex;align-items:center;gap:6px;font-size:12px;padding:4px 10px;border-radius:999px;border:1px solid color-mix(in srgb,currentColor 20%,transparent)}.dot{width:8px;height:8px;border-radius:50%;background:#888}.dot.ok{background:#12a16b}.dot.warn{background:#c97b18}table{border-collapse:collapse;width:100%}td,th{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid color-mix(in srgb,currentColor 16%,transparent)}.working{color:light-dark(#05704f,#7fe0b8);font-weight:600}.quiet{color:light-dark(#8a5200,#ffcf87);font-weight:600}.muted{opacity:.65}.mono{font-family:ui-monospace,Consolas,monospace;white-space:nowrap;font-size:12px}.pill{display:inline-block;padding:1px 7px;border-radius:999px;font-size:11px;margin-right:4px;border:1px solid color-mix(in srgb,currentColor 22%,transparent)}.pill-active{color:light-dark(#05704f,#7fe0b8)}.pill-paused{color:light-dark(#8a5200,#ffcf87)}.pill-arch{color:light-dark(#1d4ed8,#93c5fd)}.pill-mail{color:light-dark(#6d28d9,#c4b5fd)}small{opacity:.7;display:block}</style>
@@ -258,6 +300,9 @@ export function page(rows, now, extra = {}) {
 <h2>Active claims</h2>
 <table><thead><tr><th>Agent</th><th>Branch</th><th>Files</th><th>Expires</th></tr></thead>
 <tbody id="claims-body">${claims.length ? claims.map((c) => `<tr><td>${esc(c.agent)}</td><td>${esc(c.branch || '—')}</td><td>${esc(c.files)}</td><td>${esc(fmtTime(c.expiresAt))}</td></tr>`).join('\n') : '<tr><td colspan="4" class="muted">No active claims.</td></tr>'}</tbody></table>
+<h2>Connected nodes (local &amp; remote)</h2>
+<table><thead><tr><th>Node</th><th>Mode</th><th>Platform</th><th>Heavy slot</th><th>Agents</th><th>Heartbeat</th></tr></thead>
+<tbody id="nodes-body">${nodes.length ? nodes.map((n) => `<tr><td>${esc(n.nodeId)}</td><td><span class="pill ${n.scope === 'local' ? 'pill-active' : 'pill-arch'}">${esc(n.scope)}</span></td><td>${esc(n.arch ? `${n.platform}/${n.arch}` : n.platform)}</td><td>${n.heavyBusy ? 'busy' : 'free'}</td><td>${esc(n.agentsCount)}</td><td><span class="pill ${n.online ? 'pill-active' : 'pill-paused'}">${n.online ? 'online' : 'stale'}</span> ${esc(n.lastSeen)} ago</td></tr>`).join('\n') : '<tr><td colspan="6" class="muted">No node heartbeats yet (run coop sync to populate nodes/).</td></tr>'}</tbody></table>
 <h2>Wake targets</h2>
 <table><thead><tr><th>Target</th><th>Via</th><th>Agents</th><th>Status</th></tr></thead>
 <tbody id="targets-body">${targets.length ? targets.map((t) => `<tr><td>${t.link ? `<a href="${esc(t.link)}" rel="noopener noreferrer" target="_blank">${esc(t.title || t.name)}</a>` : esc(t.title || t.name)}${t.threadId ? `<small class="mono">${esc(t.threadId)}</small>` : ''}${t.note ? `<small>${esc(t.note)}</small>` : ''}</td><td>${esc(t.via)}</td><td>${esc(t.agents.join(', '))}</td><td><span class="pill ${t.paused ? 'pill-paused' : 'pill-active'}">${t.paused ? 'paused' : 'active'}</span>${t.architect ? '<span class="pill pill-arch">architect</span>' : ''}</td></tr>`).join('\n') : '<tr><td colspan="4" class="muted">No targets configured in wake.json.</td></tr>'}</tbody></table>` : ''}${extra.live ? LIVE_CLIENT_SCRIPT : ''}</html>`;
@@ -271,6 +316,13 @@ function stateDir(flags) {
 }
 function write(path, text) { const tmp = `${path}.${process.pid}.tmp`; writeFileSync(tmp, text); renameSync(tmp, path); }
 
+function resolveLocalNodeId(dir, explicitNode) {
+  if (typeof explicitNode === 'string' && explicitNode.trim()) return sanitizeNodeId(explicitNode);
+  const syncState = json(join(dir, 'sync-state.json'), null);
+  if (syncState?.nodeId) return sanitizeNodeId(syncState.nodeId);
+  return getNodeId();
+}
+
 function gather(dir, flags, now = Date.now()) {
   const claims = all(join(dir, 'claims'));
   const commits = {};
@@ -279,14 +331,17 @@ function gather(dir, flags, now = Date.now()) {
     try { const [at, sha, subject] = git(['log', '-1', '--format=%ct%x09%h%x09%s', branch, '--'], flags.cwd ?? process.cwd()).split('\t'); commits[branch] = { at: Number(at) * 1000, sha, subject }; } catch { /* Not a branch here. */ }
   }
   const board = readBoard(dir);
+  const localNodeId = resolveLocalNodeId(dir, flags.node);
   const rows = buildStatus({ board, claims, progress: all(join(dir, 'progress')), commits, now });
   const activeClaims = claims
     .filter((c) => Date.parse(c.expiresAt) > now)
     .map((c) => ({ agent: clean(c.agent, 64), branch: clean(c.branch ?? '', 120), files: Array.isArray(c.paths) ? c.paths.length : 0, expiresAt: Date.parse(c.expiresAt) }));
   return {
     updatedAt: now,
+    localNodeId,
     agents: rows,
     claims: activeClaims,
+    nodes: summarizeNodes(all(join(dir, 'nodes')), { localNodeId, now }),
     messages: recentMessages(board, { limit: 20 }),
     targets: summarizeWakeTargets(json(join(dir, 'wake.json'), { targets: [] })),
     heavy: (board.locks ?? []).map((l) => ({ agent: clean(l.agent ?? '', 64), startedAt: Date.parse(l.startedAt) || 0 })),
@@ -313,7 +368,7 @@ export function watchBoard(dir, onChange, { debounceMs = 200, fallbackMs = 5000 
     } catch { /* Fallback timer keeps dashboard fresh. */ }
   };
   watchTarget(dir, (name) => !name || WATCH_ROOT_NAMES.has(String(name)));
-  for (const sub of ['handoffs', 'claims', 'locks', 'progress']) watchTarget(join(dir, sub));
+  for (const sub of ['handoffs', 'claims', 'locks', 'progress', 'nodes']) watchTarget(join(dir, sub));
   const timer = setInterval(() => { if (!closed) onChange(); }, Math.max(500, fallbackMs));
   return () => {
     closed = true;
@@ -324,12 +379,12 @@ export function watchBoard(dir, onChange, { debounceMs = 200, fallbackMs = 5000 
 }
 
 /** Start a read-only strict-loopback HTTP + SSE live board server. */
-export async function startLiveServer({ dir, cwd, port = DEFAULT_PORT, host = '127.0.0.1', debounceMs = 200, fallbackMs = 5000, keepAliveMs = 15_000 }) {
+export async function startLiveServer({ dir, cwd, node, port = DEFAULT_PORT, host = '127.0.0.1', debounceMs = 200, fallbackMs = 5000, keepAliveMs = 15_000 }) {
   if (!LOOPBACK_HOSTS.has(host)) {
     throw new Error(`Refusing to bind non-loopback host "${host}". Use 127.0.0.1, localhost, or ::1.`);
   }
   const clients = new Set();
-  const flags = { cwd };
+  const flags = { cwd, node };
   let snapshot = gather(dir, flags, Date.now());
   const persist = (s) => {
     write(join(dir, 'STATUS.md'), markdown(s.agents, s.updatedAt, s));
@@ -438,7 +493,7 @@ async function main([command, ...rest]) {
       if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('--port must be an integer 0..65535');
       const host = typeof flags.host === 'string' ? flags.host : '127.0.0.1';
       const fallbackMs = flags.watch ? 5000 : Math.max(1, Number(flags.every ?? 5)) * MIN;
-      const live = await startLiveServer({ dir, cwd: flags.cwd, port, host, fallbackMs });
+      const live = await startLiveServer({ dir, cwd: flags.cwd, node: flags.node, port, host, fallbackMs });
       console.log(`agent-coop live board: ${live.url}`);
       const shutdown = async () => { await live.close(); process.exit(0); };
       process.once('SIGINT', shutdown);
