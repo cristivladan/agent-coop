@@ -206,6 +206,8 @@ test('summarizeNodes marks local vs remote heartbeats and renders them in STATUS
   assert.match(html, /id="theme-toggle"/);
   assert.match(html, /badge-zero/);
   assert.match(html, /grid-2/);
+  assert.match(html, /<details class="sec" data-section="nodes" open>/);
+  assert.match(html, /id="count-nodes"/);
   assert.match(html, /Connected nodes \(local &amp; remote\)/);
   assert.match(html, /pill-active">local</);
   assert.match(html, /pill-arch">remote</);
