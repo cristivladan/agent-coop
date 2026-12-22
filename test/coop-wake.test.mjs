@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
-import { canDeliver, decide, DEFAULTS, message, pending, prKey } from '../skills/agent-coop/scripts/coop-wake.mjs';
+import { canDeliver, decide, DEFAULTS, message, MIN_SYNC_INTERVAL_SEC, pending, prKey, resolveIntervalSec } from '../skills/agent-coop/scripts/coop-wake.mjs';
 
 const now = Date.parse('2026-12-19T08:00:00Z');
 const at = (min) => new Date(now - min * 60_000).toISOString();
@@ -71,6 +71,14 @@ test('Antigravity is reached only from a process it started itself', () => {
   const ag = { via: 'antigravity', conversation: 'c' };
   assert.equal(canDeliver(ag, {}), false);
   assert.equal(canDeliver(ag, { ANTIGRAVITY_LS_ADDRESS: 'http://127.0.0.1:1' }), true);
+});
+
+test('default wake interval is 60 seconds and --sync enforces a safe floor', () => {
+  assert.equal(DEFAULTS.intervalSec, 60);
+  assert.equal(resolveIntervalSec(undefined, DEFAULTS.intervalSec, false), 60);
+  assert.equal(resolveIntervalSec('5', DEFAULTS.intervalSec, false), 5);
+  assert.equal(resolveIntervalSec('5', DEFAULTS.intervalSec, true), MIN_SYNC_INTERVAL_SEC);
+  assert.equal(resolveIntervalSec('90', DEFAULTS.intervalSec, true), 90);
 });
 
 test('the command line delivers once, remembers it, and wait returns when a handoff arrives', () => {

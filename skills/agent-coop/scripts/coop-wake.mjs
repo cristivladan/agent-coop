@@ -1,25 +1,37 @@
 #!/usr/bin/env node
-// Wakes an idle LLM that has work on the agent-coop board. It looks every two minutes and stays silent when there is
+// Wakes an idle LLM that has work on the agent-coop board. It looks once a minute by default and stays silent when there is
 // nothing to do, so it costs no model time while the board is quiet. It only delivers a message: it grants no
 // permission, approves nothing and never presents itself as the user.
 //
-//   coop-wake.mjs wait --agent antigravity [--interval 120] [--max-min 0]   block until that agent has work, then exit
-//   coop-wake.mjs serve [--only name] [--once] [--dry-run]                  wake the targets of <state>/wake.json
-//   coop-wake.mjs status                                                    who has work, who is busy, who is stuck
+//   coop-wake.mjs wait --agent antigravity [--interval 60] [--max-min 0] [--sync] [--remote origin] [--node id]
+//   coop-wake.mjs serve [--only name] [--once] [--dry-run] [--interval 60] [--sync] [--remote origin] [--node id]
+//   coop-wake.mjs status [--sync]                                           who has work, who is busy, who is stuck
 //   coop-wake.mjs global-done --result pass|fail --prs 1036:<sha>,1037:<sha> --log <file> --agent <name>
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { appendFileSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
+
+import { syncState } from './coop-sync.mjs';
+import { canDeliver, codexActivity, deliver } from './wake-adapters.mjs';
+
+export { canDeliver, deliver };
 
 const run = promisify(execFile);
 /** Notes that answer something. They never wake anybody, or two LLMs would thank each other all night. */
 export const QUIET_MODES = new Set(['ack', 'status']);
 const HOUR = 3_600_000;
-export const DEFAULTS = { intervalSec: 120, quietSec: 300, retryMin: 10, maxTries: 3, maxPerDay: 40, maxAgeHours: 24 };
+export const DEFAULTS = { intervalSec: 60, quietSec: 300, retryMin: 10, maxTries: 3, maxPerDay: 40, maxAgeHours: 24 };
+export const MIN_SYNC_INTERVAL_SEC = 15;
+
+/** Resolve the effective polling interval, enforcing a safe floor when Git sync is enabled. */
+export function resolveIntervalSec(flagValue, fallback = DEFAULTS.intervalSec, synced = false) {
+  const raw = flagValue !== undefined && flagValue !== true ? Number(flagValue) : Number(fallback);
+  const base = Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : DEFAULTS.intervalSec;
+  return synced ? Math.max(MIN_SYNC_INTERVAL_SEC, base) : Math.max(1, base);
+}
 
 const json = (path, fallback) => { try { return JSON.parse(readFileSync(path, 'utf8')); } catch { return fallback; } };
 const lines = (path) => { try { return readFileSync(path, 'utf8').split('\n').filter(Boolean).flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } }); } catch { return []; } };
@@ -92,48 +104,6 @@ function stateDir(flags) {
   return join(common, 'agent-coop');
 }
 
-/** The Codex desktop app carries its own CLI, under a folder that changes with each version. */
-async function codexPath(config) {
-  if (config.codexPath && existsSync(config.codexPath)) return config.codexPath;
-  if (process.platform !== 'win32') return 'codex';
-  const { stdout } = await run('powershell', ['-NoProfile', '-Command', '(Get-AppxPackage OpenAI.Codex | Sort-Object Version -Descending | Select-Object -First 1).InstallLocation']);
-  const path = join(stdout.trim(), 'app', 'resources', 'codex.exe');
-  return stdout.trim() && existsSync(path) ? path : 'codex';
-}
-
-/** The time a Codex thread last wrote its own log. Only the file's date is read, never its content. */
-function codexActivity(thread) {
-  const root = join(homedir(), '.codex', 'sessions');
-  let last = 0;
-  for (let back = 0; back < 10; back++) {
-    const d = new Date(Date.now() - back * 24 * HOUR);
-    const dir = join(root, String(d.getFullYear()), String(d.getMonth() + 1).padStart(2, '0'), String(d.getDate()).padStart(2, '0'));
-    try { for (const f of readdirSync(dir)) if (f.includes(thread)) last = Math.max(last, statSync(join(dir, f)).mtimeMs); } catch { /* No sessions that day. */ }
-  }
-  return last;
-}
-
-/**
- * Antigravity gives the address and the token of its own API only to what it starts. This watcher uses them when
- * Antigravity started it and says so otherwise: it never reads them from Antigravity's files.
- */
-export function canDeliver(target, env = process.env) {
-  if (target.via === 'codex') return Boolean(target.thread);
-  if (target.via === 'antigravity') return Boolean(target.conversation && env.ANTIGRAVITY_LS_ADDRESS);
-  return target.via === 'command' && Array.isArray(target.command);
-}
-
-async function deliver(target, text, config) {
-  const options = { timeout: 60_000, windowsHide: true };
-  if (target.via === 'codex') return run(await codexPath(config), ['queue', '--thread', target.thread, '--message', text, '--resume'], options);
-  if (target.via === 'antigravity') {
-    const api = target.agentapi ?? join(process.env.LOCALAPPDATA ?? '', 'Programs', 'antigravity', 'resources', 'bin', 'language_server.exe');
-    return run(api, ['agentapi', 'send-message', '--title=agent-coop wake-up', target.conversation, text], options);
-  }
-  const [command, ...args] = target.command;
-  return run(command, args.map((a) => a.replaceAll('{message}', text)), options);
-}
-
 async function openPrs(config) {
   if (!config.repo) return [];
   const { stdout } = await run('gh', ['pr', 'list', '-R', config.repo, '--limit', '50', '--json', 'number,headRefOid,labels,title'], { timeout: 60_000, windowsHide: true });
@@ -147,6 +117,18 @@ function write(path, value) {
 }
 
 async function pass(dir, flags) {
+  const syncOpts = flags.sync ? {
+    stateDir: dir,
+    cwd: flags.cwd ? resolve(flags.cwd) : process.cwd(),
+    remote: typeof flags.remote === 'string' ? flags.remote : 'origin',
+    nodeId: typeof flags.node === 'string' ? flags.node : undefined,
+    dryRun: Boolean(flags['dry-run']),
+  } : null;
+  let syncError = null;
+  if (syncOpts) {
+    try { syncState({ ...syncOpts, mode: flags['dry-run'] ? 'pull' : 'sync' }); }
+    catch (e) { syncError = e.message; }
+  }
   const config = json(join(dir, 'wake.json'), { targets: [] });
   const options = { ...DEFAULTS, ...config.options };
   const home = join(dir, 'wake');
@@ -171,7 +153,8 @@ async function pass(dir, flags) {
     }
     report.push({ target: target.name, action, ...(result.why ? { why: result.why } : {}), mail: (result.mail ?? []).map((m) => m.id), prs: (result.untested ?? []).map((p) => p.number) });
   }
-  return { report, intervalSec: options.intervalSec };
+  const intervalSec = resolveIntervalSec(flags.interval, options.intervalSec, Boolean(syncOpts));
+  return { report, intervalSec, ...(syncError ? { syncError } : {}) };
 }
 
 const sleep = (sec) => new Promise((done) => setTimeout(done, sec * 1000));
@@ -184,12 +167,25 @@ async function main(argv) {
   if (command === 'wait') {
     const agents = String(flags.agent ?? '').split(',').filter(Boolean);
     if (!agents.length) throw new Error('--agent is required');
+    const synced = Boolean(flags.sync);
+    const intervalSec = resolveIntervalSec(flags.interval, DEFAULTS.intervalSec, synced);
     const until = Number(flags['max-min'] ?? 0) > 0 ? Date.now() + Number(flags['max-min']) * 60_000 : Infinity;
     for (;;) {
+      if (synced) {
+        try {
+          syncState({
+            stateDir: dir,
+            cwd: flags.cwd ? resolve(flags.cwd) : process.cwd(),
+            remote: typeof flags.remote === 'string' ? flags.remote : 'origin',
+            nodeId: typeof flags.node === 'string' ? flags.node : undefined,
+            mode: 'pull',
+          });
+        } catch { /* Remote unavailable right now; keep checking local board and retry next tick. */ }
+      }
       const mail = pending(readBoard(dir), agents, Date.now());
       if (mail.length) { console.log(message({ agents }, { mail, untested: [] })); return; }
       if (Date.now() >= until) { console.log('Nothing new on the board.'); return; }
-      await sleep(Number(flags.interval ?? DEFAULTS.intervalSec));
+      await sleep(intervalSec);
     }
   }
   if (command === 'serve') {

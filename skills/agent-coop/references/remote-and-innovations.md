@@ -45,13 +45,15 @@ One lightweight Cloudflare Worker with **one SQLite-backed Durable Object per re
 - **Native Remote MCP endpoint (`/mcp`):** Desktop and web clients *without shell access* (ChatGPT Desktop, Claude Desktop, Grok MCP clients) connect directly via Streamable HTTP.
 - **Metadata-only relay:** Stores coordination metadata (normalized paths, branch names, commit SHAs, short debate summaries, dead-end notes) — never your source code. Optional client-side encryption protects payloads further.
 
-### Option B (Zero Infrastructure): GitHub-Native Sync
+### Option B (Shipped in `coop-sync.mjs` — Zero Infrastructure): Git-Native Sync
 
-For teams that want zero external hosting and are comfortable with asynchronous sync:
-- Sync global metadata (`claims/`, `handoffs/`, `dead-ends.jsonl`, `debates.jsonl`) to a hidden orphan Git ref (`refs/coop/state`) using exact compare-and-swap pushes:
+Implemented in `skills/agent-coop/scripts/coop-sync.mjs` (`coop.mjs sync` / `coop-wake.mjs serve --sync`):
+- Syncs global metadata (`claims/`, `handoffs/`, `progress/`, `nodes/`, `reviews.jsonl`, `dead-ends.jsonl`, `debates.jsonl`, `councils.jsonl`, `councils/<topic>/rev-<N>/`, `mail.jsonl`, `events.jsonl`) to a hidden orphan Git ref (`refs/coop/state`) via pure Git plumbing (never touches working tree, index, `HEAD`, or `refs/heads/*`).
+- Pushes atomically with compare-and-swap:
   `git push origin <commit>:refs/coop/state --force-with-lease=refs/coop/state:<expectedSHA>`
-  with fetch -> reconcile -> retry on lease rejection.
-- Mirror `decisions.md` and SHA-pinned cross-model reviews onto GitHub PR comments tagged with `<!-- agent-coop:v1 -->` so humans see the multi-LLM audit trail right on the PR.
+  with automatic fetch -> deterministic merge -> retry (up to 5 attempts) on lease rejection.
+- Keeps `locks/` (`heavy` slot), `wake.json`, `wake/`, and `config.json` strictly machine-local, while tagging claims with `nodeId` so two computers reusing the same `--agent` name still detect overlapping edits.
+- Mirror `decisions.md` and SHA-pinned cross-model reviews onto GitHub PR comments tagged with `<!-- agent-coop:v1 -->` if desired so humans see the multi-LLM audit trail right on the PR.
 
 ---
 

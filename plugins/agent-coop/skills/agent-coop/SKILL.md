@@ -37,4 +37,4 @@ Record a proposal and the strongest supporting evidence. Invite one concrete res
 
 The integration owner checks the current base, combines the scoped changes and inspects conflicts. Verify that every contribution survived integration. Run the required suite once for each required environment on the combined revision. Reuse results only where project policy permits and all relevant inputs match. A skip, timeout or partial run cannot establish success.
 
-Request independent review of the exact final revision. Record the reviewer, revision, verdict and outstanding concerns. Recheck affected work and obtain a fresh review when the revision changes. Report the evidence and remaining limits. Only publish or merge within the user's authorization.
+Request independent PR/peer review **only when the user explicitly opts in**. When requested, review the exact final revision and record the reviewer, revision, verdict and outstanding concerns. Recheck affected work and obtain a fresh review when the revision changes if the user keeps the review requested. Report the evidence and remaining limits. Only publish or merge within the user's authorization.

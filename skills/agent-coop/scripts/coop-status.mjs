@@ -43,7 +43,7 @@ export function buildStatus({ board, claims = [], progress = [], commits = {}, n
     const what = now - at <= windowMin * MIN ? result(e) : null;
     if (what) a.done.push(what);
   }
-  for (const c of claims) if (Date.parse(c.expiresAt) > now) Object.assign(of(c.agent), { branch: c.branch, files: c.paths?.length ?? 0 });
+  for (const c of claims) if (Date.parse(c.expiresAt) > now) Object.assign(of(c.agent), { branch: c.branch, files: c.paths?.length ?? 0, ...(c.nodeId ? { nodeId: c.nodeId } : {}) });
   for (const l of board.locks) if (l.agent) Object.assign(of(l.agent), { heavySince: Date.parse(l.startedAt), last: now });
   for (const p of progress) if (names.has(p.agent) || now - Date.parse(p.at) < LISTED_MIN * MIN) Object.assign(of(p.agent), { progress: p, last: Math.max(of(p.agent).last, Date.parse(p.at)) });
 
@@ -61,6 +61,7 @@ export function buildStatus({ board, claims = [], progress = [], commits = {}, n
     const finished = p?.etaMin === 0;
     return {
       agent: a.name,
+      ...(a.nodeId ? { nodeId: a.nodeId } : {}),
       state: finished && !a.heavySince ? 'done' : working ? 'working' : a.branch ? 'quiet' : 'idle',
       done: [...new Set(a.done)].slice(0, 4),
       doing: finished ? null : p ? clean(p.doing) : a.heavySince ? 'running a heavy test or build' : a.branch ? `work on ${a.branch}` : null,
@@ -77,18 +78,21 @@ const idle = (rows) => rows.filter((r) => r.state === 'idle').map((r) => r.agent
 export function markdown(rows, now) {
   const cell = (t) => String(t).replaceAll('|', '/');
   const time = new Date(now).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+  const multiNode = new Set(rows.map((r) => r.nodeId).filter(Boolean)).size > 1;
+  const label = (r) => (multiNode && r.nodeId ? `${r.agent} (${r.nodeId})` : r.agent);
   return [`# Agents at ${time}`, '', '| Agent | State | Done in the last 5 minutes | Doing now | Still needs |', '|---|---|---|---|---|',
-    ...shown(rows).map((r) => `| ${[r.agent, `${r.state}, seen ${r.lastSeen} ago`, r.done.join('; ') || '—', `${r.doing ?? '—'}${r.heavy ? ` (heavy slot for ${r.heavy})` : ''}`, r.left].map(cell).join(' | ')} |`),
+    ...shown(rows).map((r) => `| ${[label(r), `${r.state}, seen ${r.lastSeen} ago`, r.done.join('; ') || '—', `${r.doing ?? '—'}${r.heavy ? ` (heavy slot for ${r.heavy})` : ''}`, r.left].map(cell).join(' | ')} |`),
     '', ...(idle(rows) ? [`Idle: ${cell(idle(rows))}.`, ''] : []), rows.length ? 'Estimates are each agent\'s own.' : 'No agent was active in the last three hours.', ''].join('\n');
 }
 
 const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
 export function page(rows, now) {
+  const multiNode = new Set(rows.map((r) => r.nodeId).filter(Boolean)).size > 1;
   return `<!doctype html><html lang="en"><meta charset="utf-8"><meta http-equiv="refresh" content="60"><title>Agents</title>
 <style>:root{color-scheme:light dark}body{font:15px/1.5 "Segoe UI",system-ui,sans-serif;margin:24px auto;max-width:1200px;padding:0 16px}table{border-collapse:collapse;width:100%}td,th{text-align:left;vertical-align:top;padding:10px 12px;border-bottom:1px solid color-mix(in srgb,currentColor 18%,transparent)}.working{color:light-dark(#05704f,#7fe0b8);font-weight:600}.quiet{color:light-dark(#8a5200,#ffcf87);font-weight:600}small{opacity:.7;display:block}</style>
 <h1>Agents</h1><p>Updated ${esc(new Date(now).toLocaleString('en-GB'))}. Estimates are each agent's own.</p>
 <table><tr><th>Agent</th><th>State</th><th>Done in the last 5 minutes</th><th>Doing now</th><th>Still needs</th></tr>
-${shown(rows).map((r) => `<tr><td><b>${esc(r.agent)}</b></td><td class="${r.state}">${r.state}<small>seen ${esc(r.lastSeen)} ago</small></td><td>${r.done.map(esc).join('<br>') || '—'}</td><td>${esc(r.doing ?? '—')}${r.heavy ? `<small>heavy slot for ${esc(r.heavy)}</small>` : ''}</td><td>${esc(r.left)}</td></tr>`).join('\n')}
+${shown(rows).map((r) => `<tr><td><b>${esc(r.agent)}</b>${multiNode && r.nodeId ? `<small>${esc(r.nodeId)}</small>` : ''}</td><td class="${r.state}">${r.state}<small>seen ${esc(r.lastSeen)} ago</small></td><td>${r.done.map(esc).join('<br>') || '—'}</td><td>${esc(r.doing ?? '—')}${r.heavy ? `<small>heavy slot for ${esc(r.heavy)}</small>` : ''}</td><td>${esc(r.left)}</td></tr>`).join('\n')}
 </table>${idle(rows) ? `<p>Idle: ${esc(idle(rows))}.</p>` : ''}</html>`;
 }
 
