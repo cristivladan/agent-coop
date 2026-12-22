@@ -35,6 +35,7 @@ export function loadWakeConfig(dir, flags = {}) {
           || typeof reviewer !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,79}$/.test(reviewer)
           || !t.agents.includes(reviewer) || (!t.paused && reviewers.has(reviewer))
           || !Number.isInteger(pool.maxParallel) || pool.maxParallel < 1 || pool.maxParallel > 3
+          || (pool.since !== undefined && (typeof pool.since !== 'string' || !Number.isFinite(Date.parse(pool.since))))
           || typeof pool.base !== 'string' || !/^[\w][\w./-]*$/.test(pool.base) || pool.base.includes('..')
           || (pool.timeoutSec !== undefined && (!Number.isInteger(pool.timeoutSec) || pool.timeoutSec < 1 || pool.timeoutSec > 3600))
           || pool.shell !== undefined || (t.via === 'command' && !pool.command)

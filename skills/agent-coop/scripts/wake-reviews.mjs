@@ -26,6 +26,11 @@ function reviewable(h) {
       || !fullSha.test(h.commitSha) || !/^[a-z0-9_][a-z0-9_.-]*$/i.test(h.fromAgent)
       || typeof h.fromAgent !== 'string' || typeof h.toAgent !== 'string') return false;
   const text = [h.goal, h.notes, h.verifyCmd].join('\n');
+  // A legacy handoff may have inherited the sender's checkout HEAD even
+  // though its goal names another PR head using a short SHA.
+  for (const [, head] of text.matchAll(/\bhead(?:\s+sha)?[\s:=]+([a-f0-9]{7,40})\b/gi)) {
+    if (!h.commitSha.toLowerCase().startsWith(head.toLowerCase())) return false;
+  }
   return (text.match(/\b[a-f0-9]{40}\b/gi) ?? []).every(s => s.toLowerCase() === h.commitSha.toLowerCase());
 }
 
@@ -49,7 +54,7 @@ export function splitReviews(board, target, now, options) {
     }
     const created = Date.parse(h.createdAt);
     if (!(created > cutoff)) return false;
-    if (!pool) {
+    if (!pool || created <= Date.parse(pool.since)) {
       if (seen.has(id)) return false;
       seen.add(id);
       return true;
@@ -126,7 +131,10 @@ export async function reviewSession(target, config, prompt, execute = spawnWithS
       if (results.length !== 1 || results[0].result?.status !== 'SUCCESS') throw new Error('session incomplete');
       text = results[0].result.response;
     }
-    return JSON.parse(text);
+    // Native agents sometimes wrap a complete result in a Markdown fence.
+    // Never extract a JSON fragment from explanatory or contradictory prose.
+    const fenced = !pool.command && text.trim().match(/^```(?:json)?[ \t]*\r?\n([\s\S]*)\r?\n```$/i);
+    return JSON.parse(fenced ? fenced[1] : text);
   } finally {
     rmSync(cwd, { recursive: true, force: true, maxRetries: 3 });
   }

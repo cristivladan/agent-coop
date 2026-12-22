@@ -296,3 +296,28 @@ test('one-shot service health reports the final result instead of a stale runnin
   assert.match(status.delivery, /aaaaaaaa diff-unavailable/);
   assert.doesNotMatch(status.delivery, /running/);
 });
+
+test('native Claude accepts one complete fenced JSON document but rejects prose or multiple results', async () => {
+  const target = { via: 'claude', reviewPool: pool };
+  const expected = { sha, verdict: 'request-changes', summary: 'test findings' };
+  const block = '\x60\x60\x60json\r\n' + JSON.stringify(expected) + '\r\n\x60\x60\x60';
+  const session = stdout => reviewSession(target, {}, 'diff', async () => ({ exitCode: 0, stdout }));
+  assert.deepEqual(await session('  ' + block + '\n'), expected);
+  await assert.rejects(session('not a verdict\n' + block));
+  await assert.rejects(session(block + '\n' + block));
+  await assert.rejects(session(block + ' disputed'));
+});
+
+test('a pool cutover keeps older handoffs and a mismatched short PR head on the primary route', async t => {
+  const { configure, request, step } = fixture(t);
+  const since = new Date(Date.now() - 30000).toISOString();
+  configure([{ ...route, reviewPool: { ...pool, since } }]);
+  request('previous', { createdAt: new Date(Date.now() - 60000).toISOString() });
+  request('stale', { goal: 'Please review draft PR 1146 (branch feature, head 338c307a)' });
+  request('new', { commitSha: other, goal: 'PR head bbbbbbbb' });
+  const [row] = await step({}, { 'dry-run': true });
+  assert.deepEqual(row.reviews.map(j => j.ids), [['new']]);
+  assert.deepEqual(row.mail.sort(), ['previous', 'stale']);
+  configure([{ ...route, reviewPool: { ...pool, since: 'invalid' } }]);
+  await assert.rejects(step({}, { 'dry-run': true }), /invalid reviewPool/);
+});
