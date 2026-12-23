@@ -17,7 +17,7 @@ import { promisify } from 'node:util';
 import { claimWorker, loadWakeConfig, readJson, wakeHealth } from './wake-state.mjs';
 import { syncState } from './coop-sync.mjs';
 import { atomicWriteJson as write } from './coop.mjs';
-import { canDeliver, codexActivity, deliver } from './wake-adapters.mjs';
+import { canDeliver, codexActivity, deliver, unreachableReason } from './wake-adapters.mjs';
 import { deliveryKey, reviewKeys, scheduleReviews, splitReviews } from './wake-reviews.mjs';
 
 export { canDeliver, deliver };
@@ -214,7 +214,7 @@ async function openPrs(config) {
   return JSON.parse(stdout).filter((p) => !(config.skipPrs ?? []).includes(p.number));
 }
 
-function splitForDelivery(dir, board, target, now, options) {
+function splitForDelivery(dir, board, target, now, options, openPrHeads) {
   if (target.via !== 'codex' || target.architect) {
     const active = new Map(target.agents.map(a => [a, lastActive(board, [a])]));
     const consumed = h => {
@@ -222,7 +222,7 @@ function splitForDelivery(dir, board, target, now, options) {
       const created = Date.parse(h.createdAt);
       return (!target.reviewPool || created <= Date.parse(target.reviewPool.since)) && created <= active.get(h.toAgent);
     };
-    return splitReviews(board, target, now, options, { consumed });
+    return splitReviews(board, target, now, options, { consumed, openPrHeads });
   }
   const items = readJson(join(dir, 'wake', target.name + '.json'), {}).items ?? {};
   const acks = new Map(board.handoffs.filter(h => h.mode === 'ack').map(h => [h.id, h]));
@@ -233,7 +233,7 @@ function splitForDelivery(dir, board, target, now, options) {
     if (items[id]?.state === 'confirmed' || (reply?.fromAgent === h.toAgent && reply.toAgent === h.fromAgent
         && Date.parse(reply.createdAt) >= sentAt)) return sentAt;
   };
-  return splitReviews(board, target, now, options, { confirmedDispatch });
+  return splitReviews(board, target, now, options, { confirmedDispatch, openPrHeads });
 }
 
 // A queue acceptance is durable. Never enqueue it again to recover a missing receipt.
@@ -329,11 +329,14 @@ function reviewAttention(board, jobs) {
   const messages = [];
   const unknown = jobs.filter(j => j.state === 'unknown').map(j => j.sha.slice(0, 8));
   if (unknown.length) messages.push('Interrupted review needs manual inspection · ' + unknown.join(', '));
+  if (board.reviewLimit) {
+    messages.push(`Review daily cap reached (${board.reviewLimit.sent}/${board.reviewLimit.maxPerDay}) · ${board.reviewLimit.shas.join(', ')}`);
+  }
   if (board.selfReviews.size) messages.push('Self-review skipped, select an independent reviewer · ' + [...board.selfReviews].join(', '));
   return messages.join(' / ');
 }
 
-export async function pass(dir, flags, { workers, send = deliver, tasks, session } = {}) {
+export async function pass(dir, flags, { workers, send = deliver, tasks, session, listPrs = openPrs } = {}) {
   const syncOpts = flags.sync ? {
     stateDir: dir,
     cwd: flags.cwd ? resolve(flags.cwd) : process.cwd(),
@@ -371,7 +374,12 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
     }
     const snapshot = wakeSnapshot(dir);
     let prs = [];
-    if (!architectConflict && targets.some((t) => t.architect)) try { prs = await openPrs(config); } catch { /* Board only. */ }
+    if (config.repo && targets.some((t) => (!architectConflict && t.architect) || t.reviewPool)) {
+      try { prs = await listPrs(config); } catch { /* Board only. */ }
+    }
+    const openPrHeads = new Map(prs
+      .filter((p) => Number.isInteger(p?.number) && /^[a-f0-9]{40}$/i.test(p?.headRefOid ?? ''))
+      .map((p) => [p.number, p.headRefOid.toLowerCase()]));
     const report = [];
     const finalHeartbeats = [];
     for (const target of targets) {
@@ -380,13 +388,15 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
       const receipts = target.via === 'codex' && !target.architect;
       const memory = receipts ? null : readJson(path, null);
       const routing = snapshot.reviewError ? { ...target, reviewPool: undefined } : target;
-      const board = splitForDelivery(dir, snapshot, routing, now, options);
+      const board = splitForDelivery(dir, snapshot, routing, now, options, openPrHeads);
       const reviews = routing.reviewPool && !(architectConflict && target.architect)
         ? scheduleReviews({ dir, cwd: resolve(flags.cwd ?? process.cwd()), target, board,
           config, options, now, dry, tasks, session }) : [];
       let row, attempted = false;
       if (architectConflict && target.architect) {
         row = { action: 'needs_human', why: 'multiple targets claim architect; human must decide', mail: [], prs: [] };
+      } else if (flags['review-only'] && routing.reviewPool) {
+        row = { action: board.reviewLimit ? 'limit' : 'review-only', mail: [], prs: [] };
       } else if (receipts) {
         const delivery = await codexPass({ dir, path, target, board, options, now, config, dry, send });
         attempted = delivery.attempted;
@@ -395,7 +405,11 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
         const result = decide({ target, board, prs, global: json(join(home, 'global.json'), null), memory, now, options,
           busyAt: target.via === 'codex' ? codexActivity(target.thread) : 0 });
         let action = result.action;
-        if (action === 'send' && !canDeliver(target)) action = 'unreachable';
+        let why = result.why;
+        if (action === 'send' && !canDeliver(target)) {
+          action = 'unreachable';
+          why = unreachableReason(target);
+        }
         if (action === 'send' && !dry) {
           attempted = true;
           try {
@@ -404,7 +418,7 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
             if (outcome?.resume === 'failed') action = 'resume_failed';
           } catch { action = 'failed'; }
         }
-        row = { action, ...(result.why ? { why: result.why } : {}), mail: (result.mail ?? []).map(m => m.id), prs: (result.untested ?? []).map(p => p.number) };
+        row = { action, ...(why ? { why } : {}), mail: (result.mail ?? []).map(m => m.id), prs: (result.untested ?? []).map(p => p.number) };
       }
       if (reviews.length) row.reviews = reviews;
       if (board.reviewError) row.reviewError = board.reviewError;
@@ -419,6 +433,7 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
           const summary = row.reviewError ?? (warning
             || reviews.map(r => r.sha.slice(0, 8) + ' ' + r.state).join(', '));
           write(join(home, target.name + '.service.json'), { at: Date.now(), pid: process.pid, intervalSec, action: row.action,
+            ...(row.why ? { why: row.why } : {}),
             ...(summary ? { reviews: 'Reviews · ' + summary.slice(0, 240) } : {}) });
         };
         heartbeat();

@@ -89,6 +89,20 @@ export function canDeliver(target, env = process.env) {
   return target.via === 'command' && validCommand(target);
 }
 
+/** Explain why a target cannot be reached from this running process. */
+export function unreachableReason(target, env = process.env) {
+  if (!target || typeof target !== 'object') return 'invalid route';
+  if (target.via === 'antigravity') {
+    if (!target.conversation) return 'missing conversation ID';
+    if (!env.ANTIGRAVITY_LS_ADDRESS) return 'no ANTIGRAVITY_LS_ADDRESS (start inside Antigravity or use --review-only)';
+  }
+  if (target.via === 'codex' && !target.thread) return 'missing thread ID';
+  if (target.via === 'claude' && !resolveClaudeChannelUrl(target)) return 'missing loopback channel URL or port';
+  if (target.via === 'grok' && !isLoopbackUrl(target.url) && !validCommand(target)) return 'missing loopback URL or command';
+  if (target.via === 'command' && !validCommand(target)) return 'missing valid command';
+  return 'unreachable from this process';
+}
+
 async function postLoopbackJson(url, payload, { token, timeoutMs = 15_000, fetchImpl = fetch } = {}) {
   const headers = { 'content-type': 'application/json' };
   if (token) headers.authorization = `Bearer ${token}`;

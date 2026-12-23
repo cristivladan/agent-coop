@@ -37,7 +37,16 @@ function reviewable(h) {
 
 const handoffKey = h => deliveryKey({ id: h.id, from: h.fromAgent, to: h.toAgent, created: Date.parse(h.createdAt) });
 
-export function splitReviews(board, target, now, options, { consumed, confirmedDispatch, onlyVerdicts = false } = {}) {
+/** Return an unambiguous PR number for a review handoff, or null if unclear. */
+export function extractPrNumber(h) {
+  if (Number.isInteger(h?.prNumber) && h.prNumber > 0) return h.prNumber;
+  const idMatch = String(h?.id ?? '').match(/^(?:pr|auto-review-[a-z-]+-?)(\d+)(?:\b|-)/i);
+  if (idMatch) return Number(idMatch[1]);
+  const found = new Set([...requestText(h).matchAll(/\bPR\s+#?(\d+)\b/gi)].map(m => Number(m[1])).filter(n => n > 0));
+  return found.size === 1 ? [...found][0] : null;
+}
+
+export function splitReviews(board, target, now, options, { consumed, confirmedDispatch, onlyVerdicts = false, openPrHeads } = {}) {
   const pool = target.reviewPool;
   const cutoff = Math.max(Date.parse(target.since) || 0, now - options.maxAgeHours * 3600000);
   const groups = new Map(), resolved = new Set(), confirmedThrough = new Map();
@@ -82,15 +91,27 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
   // Synced aliases can arrive out of order. Collect all confirmations
   // before selecting the earliest outstanding request in each group.
   const requests = [];
+  const superseded = [];
   for (const job of groups.values()) {
     const through = confirmedThrough.get(job.id) ?? 0;
     job.handoffs = job.handoffs.filter(h => Date.parse(h.createdAt) >= through);
     if (!job.handoffs.length) continue;
     job.created = Date.parse(job.handoffs[0].createdAt);
+    if (pool && openPrHeads?.size) {
+      const prNumbers = new Set(job.handoffs.map(extractPrNumber));
+      const [pr] = prNumbers;
+      if (prNumbers.size === 1 && pr && openPrHeads.has(pr)) {
+        const currentSha = openPrHeads.get(pr);
+        if (currentSha !== job.sha) {
+          superseded.push({ ids: job.handoffs.map(h => h.id), sha: job.sha, pr, currentSha, state: 'superseded' });
+          continue;
+        }
+      }
+    }
     if (!pool || job.created <= Date.parse(pool.since)) handoffs.push(job.handoffs[0]);
     else requests.push(job);
   }
-  return { ...board, handoffs, resolved, selfReviews, requests: requests.sort((a, b) => a.created - b.created) };
+  return { ...board, handoffs, resolved, selfReviews, superseded, requests: requests.sort((a, b) => a.created - b.created) };
 }
 
 export function deliveryKey(item) {
@@ -241,6 +262,20 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
       changed = true;
     }
   }
+  const maxPerDay = target.reviewPool.maxPerDay ?? options.maxPerDay;
+  const pushFallback = (job, at, row) => {
+    // Receipt identity includes the original creation time. Activity-based
+    // delivery instead becomes actionable when the session hands work back.
+    const receipts = target.via === 'codex' && !target.architect && !waitingFor;
+    const fallback = receipts ? job.handoffs[0]
+      : job.handoffs.findLast(h => !waitingFor || waitingFor.includes(h.toAgent));
+    if (fallback) board.handoffs.push(receipts ? fallback : {
+      ...fallback, createdAt: new Date(Math.max(at, Date.parse(fallback.createdAt))).toISOString(),
+    });
+    row.fallback = 'primary';
+  };
+  const limitShas = [];
+  for (const s of board.superseded ?? []) jobs.push(s);
   for (const job of board.requests) {
     const id = jobId(job);
     const entry = state.items[id];
@@ -266,20 +301,17 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
       // When a session cannot produce a verdict, hand it back to the
       // ordinary route on the next pass. Never replay a crashed session.
       if (['failed', 'needs-review', 'diff-unavailable'].includes(entry.state)) {
-        // Receipt identity includes the original creation time. Activity-based
-        // delivery instead becomes actionable when the session hands work back.
-        const receipts = target.via === 'codex' && !target.architect && !waitingFor;
-        const fallback = receipts ? job.handoffs[0]
-          : job.handoffs.findLast(h => !waitingFor || waitingFor.includes(h.toAgent));
-        if (fallback) board.handoffs.push(receipts ? fallback : {
-          ...fallback, createdAt: new Date(Math.max(entry.at, Date.parse(fallback.createdAt))).toISOString(),
-        });
-        row.fallback = 'primary';
+        pushFallback(job, entry.at, row);
       }
       continue;
     }
     if (running >= target.reviewPool.maxParallel) { row.state = 'waiting'; continue; }
-    if (state.sent >= options.maxPerDay) { row.state = 'limit'; continue; }
+    if (state.sent >= maxPerDay) {
+      row.state = 'limit';
+      limitShas.push(job.sha.slice(0, 8));
+      pushFallback(job, now, row);
+      continue;
+    }
     running++;
     state.sent++;
     if (dry) { row.state = 'ready'; continue; }
@@ -302,6 +334,7 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
       .finally(() => tasks.delete(file + ':' + id));
     tasks.set(file + ':' + id, task);
   }
+  if (limitShas.length) board.reviewLimit = { sent: state.sent, maxPerDay, shas: limitShas };
   if (changed && !dry) save(file, state);
   return jobs;
 }

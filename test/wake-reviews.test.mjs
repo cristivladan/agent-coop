@@ -878,3 +878,85 @@ test('native review commands restrict tool access and parse spaced Antigravity e
     assert.deepEqual(await reviewSession({via,reviewPool:pool},{},'diff',run),verdict);
   }
 });
+
+test('reviewPool.maxPerDay overrides global cap, validates bounds, reports cap attention, and falls back to primary', async t => {
+  const { dir, configure, request, step, sent } = fixture(t);
+  const { cwd, commits } = repository(dir, 2);
+  for (const bad of [0, -1, 10001, 1.5, '10']) {
+    configure([{ ...route, reviewPool: { ...pool, maxPerDay: bad } }]);
+    await assert.rejects(step(), /invalid reviewPool/);
+  }
+  configure([{ ...route, reviewPool: { ...pool, maxPerDay: 1 } }], { maxPerDay: 10 });
+  request('first', { commitSha: commits[0] });
+  request('second', { commitSha: commits[1] });
+  const tasks = new Map();
+  const session = async () => ({ sha: commits[0], verdict: 'approve', summary: 'ok' });
+  const [firstPass] = await step({ session, tasks }, { cwd });
+  await Promise.all(tasks.values());
+  const byState = new Map(firstPass.reviews.map(r => [r.sha, r]));
+  assert.equal(byState.get(commits[0]).state, 'reviewed');
+  assert.equal(byState.get(commits[1]).state, 'limit');
+  assert.equal(byState.get(commits[1]).fallback, 'primary');
+  assert.match(firstPass.reviewAttention, /Review daily cap reached \(1\/1\)/);
+  assert.match(firstPass.reviewAttention, new RegExp(commits[1].slice(0, 8)));
+
+  const [secondPass] = await step({ session, tasks }, { cwd });
+  assert.equal(sent.length, 1, 'limit fallback must reach the live primary route');
+  assert.equal(secondPass.reviews.find(r => r.sha === commits[1]).state, 'primary');
+});
+
+test('superseded PR SHAs are skipped without spending reviewPool daily cap while current head and ambiguous requests still run', async t => {
+  const { dir, put, request, step } = fixture(t);
+  const { cwd, commits } = repository(dir, 2);
+  const staleSha = commits[0];
+  const headSha = commits[1];
+  const multiSha = 'c'.repeat(40);
+  put('wake.json', { repo: 'example/repo', targets: [{ ...route, reviewPool: { ...pool, maxPerDay: 1 } }], options: { quietSec: 0 } });
+  const t0 = Date.now();
+  request('pr1151-old', { commitSha: staleSha, goal: 'Review PR #1151', createdAt: new Date(t0 - 3000).toISOString() });
+  request('pr1151-current', { commitSha: headSha, goal: 'Review PR #1151', createdAt: new Date(t0 - 2000).toISOString() });
+  request('batch-ambiguous', { commitSha: multiSha, goal: 'Review PR #1151 and PR #1152', createdAt: new Date(t0 - 1000).toISOString() });
+  const tasks = new Map();
+  const seenPrompts = [];
+  const session = async (_, __, prompt) => {
+    seenPrompts.push(prompt);
+    return { sha: headSha, verdict: 'approve', summary: 'ok' };
+  };
+  const listPrs = async () => [{ number: 1151, headRefOid: headSha }];
+  const [row] = await step({ session, tasks, listPrs }, { cwd });
+  await Promise.all(tasks.values());
+  const bySha = new Map(row.reviews.map(r => [r.sha, r]));
+  assert.equal(bySha.get(staleSha).state, 'superseded');
+  assert.equal(bySha.get(staleSha).currentSha, headSha);
+  assert.equal(bySha.get(headSha).state, 'reviewed');
+  assert.equal(bySha.get(multiSha).state, 'limit');
+  assert.equal(seenPrompts.length, 1);
+  assert.ok(seenPrompts[0].includes(headSha));
+  const ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/audit.json'), 'utf8'));
+  assert.equal(ledger.sent, 1, 'superseded SHA must not consume the daily cap');
+});
+
+test('review-only mode avoids false unreachable for external Antigravity reviewPool workers, and non-review-only explains why', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { cwd, commits } = repository(dir, 1);
+  const agRoute = { name: 'ag', via: 'antigravity', conversation: 'conv-1', agents: ['antigravity'], reviewPool: { ...pool, maxPerDay: 1 } };
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  delete process.env.ANTIGRAVITY_LS_ADDRESS;
+  t.after(() => { if (prevLs !== undefined) process.env.ANTIGRAVITY_LS_ADDRESS = prevLs; });
+  configure([agRoute]);
+  request('msg-1', { toAgent: 'antigravity', mode: 'handoff', goal: 'ping' });
+  const [unreach] = await step({}, { cwd });
+  assert.equal(unreach.action, 'unreachable');
+  assert.match(unreach.why, /ANTIGRAVITY_LS_ADDRESS/);
+
+  const beat = JSON.parse(readFileSync(join(dir, 'wake/ag.service.json'), 'utf8'));
+  assert.match(beat.why, /ANTIGRAVITY_LS_ADDRESS/);
+
+  request('pr42-rev', { toAgent: 'antigravity', commitSha: commits[0] });
+  const tasks = new Map();
+  const [reviewOnly] = await step({ tasks, session: async () => ({ sha: commits[0], verdict: 'approve', summary: 'ok' }) }, { cwd, 'review-only': true });
+  await Promise.all(tasks.values());
+  assert.equal(reviewOnly.action, 'review-only');
+  assert.equal(reviewOnly.why, undefined);
+  assert.equal(reviewOnly.reviews[0].state, 'reviewed');
+});
