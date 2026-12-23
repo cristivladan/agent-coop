@@ -88,7 +88,7 @@ export function pending(board, agents, now, options = DEFAULTS) {
     return seen.get(to);
   };
   const handoffs = (board.handoffs ?? []).filter((h) => agents.includes(h.toAgent) && !agents.includes(h.fromAgent)
-    && !QUIET_MODES.has(h.mode) && Date.parse(h.createdAt) > since(h.toAgent))
+    && !QUIET_MODES.has(h.mode) && Date.parse(h.createdAt) > (board.awaitingReceipt?.has(h) ? cutoff : since(h.toAgent)))
     .map((h) => ({
       id: h.id,
       to: h.toAgent,
@@ -218,17 +218,26 @@ function splitForDelivery(dir, board, target, now, options) {
   if (target.via !== 'codex' || target.architect) {
     const active = new Map(target.agents.map(a => [a, lastActive(board, [a])]));
     return splitReviews(board, target, now, options, h => {
+      if (board.awaitingReceipt?.has(h)) return false;
       const created = Date.parse(h.createdAt);
       return (!target.reviewPool || created <= Date.parse(target.reviewPool.since)) && created <= active.get(h.toAgent);
     });
   }
   const items = readJson(join(dir, 'wake', target.name + '.json'), {}).items ?? {};
   const acks = new Map(board.handoffs.filter(h => h.mode === 'ack').map(h => [h.id, h]));
-  return splitReviews(board, target, now, options, h => {
+  const confirmedThrough = new Map();
+  return splitReviews(board, target, now, options, (h, reviewId) => {
     const id = 'wake-ack-' + hash([target.thread, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent]);
     const reply = acks.get(id);
-    return items[id]?.state === 'confirmed' || (reply?.fromAgent === h.toAgent && reply.toAgent === h.fromAgent
-      && Date.parse(reply.createdAt) >= (items[id]?.at ?? Date.parse(h.createdAt)));
+    const sentAt = items[id]?.at ?? Date.parse(h.createdAt);
+    if (items[id]?.state === 'confirmed' || (reply?.fromAgent === h.toAgent && reply.toAgent === h.fromAgent
+        && Date.parse(reply.createdAt) >= sentAt)) {
+      // Requests are visited oldest first. Cover aliases already present
+      // at dispatch, while keeping later requests eligible without a verdict.
+      confirmedThrough.set(reviewId, Math.max(confirmedThrough.get(reviewId) ?? 0, sentAt));
+      return true;
+    }
+    return Date.parse(h.createdAt) < (confirmedThrough.get(reviewId) ?? 0);
   });
 }
 

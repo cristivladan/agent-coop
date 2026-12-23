@@ -62,7 +62,7 @@ export function splitReviews(board, target, now, options, consumed = () => false
     if (!(created > cutoff)) return false;
     // A previous delivery may be confirmed without a review. It cannot
     // stand in for a subsequent request, even across a pool cutover.
-    if (consumed(h)) return false;
+    if (consumed(h, id)) return false;
     if (seen.has(id)) return false;
     if (!pool || created <= Date.parse(pool.since)) {
       seen.add(id);
@@ -163,7 +163,8 @@ async function runReview({ dir, cwd, job, target, config, session }) {
   const decided = reviewKeys(dir);
   if (target.agents.some(alias => decided.has(key(job.author, alias, job.sha)))) return 'reviewed';
   const result = await session(target, config, prompt);
-  if (!result || result.sha !== job.sha || !['approve', 'request-changes'].includes(result.verdict)
+  if (!result || typeof result.sha !== 'string' || result.sha.toLowerCase() !== job.sha
+      || !['approve', 'request-changes'].includes(result.verdict)
       || typeof result.summary !== 'string' || !result.summary.trim() || result.summary.length > 8000) {
     return 'needs-review';
   }
@@ -204,6 +205,16 @@ export function scheduleReviews({ dir, cwd, target, board, config, options, now,
     // Never re-run an already accepted or ambiguous parent-thread delivery.
     if (job.handoffs.some(h => dispatched.has(handoffKey(h)))) {
       row.state = 'primary';
+      // Queue acceptance prevents another launch. A manual wait still
+      // needs the addressed request until Codex confirms delivery.
+      if (waitingFor) {
+        const addressed = job.handoffs.filter(h => waitingFor.includes(h.toAgent));
+        const pending = addressed.find(h => dispatched.has(handoffKey(h))) ?? addressed.at(-1);
+        if (pending) {
+          (board.awaitingReceipt ??= new Set()).add(pending);
+          board.handoffs.push(pending);
+        }
+      }
       continue;
     }
     if (entry) {
