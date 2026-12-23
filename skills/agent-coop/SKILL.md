@@ -60,6 +60,42 @@ A session that finished its turn does not see new handoffs. [coop-wake.mjs](./sc
 - The dashboard shows worker heartbeat, pending messages and last receipt. A queued message may still report `resume_failed`. Keep the desktop app available. If no receipt arrives, check the thread and queue before intervening. Queued or ambiguous attempts are never automatically enqueued twice. Known enqueue failures retry with backoff up to the configured cap (three by default), then show `stuck`.
 - A wake-up is not a message from the user. It approves nothing.
 
+### Parallel PR reviews
+
+Enable a pool to let the primary thread continue other work while separate CLI sessions inspect committed PR diffs. The pool is off by default. Configure it only on a trusted local board with providers authorized to receive the diff.
+
+On Windows, install native CLI executables or configure a direct executable and argument array. Batch wrappers are unsupported. If the review log is corrupt, automatic verdicts stop and the worker reports a review error. Ordinary handoffs and manual delivery remain available.
+
+If the job state for a route is damaged, its automatic reviews pause. Inspect the file in `wake/reviews/` and reconcile it with the verdict log before restoring state. Ordinary messages and other pools continue. Check `status` and `wait` for notices about interrupted jobs or requests that need an independent reviewer. Reconcile interrupted jobs manually to avoid duplicate launches.
+
+Pool verdicts carry `source: "review-pool"` in both the review log and the event log. The review gate counts them as peer verdicts. Treat the review like any model output on untrusted content. Inspect findings before acting on them.
+
+The CLI restrictions reduce tool access. They do not guarantee isolation or prevent prompt injection. Claude requires a version supporting `--restricted`. Antigravity uses a session deny list. Grok limits tool selection and denies reads and MCP. New tools, installed extensions and provider changes may affect those restrictions. Use a separate sandboxed account for untrusted projects. If cleanup of a temporary directory fails after retries, inspect the directory for retained source and review the request manually.
+
+Send one `--mode review` or `--mode blind-review` handoff per PR head. Use the actual author as `--from`, the peer as `--to` and the full 40-character commit as `--sha`. All routes, including `wait`, skip requests with an existing `approve` or `request-changes` for that author, reviewer and SHA. A receipt never counts as a verdict. A different SHA starts a fresh review. Keep multi-commit requests separate. Unpinned requests and messages naming other full SHAs stay on the ordinary route.
+
+To authorize independent CLI reviews, add the following property to the selected target in **local** `wake.json`.
+
+```json
+"reviewPool": { "base": "origin/main", "maxParallel": 2, "timeoutSec": 300 }
+```
+
+Set `reviewPool.since` to an ISO timestamp when enabling a pool on an active route. Earlier requests remain on the ordinary delivery path. A conflicting short PR head in the handoff also stays on that path.
+
+If a sender alias differs from the name used by `review check --author`, set a trusted local mapping such as `"authorAliases": {"claude-vat":"claude"}` inside the pool. Set `reviewPool.reviewer` to one of the route's aliases to use it for all sessions. The default is the provider name. An incompatible author named in the handoff goes back to normal delivery. Handoff text cannot change the configured identity.
+
+The pool skips requests from its own aliases and names prefixed with the provider and a hyphen, such as `codex-audit`. Send these requests to an independent provider. Reviewers must echo all 40 hexadecimal digits of the requested commit. Letter case does not matter.
+
+If a review returns to the Codex thread, `wait` can still show the pending request for the addressed alias until delivery is confirmed. Checking with `wait` does not enqueue another delivery or launch another review.
+
+- Configure one active pool per reviewer, with 1–3 concurrent sessions. Include the canonical reviewer (`codex`, `claude`, `antigravity` or `grok`) in the target's `agents`. All its aliases count as one reviewer. Keep the existing thread, conversation or channel for ordinary work. The same worker handles both. Never start a second worker on that route.
+- Use only a trusted local board and a provider authorized to receive the repository diff. The pool launches authenticated `codex exec`, `claude -p`, [Antigravity CLI](https://antigravity.google/docs/cli/headless/) or [Grok Build](https://docs.grok.com/build/cli/headless-scripting) sessions in separate temporary directories. They are headless sessions and may consume provider quota. Each receives the diff from the merge base to the requested commit, without handoff commands, uncommitted changes or peer verdicts. Keep both Git refs available locally. No checkout or fetch is performed.
+- For a custom `via: "command"` target set `reviewPool.reviewer` to an alias in `agents` and `reviewPool.command` to a trusted executable and fixed arguments, e.g. `["node", "/opt/coop/review.mjs"]`. The override also works for built-in providers. It reads the prompt from stdin and must print only JSON with `sha`, `verdict` and `summary`. Only a matching SHA and an explicit, nonempty review can reach the review log. A concurrent verdict wins. Do not use shell wrappers.
+- Check `coop-wake.mjs status --only <route>` before enabling delivery. It previews jobs without launching sessions. `serve` fills free slots independently of the primary thread and quiet timer. `--once` handles one wave. Each pool has its own `options.maxPerDay` budget. Local records under `wake/reviews/` prevent repeat launches across restarts. Run one owner per reviewer across machines.
+- A missing or binary diff, a diff larger than 512 KiB, a failed command or an inconclusive answer goes back to normal delivery on the next pass. After an interrupted worker, inspect `unknown` jobs manually before recording a verdict. Never infer approval from a successful exit. To stop launching reviews, remove `reviewPool` after current sessions finish.
+
+### Team status and integration tests
+
 **Live status & pinned threads (0 tokens).** [coop-status.mjs](./scripts/coop-status.mjs) `serve --watch --port 4317` updates `STATUS.html` and `STATUS.md` instantly via `fs.watch` (including `## Threads` with safe links and `## Connected nodes` `local` / `remote` badges) and serves a read-only loopback SSE dashboard at `http://127.0.0.1:4317/`. When starting coordination, **inform the user** of the live URL (`http://127.0.0.1:4317/`) and `STATUS.md` so they can pin the tab: in **Antigravity**, pass `--pin-antigravity` to auto-create/pin one `agent-coop · Live Status` thread (no duplicates); in **Claude** and **Codex**, remind the user to pin the coordinator thread manually (no external pin API). Agents still report progress at start, each step, and completion with an honest estimate in minutes (`0` when finished): `coop-status.mjs progress --agent <your-name> --doing "<text>" --eta <minutes> [--done "<text>"]`.
 
 **One global test.** Each agent tests only the packages it changed. The target marked `"architect": true` is told when open PRs have no global test on their current commits. It merges them on a throwaway local branch, runs the full suite once in the heavy slot, sends failures to their owners and records the result with `coop-wake.mjs global-done`.

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Wakes an idle LLM that has work on the agent-coop board. It looks once a minute by default and stays silent when there is
-// nothing to do, so it costs no model time while the board is quiet. It only delivers a message: it grants no
-// permission, approves nothing and never presents itself as the user.
+// nothing to do, so it costs no model time while the board is quiet. Independent review sessions require
+// explicit local reviewPool configuration. Board messages never grant permissions.
 //
 //   coop-wake.mjs wait --agent antigravity [--interval 60] [--max-min 0] [--sync] [--remote origin] [--node id]
 //   coop-wake.mjs serve [--only name] [--expect-agent alias --expect-thread id] [--once] [--dry-run] [--interval 60] [--sync] [--remote origin] [--node id]
@@ -9,14 +9,16 @@
 //   coop-wake.mjs global-done --result pass|fail --prs 1036:<sha>,1037:<sha> --log <file> --agent <name>
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, watch, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, watch } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
 import { claimWorker, loadWakeConfig, readJson, wakeHealth } from './wake-state.mjs';
 import { syncState } from './coop-sync.mjs';
+import { atomicWriteJson as write } from './coop.mjs';
 import { canDeliver, codexActivity, deliver } from './wake-adapters.mjs';
+import { deliveryKey, reviewKeys, scheduleReviews, splitReviews } from './wake-reviews.mjs';
 
 export { canDeliver, deliver };
 
@@ -52,10 +54,19 @@ export function readBoard(dir) {
   };
 }
 
+// A damaged review log disables automatic verdicts. Ordinary messages
+// and manual wait must still reach their recipients.
+function wakeSnapshot(dir) {
+  const board = readBoard(dir);
+  try { return { ...board, reviewed: reviewKeys(dir) }; }
+  catch { return { ...board, reviewed: new Set(), reviewError: 'Review log unavailable' }; }
+}
+
 /** When the agent last did something itself. Being written to is not doing something. */
 export function lastActive(board, agents) {
   let last = 0;
   for (const e of board.events ?? []) {
+    if (e.type === 'review_recorded' && e.source === 'review-pool') continue;
     const who = e.type === 'handoff_written' ? e.fromAgent : e.type === 'review_recorded' ? e.reviewer : e.agent;
     const at = Date.parse(e.ts);
     if (agents.includes(who) && at > last) last = at;
@@ -77,7 +88,7 @@ export function pending(board, agents, now, options = DEFAULTS) {
     return seen.get(to);
   };
   const handoffs = (board.handoffs ?? []).filter((h) => agents.includes(h.toAgent) && !agents.includes(h.fromAgent)
-    && !QUIET_MODES.has(h.mode) && Date.parse(h.createdAt) > since(h.toAgent))
+    && !QUIET_MODES.has(h.mode) && Date.parse(h.createdAt) > (board.awaitingReceipt?.has(h) ? cutoff : since(h.toAgent)))
     .map((h) => ({
       id: h.id,
       to: h.toAgent,
@@ -203,10 +214,26 @@ async function openPrs(config) {
   return JSON.parse(stdout).filter((p) => !(config.skipPrs ?? []).includes(p.number));
 }
 
-function write(path, value) {
-  const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(value, null, 2));
-  renameSync(tmp, path);
+function splitForDelivery(dir, board, target, now, options) {
+  if (target.via !== 'codex' || target.architect) {
+    const active = new Map(target.agents.map(a => [a, lastActive(board, [a])]));
+    const consumed = h => {
+      if (board.awaitingReceipt?.has(h)) return false;
+      const created = Date.parse(h.createdAt);
+      return (!target.reviewPool || created <= Date.parse(target.reviewPool.since)) && created <= active.get(h.toAgent);
+    };
+    return splitReviews(board, target, now, options, { consumed });
+  }
+  const items = readJson(join(dir, 'wake', target.name + '.json'), {}).items ?? {};
+  const acks = new Map(board.handoffs.filter(h => h.mode === 'ack').map(h => [h.id, h]));
+  const confirmedDispatch = h => {
+    const id = 'wake-ack-' + hash([target.thread, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent]);
+    const reply = acks.get(id);
+    const sentAt = items[id]?.at ?? Date.parse(h.createdAt);
+    if (items[id]?.state === 'confirmed' || (reply?.fromAgent === h.toAgent && reply.toAgent === h.fromAgent
+        && Date.parse(reply.createdAt) >= sentAt)) return sentAt;
+  };
+  return splitReviews(board, target, now, options, { confirmedDispatch });
 }
 
 // A queue acceptance is durable. Never enqueue it again to recover a missing receipt.
@@ -230,7 +257,17 @@ async function codexPass({ dir, path, target, board, options, now, config, dry, 
     return true;
   }
   for (const [id, item] of Object.entries(items)) {
-    if (item.state !== 'confirmed') confirm(id, item);
+    if (item.state !== 'confirmed' && !confirm(id, item)) {
+      if (item.state !== 'reviewed' && board.resolved.has(deliveryKey(item))) {
+        item.state = 'reviewed';
+        dirty = true;
+      } else if (['queued', 'resumed', 'sending'].includes(item.state) && now - item.at >= options.retryMin * 60000) {
+        // A pool may already own the underlying handoff. Age every receipt
+        // in the ledger even if it is absent from the current delivery list.
+        item.state = item.state === 'sending' ? 'unknown' : 'unconfirmed';
+        dirty = true;
+      }
+    }
     if (item.created < cutoff) { delete items[id]; dirty = true; }
   }
   const all = pending(board, target.agents, now, { ...options, receipts: true, directOnly: target.directOnly, since: Date.parse(target.since) || 0 });
@@ -244,13 +281,10 @@ async function codexPass({ dir, path, target, board, options, now, config, dry, 
     })) continue;
     if (!entry || (entry.state === 'failed' && now - entry.at >= options.retryMin * 60000)) {
       due.push({ ...m, ack });
-    } else if (['queued', 'resumed', 'sending'].includes(entry.state) && now - entry.at >= options.retryMin * 60000) {
-      entry.state = entry.state === 'sending' ? 'unknown' : 'unconfirmed';
-      dirty = true;
     }
   }
   if (dirty && !dry) write(path, memory);
-  const open = Object.values(items).filter(i => i.state !== 'confirmed');
+  const open = Object.values(items).filter(i => !['confirmed', 'reviewed'].includes(i.state));
   const idle = { action: open[0]?.state ?? 'none', mail: open.map(i => i.id), prs: [] };
   if (!due.length) return idle;
   const result = { mail: due.map(m => m.id), prs: [] };
@@ -291,7 +325,15 @@ async function codexPass({ dir, path, target, board, options, now, config, dry, 
   return { ...result, action, attempted: true };
 }
 
-export async function pass(dir, flags, { workers, send = deliver } = {}) {
+function reviewAttention(board, jobs) {
+  const messages = [];
+  const unknown = jobs.filter(j => j.state === 'unknown').map(j => j.sha.slice(0, 8));
+  if (unknown.length) messages.push('Interrupted review needs manual inspection · ' + unknown.join(', '));
+  if (board.selfReviews.size) messages.push('Self-review skipped, select an independent reviewer · ' + [...board.selfReviews].join(', '));
+  return messages.join(' / ');
+}
+
+export async function pass(dir, flags, { workers, send = deliver, tasks, session } = {}) {
   const syncOpts = flags.sync ? {
     stateDir: dir,
     cwd: flags.cwd ? resolve(flags.cwd) : process.cwd(),
@@ -314,29 +356,43 @@ export async function pass(dir, flags, { workers, send = deliver } = {}) {
   const architectConflict = config.targets.filter((t) => !t.paused && t.architect).length > 1;
   const local = !workers;
   workers ??= new Map();
+  const background = Boolean(tasks);
+  tasks ??= new Map();
   try {
     if (!dry) {
       for (const [name, release] of workers) {
-        if (!targets.some(t => t.name === name)) { release(); workers.delete(name); }
+        if (!targets.some(t => t.name === name)
+            && ![...tasks.keys()].some(k => k.startsWith(join(home, 'reviews', name + '.json') + ':'))) {
+          release();
+          workers.delete(name);
+        }
       }
       for (const { name } of targets) if (!workers.has(name)) workers.set(name, claimWorker(home, name));
     }
-    const board = readBoard(dir);
+    const snapshot = wakeSnapshot(dir);
     let prs = [];
     if (!architectConflict && targets.some((t) => t.architect)) try { prs = await openPrs(config); } catch { /* Board only. */ }
     const report = [];
+    const finalHeartbeats = [];
     for (const target of targets) {
       const path = join(home, target.name + '.json');
       const now = Date.now();
+      const receipts = target.via === 'codex' && !target.architect;
+      const memory = receipts ? null : readJson(path, null);
+      const routing = snapshot.reviewError ? { ...target, reviewPool: undefined } : target;
+      const board = splitForDelivery(dir, snapshot, routing, now, options);
+      const reviews = routing.reviewPool && !(architectConflict && target.architect)
+        ? scheduleReviews({ dir, cwd: resolve(flags.cwd ?? process.cwd()), target, board,
+          config, options, now, dry, tasks, session }) : [];
       let row, attempted = false;
       if (architectConflict && target.architect) {
         row = { action: 'needs_human', why: 'multiple targets claim architect; human must decide', mail: [], prs: [] };
-      } else if (target.via === 'codex' && !target.architect) {
+      } else if (receipts) {
         const delivery = await codexPass({ dir, path, target, board, options, now, config, dry, send });
         attempted = delivery.attempted;
         row = { action: delivery.action, mail: delivery.mail, prs: delivery.prs };
       } else {
-        const result = decide({ target, board, prs, global: json(join(home, 'global.json'), null), memory: readJson(path, null), now, options,
+        const result = decide({ target, board, prs, global: json(join(home, 'global.json'), null), memory, now, options,
           busyAt: target.via === 'codex' ? codexActivity(target.thread) : 0 });
         let action = result.action;
         if (action === 'send' && !canDeliver(target)) action = 'unreachable';
@@ -350,20 +406,43 @@ export async function pass(dir, flags, { workers, send = deliver } = {}) {
         }
         row = { action, ...(result.why ? { why: result.why } : {}), mail: (result.mail ?? []).map(m => m.id), prs: (result.untested ?? []).map(p => p.number) };
       }
-      report.push({ target: target.name, ...row, ...(dry ? wakeHealth(dir, target.name, now) : {}) });
+      if (reviews.length) row.reviews = reviews;
+      if (board.reviewError) row.reviewError = board.reviewError;
+      const attention = reviewAttention(board, reviews);
+      if (attention) row.reviewAttention = attention;
+      const reported = { target: target.name, ...row, ...(dry ? wakeHealth(dir, target.name, now) : {}) };
+      report.push(reported);
       if (!dry) {
-        write(join(home, target.name + '.service.json'), { at: Date.now(), pid: process.pid, intervalSec, action: row.action });
+        const heartbeat = () => {
+          const warning = reviewAttention(board, reviews);
+          if (warning) reported.reviewAttention = warning;
+          const summary = row.reviewError ?? (warning
+            || reviews.map(r => r.sha.slice(0, 8) + ' ' + r.state).join(', '));
+          write(join(home, target.name + '.service.json'), { at: Date.now(), pid: process.pid, intervalSec, action: row.action,
+            ...(summary ? { reviews: 'Reviews · ' + summary.slice(0, 240) } : {}) });
+        };
+        heartbeat();
+        if (!background && reviews.length) finalHeartbeats.push(heartbeat);
         if (attempted) {
           appendFileSync(join(home, 'log.jsonl'), JSON.stringify({ ts: new Date(now).toISOString(), target: target.name, ...row }) + '\n');
         }
       }
     }
+    // A one-shot worker has no following pass to publish settled job states.
+    // Wait here only after dispatching every route so peers still run together.
+    if (finalHeartbeats.length) {
+      await Promise.all(tasks.values());
+      for (const heartbeat of finalHeartbeats) heartbeat();
+    }
     return { report, intervalSec, ...(syncError ? { syncError } : {}) };
-  } finally { if (local) for (const release of workers.values()) release(); }
+  } finally {
+    if (!background) await Promise.all(tasks.values());
+    if (local) for (const release of workers.values()) release();
+  }
 }
 
 const sleep = (sec) => new Promise((done) => setTimeout(done, sec * 1000));
-const WATCH_IGNORE_RE = /(?:^|[\\/])(?:STATUS\.(?:md|html)|.*\.tmp)$/i;
+const WATCH_IGNORE_RE = /(?:^|[\\/])(?:STATUS\.(?:md|html)|.*\.tmp(?:\.\d+\.[a-f0-9]{12})?)$/i;
 
 /**
  * Wait until a board file (`handoffs/`, `mail.jsonl`, `events.jsonl`, `locks/`) changes or `timeoutMs` elapses.
@@ -400,8 +479,12 @@ export function waitForBoardChange(dir, timeoutMs, { debounceMs = 50 } = {}) {
         watchers.push(w);
       } catch { /* Fallback to timeout polling. */ }
     };
-    watchTarget(dir, (name) => !name || ['handoffs', 'mail.jsonl', 'events.jsonl', 'locks', 'wake.json'].includes(String(name)));
+    watchTarget(dir, (name) => !name || ['handoffs', 'mail.jsonl', 'events.jsonl', 'reviews.jsonl', 'locks', 'wake.json'].includes(String(name)));
     watchTarget(join(dir, 'handoffs'));
+    // Some platforms also report the directory itself. A named review
+    // update is published only on the final JSON path. Keep anonymous
+    // events as a conservative wake-up when no filename is available.
+    watchTarget(join(dir, 'wake', 'reviews'), name => !name || /\.json$/i.test(String(name)));
   });
 }
 
@@ -417,6 +500,7 @@ async function main(argv) {
     const intervalSec = resolveIntervalSec(flags.interval, DEFAULTS.intervalSec, synced);
     const until = Number(flags['max-min'] ?? 0) > 0 ? Date.now() + Number(flags['max-min']) * 60_000 : Infinity;
     let lastSyncAt = 0;
+    let priorWarning = '';
     for (;;) {
       if (synced && Date.now() - lastSyncAt >= intervalSec * 1000) {
         lastSyncAt = Date.now();
@@ -430,7 +514,37 @@ async function main(argv) {
           });
         } catch { /* Remote unavailable right now; keep checking local board and retry next tick. */ }
       }
-      const mail = pending(readBoard(dir), agents, Date.now());
+      const now = Date.now();
+      let board = wakeSnapshot(dir);
+      let config;
+      try { config = loadWakeConfig(dir); } catch { /* wait also works without a valid local service. */ }
+      const options = { ...DEFAULTS, ...config?.options };
+      const warnings = [];
+      if (config && !board.reviewError) {
+        for (const target of config.targets) {
+          if (target.paused || !target.agents.some(a => agents.includes(a))) continue;
+          if (!target.reviewPool || !wakeHealth(dir, target.name, now).service.startsWith('Running')) {
+            board = splitReviews(board, target, now, options, { onlyVerdicts: true });
+            continue;
+          }
+          try {
+            board = splitForDelivery(dir, board, target, now, options);
+          } catch {
+            // Local delivery state may become unreadable after the health check.
+            warnings.push('Delivery state unavailable for ' + target.name);
+            board = splitReviews(board, target, now, options, { onlyVerdicts: true });
+            continue;
+          }
+          const jobs = scheduleReviews({ dir, target, board, options, now, dry: true, tasks: new Map(), waitingFor: agents });
+          const warning = board.reviewError || reviewAttention(board, jobs);
+          if (warning) warnings.push(warning);
+          delete board.reviewError;
+        }
+      }
+      const warning = warnings.join('\n');
+      if (warning && warning !== priorWarning) console.error(warning);
+      priorWarning = warning;
+      const mail = pending(splitForDelivery(dir, board, { agents }, now, options), agents, now, options);
       if (mail.length) { console.log(message({ agents }, { mail, untested: [] })); return; }
       if (Date.now() >= until) { console.log('Nothing new on the board.'); return; }
       const remainingMs = Number.isFinite(until) ? Math.max(50, Math.min(intervalSec * 1000, until - Date.now())) : intervalSec * 1000;
@@ -439,12 +553,13 @@ async function main(argv) {
   }
   if (command === 'serve') {
     const workers = new Map();
+    const tasks = new Map();
     let before = '';
     try {
       for (;;) {
         let delay = DEFAULTS.intervalSec;
         try {
-          const { report, intervalSec } = await pass(dir, flags, { workers });
+          const { report, intervalSec } = await pass(dir, flags, { workers, tasks: flags.once ? undefined : tasks });
           const now = JSON.stringify(report);
           if (now !== before || flags.once) console.log(new Date().toISOString() + ' ' + now);
           before = now;
@@ -453,8 +568,14 @@ async function main(argv) {
           if (flags.once || flags['dry-run'] || /already running/.test(e.message)) throw e;
           const reason = /^wake\.json:/.test(e.message) ? e.message : 'check worker state';
           for (const name of workers.keys()) {
-            write(join(dir, 'wake', name + '.service.json'), { at: Date.now(), pid: process.pid,
-              intervalSec: delay, action: 'blocked · ' + reason });
+            // The heartbeat itself can be locked by another reader on Windows.
+            // Keep the worker alive if even the diagnostic cannot be written.
+            try {
+              write(join(dir, 'wake', name + '.service.json'), { at: Date.now(), pid: process.pid,
+                intervalSec: delay, action: 'blocked · ' + reason });
+            } catch (error) {
+              console.error('Heartbeat unavailable for ' + name + ': ' + (error.code ?? 'write error'));
+            }
           }
           if (before !== e.message) console.error(e.message);
           before = e.message;
@@ -463,7 +584,10 @@ async function main(argv) {
         if (flags.sync) await sleep(delay);
         else await waitForBoardChange(dir, delay * 1000, { debounceMs: 200 });
       }
-    } finally { for (const release of workers.values()) release(); }
+    } finally {
+      await Promise.all(tasks.values());
+      for (const release of workers.values()) release();
+    }
   }
   if (command === 'status') { console.log(JSON.stringify((await pass(dir, { ...flags, 'dry-run': true })).report, null, 2)); return; }
   if (command === 'global-done') {
