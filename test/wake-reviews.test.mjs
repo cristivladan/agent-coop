@@ -651,6 +651,67 @@ test('sender aliases are case insensitive and batch command checks ignore traili
   await assert.rejects(step({}, { 'dry-run': true }), /invalid reviewPool/);
 });
 
+test('primary receipts age after fallback without replaying or hiding the pending delivery', async t => {
+  const { dir, configure, request, step, sent, put } = fixture(t);
+  configure([{ ...route, reviewPool: pool }], { retryMin: 1 });
+  request('fallback');
+  await step({}, { cwd: dir });
+  const [delivery] = await step({}, { cwd: dir });
+  assert.equal(delivery.action, 'queued');
+  const file = 'wake/audit.json';
+  const memory = JSON.parse(readFileSync(join(dir, file), 'utf8'));
+  const [ack] = Object.keys(memory.items);
+  for (const before of ['queued', 'resumed', 'sending']) {
+    Object.assign(memory.items[ack], { state: before, at: Date.now() - 120000 });
+    put(file, memory);
+    const [row] = await step({}, { cwd: dir });
+    const after = before === 'sending' ? 'unknown' : 'unconfirmed';
+    assert.equal(row.action, after);
+    assert.equal(JSON.parse(readFileSync(join(dir, file), 'utf8')).items[ack].state, after);
+    assert.equal(row.reviews[0].state, 'primary');
+  }
+  assert.equal(sent.length, 1);
+  request(ack, { fromAgent: 'codex', toAgent: 'alice', mode: 'ack' });
+  assert.equal((await step({}, { cwd: dir }))[0].action, 'none');
+});
+
+test('manual wait honors both author and reviewer aliases with a stopped worker or invalid Codex state', async t => {
+  const { dir, configure, request, put } = fixture(t);
+  configure([{ ...route, agents: ['codex', 'desk'], reviewPool: { ...pool, authorAliases: { 'alice-task': 'alice' } } }]);
+  put('reviews.jsonl', approve);
+  request('completed-alias', { fromAgent: 'alice-task', toAgent: 'desk', goal: 'Record --author alice' });
+  request('pending-work', { mode: 'handoff', toAgent: 'desk' });
+  request('unreviewed', { commitSha: other, toAgent: 'desk' });
+  const wait = () => execFileSync(process.execPath, [join(scripts, 'coop-wake.mjs'), 'wait', '--agent', 'desk',
+    '--max-min', '0.001', '--state-dir', dir], { encoding: 'utf8' });
+  const verify = out => {
+    assert.match(out, /pending-work/);
+    assert.match(out, /unreviewed/);
+    assert.doesNotMatch(out, /completed-alias/);
+  };
+  verify(wait());
+  mkdirSync(join(dir, 'wake'), { recursive: true });
+  put('wake/audit.service.json', { pid: process.pid, at: Date.now(), intervalSec: 60 });
+  put('wake/audit.json', '{broken');
+  verify(wait());
+});
+
+test('one-shot report includes the final warning when a review reservation is lost', async t => {
+  const { dir, configure, request, step, put } = fixture(t);
+  const { cwd, commits: [commitSha] } = repository(dir, 1);
+  configure([{ ...route, reviewPool: pool }]);
+  request('unsettled', { commitSha });
+  const session = async () => {
+    put('wake/reviews/audit.json', '{}');
+    return { sha: commitSha, verdict: 'needs-context', summary: 'insufficient details' };
+  };
+  const [row] = await step({ session }, { cwd, once: true });
+  assert.equal(row.reviews[0].state, 'unknown');
+  assert.match(row.reviewAttention, /manual inspection/);
+  assert.match(JSON.parse(readFileSync(join(dir, 'wake/audit.service.json'), 'utf8')).reviews, /manual inspection/);
+  assert.ok(!existsSync(join(dir, 'reviews.jsonl')));
+});
+
 test('a late-arriving, backdated alias cannot replay an acknowledged primary request', async t => {
   const { dir, configure, request, step, sent } = fixture(t);
   configure([{ ...route, agents: ['codex', 'desk'] }]);

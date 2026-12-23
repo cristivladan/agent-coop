@@ -37,7 +37,7 @@ function reviewable(h) {
 
 const handoffKey = h => deliveryKey({ id: h.id, from: h.fromAgent, to: h.toAgent, created: Date.parse(h.createdAt) });
 
-export function splitReviews(board, target, now, options, { consumed, confirmedDispatch } = {}) {
+export function splitReviews(board, target, now, options, { consumed, confirmedDispatch, onlyVerdicts = false } = {}) {
   const pool = target.reviewPool;
   const cutoff = Math.max(Date.parse(target.since) || 0, now - options.maxAgeHours * 3600000);
   const groups = new Map(), resolved = new Set(), confirmedThrough = new Map();
@@ -61,6 +61,9 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
       resolved.add(handoffKey(h));
       return false;
     }
+    // Manual wait still knows the route's identities when the service
+    // is offline. Leave pending requests with the caller in that case.
+    if (onlyVerdicts) return true;
     const created = Date.parse(h.createdAt);
     if (!(created > cutoff)) return false;
     if (consumed?.(h)) return false;

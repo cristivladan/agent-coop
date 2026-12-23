@@ -257,10 +257,16 @@ async function codexPass({ dir, path, target, board, options, now, config, dry, 
     return true;
   }
   for (const [id, item] of Object.entries(items)) {
-    if (item.state !== 'confirmed' && !confirm(id, item)
-        && item.state !== 'reviewed' && board.resolved.has(deliveryKey(item))) {
-      item.state = 'reviewed';
-      dirty = true;
+    if (item.state !== 'confirmed' && !confirm(id, item)) {
+      if (item.state !== 'reviewed' && board.resolved.has(deliveryKey(item))) {
+        item.state = 'reviewed';
+        dirty = true;
+      } else if (['queued', 'resumed', 'sending'].includes(item.state) && now - item.at >= options.retryMin * 60000) {
+        // A pool may already own the underlying handoff. Age every receipt
+        // in the ledger even if it is absent from the current delivery list.
+        item.state = item.state === 'sending' ? 'unknown' : 'unconfirmed';
+        dirty = true;
+      }
     }
     if (item.created < cutoff) { delete items[id]; dirty = true; }
   }
@@ -275,9 +281,6 @@ async function codexPass({ dir, path, target, board, options, now, config, dry, 
     })) continue;
     if (!entry || (entry.state === 'failed' && now - entry.at >= options.retryMin * 60000)) {
       due.push({ ...m, ack });
-    } else if (['queued', 'resumed', 'sending'].includes(entry.state) && now - entry.at >= options.retryMin * 60000) {
-      entry.state = entry.state === 'sending' ? 'unknown' : 'unconfirmed';
-      dirty = true;
     }
   }
   if (dirty && !dry) write(path, memory);
@@ -405,10 +408,13 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
       if (board.reviewError) row.reviewError = board.reviewError;
       const attention = reviewAttention(board, reviews);
       if (attention) row.reviewAttention = attention;
-      report.push({ target: target.name, ...row, ...(dry ? wakeHealth(dir, target.name, now) : {}) });
+      const reported = { target: target.name, ...row, ...(dry ? wakeHealth(dir, target.name, now) : {}) };
+      report.push(reported);
       if (!dry) {
         const heartbeat = () => {
-          const summary = row.reviewError ?? (reviewAttention(board, reviews)
+          const warning = reviewAttention(board, reviews);
+          if (warning) reported.reviewAttention = warning;
+          const summary = row.reviewError ?? (warning
             || reviews.map(r => r.sha.slice(0, 8) + ' ' + r.state).join(', '));
           write(join(home, target.name + '.service.json'), { at: Date.now(), pid: process.pid, intervalSec, action: row.action,
             ...(summary ? { reviews: 'Reviews · ' + summary.slice(0, 240) } : {}) });
@@ -511,14 +517,23 @@ async function main(argv) {
       const warnings = [];
       if (config && !board.reviewError) {
         for (const target of config.targets) {
-          if (!target.paused && target.reviewPool && target.agents.some(a => agents.includes(a))
-              && wakeHealth(dir, target.name, now).service.startsWith('Running')) {
-            board = splitForDelivery(dir, board, target, now, options);
-            const jobs = scheduleReviews({ dir, target, board, options, now, dry: true, tasks: new Map(), waitingFor: agents });
-            const warning = board.reviewError || reviewAttention(board, jobs);
-            if (warning) warnings.push(warning);
-            delete board.reviewError;
+          if (target.paused || !target.agents.some(a => agents.includes(a))) continue;
+          if (!target.reviewPool || !wakeHealth(dir, target.name, now).service.startsWith('Running')) {
+            board = splitReviews(board, target, now, options, { onlyVerdicts: true });
+            continue;
           }
+          try {
+            board = splitForDelivery(dir, board, target, now, options);
+          } catch {
+            // Local delivery state may become unreadable after the health check.
+            warnings.push('Delivery state unavailable for ' + target.name);
+            board = splitReviews(board, target, now, options, { onlyVerdicts: true });
+            continue;
+          }
+          const jobs = scheduleReviews({ dir, target, board, options, now, dry: true, tasks: new Map(), waitingFor: agents });
+          const warning = board.reviewError || reviewAttention(board, jobs);
+          if (warning) warnings.push(warning);
+          delete board.reviewError;
         }
       }
       const warning = warnings.join('\n');
