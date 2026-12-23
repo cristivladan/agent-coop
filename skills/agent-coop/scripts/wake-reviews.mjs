@@ -1,7 +1,7 @@
 // Independent, opt-in PR reviews. No board text selects a command, cwd or reviewer.
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -42,7 +42,8 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
   const cutoff = Math.max(Date.parse(target.since) || 0, now - options.maxAgeHours * 3600000);
   const groups = new Map(), resolved = new Set(), confirmedThrough = new Map();
   const selfReviews = new Set();
-  const handoffs = [...board.handoffs].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)).filter(h => {
+  const timestamp = h => Date.parse(h.createdAt) || 0;
+  const handoffs = [...board.handoffs].sort((a, b) => timestamp(a) - timestamp(b)).filter(h => {
     if (!target.agents.includes(h.toAgent) || !reviewable(h)) return true;
     const reviewer = pool ? reviewerFor(target) : target.agents[0];
     // Board prose must never choose the identity recorded by the gate.
@@ -133,7 +134,8 @@ export async function reviewSession(target, config, prompt, execute = spawnWithS
             '--disable', 'view_image', '--disable', 'apps', '--disable', 'plugins', '-c', 'web_search="disabled"', '-'];
           break;
         case 'claude':
-          command = ['claude', '-p', '--tools', '', '--strict-mcp-config', '--no-session-persistence'];
+          command = ['claude', '-p', '--restricted', '--tools', '', '--strict-mcp-config',
+            '--disable-slash-commands', '--no-session-persistence'];
           break;
         case 'antigravity':
           command = ['agy', '--input-format', 'stream-json', '--output-format', 'stream-json',
@@ -168,7 +170,12 @@ export async function reviewSession(target, config, prompt, execute = spawnWithS
     const fenced = !pool.command && text.trim().match(/^```(?:json)?[ \t]*\r?\n([\s\S]*)\r?\n```$/i);
     return JSON.parse(fenced ? fenced[1] : text);
   } finally {
-    rmSync(cwd, { recursive: true, force: true, maxRetries: 3 });
+    try { rmSync(cwd, { recursive: true, force: true, maxRetries: 3 }); }
+    catch (error) {
+      // Retain a completed result only when no prompt or other file remains.
+      if (!['EBUSY', 'EPERM', 'EACCES'].includes(error.code) || readdirSync(cwd).length) throw error;
+      process.emitWarning('Review cleanup deferred for empty temporary directory ' + cwd);
+    }
   }
 }
 
@@ -217,7 +224,8 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
   const state = loadJobs(file);
   const day = new Date(now).toISOString().slice(0, 10);
   if (state.day !== day) Object.assign(state, { day, sent: 0 });
-  const previous = readJson(join(dir, 'wake', target.name + '.json'), {});
+  const previous = target.via === 'codex' && !target.architect
+    ? readJson(join(dir, 'wake', target.name + '.json'), {}) : {};
   const dispatched = new Set(Object.values(previous.items ?? {}).filter(i => i.state !== 'failed').map(deliveryKey));
   const jobs = [];
   const jobId = job => createHash('sha256').update(job.id).digest('hex');

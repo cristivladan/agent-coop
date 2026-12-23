@@ -115,7 +115,7 @@ export function wakeHealth(dir, name, now) {
     const pending = Object.values(memory?.items ?? {}).filter(i => !['confirmed', 'reviewed'].includes(i.state));
     const states = pending.slice(0, 4).map(i => (i.state === 'resume_failed' ? 'queued · ' : '') + i.state + ' · ' + i.id);
     if (pending.length > 4) states.push('+' + (pending.length - 4));
-    if (beat?.reviews) states.push(beat.reviews);
+    if (running && beat.reviews) states.push(beat.reviews);
     if (beat?.action && !['none', 'queued', 'waiting', 'send'].includes(beat.action)
         && !pending.some(i => i.state === beat.action)) states.unshift(beat.action);
     const last = memory?.lastReceipt;

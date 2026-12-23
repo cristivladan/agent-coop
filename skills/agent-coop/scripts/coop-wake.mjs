@@ -377,6 +377,8 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
     for (const target of targets) {
       const path = join(home, target.name + '.json');
       const now = Date.now();
+      const receipts = target.via === 'codex' && !target.architect;
+      const memory = receipts ? null : readJson(path, null);
       const routing = snapshot.reviewError ? { ...target, reviewPool: undefined } : target;
       const board = splitForDelivery(dir, snapshot, routing, now, options);
       const reviews = routing.reviewPool && !(architectConflict && target.architect)
@@ -385,12 +387,12 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
       let row, attempted = false;
       if (architectConflict && target.architect) {
         row = { action: 'needs_human', why: 'multiple targets claim architect; human must decide', mail: [], prs: [] };
-      } else if (target.via === 'codex' && !target.architect) {
+      } else if (receipts) {
         const delivery = await codexPass({ dir, path, target, board, options, now, config, dry, send });
         attempted = delivery.attempted;
         row = { action: delivery.action, mail: delivery.mail, prs: delivery.prs };
       } else {
-        const result = decide({ target, board, prs, global: json(join(home, 'global.json'), null), memory: readJson(path, null), now, options,
+        const result = decide({ target, board, prs, global: json(join(home, 'global.json'), null), memory, now, options,
           busyAt: target.via === 'codex' ? codexActivity(target.thread) : 0 });
         let action = result.action;
         if (action === 'send' && !canDeliver(target)) action = 'unreachable';
@@ -440,7 +442,7 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
 }
 
 const sleep = (sec) => new Promise((done) => setTimeout(done, sec * 1000));
-const WATCH_IGNORE_RE = /(?:^|[\\/])(?:STATUS\.(?:md|html)|.*\.tmp)$/i;
+const WATCH_IGNORE_RE = /(?:^|[\\/])(?:STATUS\.(?:md|html)|.*\.tmp(?:\.\d+\.[a-f0-9]{12})?)$/i;
 
 /**
  * Wait until a board file (`handoffs/`, `mail.jsonl`, `events.jsonl`, `locks/`) changes or `timeoutMs` elapses.

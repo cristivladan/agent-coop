@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { lastActive, pass } from '../skills/agent-coop/scripts/coop-wake.mjs';
+import { lastActive, pass, waitForBoardChange } from '../skills/agent-coop/scripts/coop-wake.mjs';
 import { reviewSession } from '../skills/agent-coop/scripts/wake-reviews.mjs';
 
 const scripts = fileURLToPath(new URL('../skills/agent-coop/scripts/', import.meta.url));
@@ -710,6 +710,72 @@ test('one-shot report includes the final warning when a review reservation is lo
   assert.match(row.reviewAttention, /manual inspection/);
   assert.match(JSON.parse(readFileSync(join(dir, 'wake/audit.service.json'), 'utf8')).reviews, /manual inspection/);
   assert.ok(!existsSync(join(dir, 'reviews.jsonl')));
+});
+
+test('malformed dates cannot reorder duplicate handoffs around pool activation', async t => {
+  const { configure, request, step } = fixture(t);
+  const ago = ms => new Date(Date.now() - ms).toISOString();
+  configure([{ ...route, reviewPool: { ...pool, since: ago(30000) } }]);
+  request('a-new', { createdAt: ago(1000) });
+  request('b-invalid', { createdAt: 'broken' });
+  request('c-old', { createdAt: ago(60000) });
+  const [row] = await step({}, { 'dry-run': true });
+  assert.deepEqual(row.mail, ['c-old']);
+  assert.equal(row.reviews, undefined);
+});
+
+test('a busy empty temporary directory does not discard an explicit result', async t => {
+  const remove = fs.rmSync;
+  const warn = process.emitWarning;
+  let scratch, warning;
+  const result = { sha, verdict: 'request-changes', summary: 'finding' };
+  try {
+    fs.rmSync = (path, opts) => {
+      if (path === scratch) throw Object.assign(new Error('locked'), { code: 'EBUSY' });
+      return remove(path, opts);
+    };
+    process.emitWarning = message => { warning = message; };
+    syncBuiltinESMExports();
+    const actual = await reviewSession({ via: 'claude', reviewPool: pool }, {}, 'diff', async ({ cwd }) => {
+      scratch = cwd;
+      return { exitCode: 0, stdout: JSON.stringify(result) };
+    });
+    assert.deepEqual(actual, result);
+    assert.match(warning, /cleanup/);
+  } finally {
+    fs.rmSync = remove;
+    process.emitWarning = warn;
+    syncBuiltinESMExports();
+    if (scratch) remove(scratch, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
+test('a stopped worker never advertises active review sessions from an expired heartbeat', async t => {
+  const { dir, put, step } = fixture(t);
+  mkdirSync(join(dir, 'wake'), { recursive: true });
+  put('wake/audit.service.json', { pid: process.pid, at: Date.now() - 300000, intervalSec: 30,
+    action: 'none', reviews: 'Reviews · aaaaaaaa running' });
+  const [row] = await step({}, { 'dry-run': true });
+  assert.match(row.service, /Stopped/);
+  assert.doesNotMatch(row.delivery, /running/);
+});
+
+test('atomic review scratch files do not wake the worker before publication', async t => {
+  const { dir, put } = fixture(t);
+  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+  const result = waitForBoardChange(dir, 250, { debounceMs: 10 });
+  put('wake/reviews/audit.json.tmp.1234.aabbccddeeff', {});
+  assert.equal(await result, 'timeout');
+});
+
+test('Claude ignores local settings and disables built-in tools, commands and MCP', async () => {
+  await reviewSession({ via: 'claude', reviewPool: pool }, {}, 'diff', async ({ args }) => {
+    assert.ok(args.includes('--restricted'));
+    assert.ok(args.includes('--disable-slash-commands'));
+    assert.ok(args.includes('--strict-mcp-config'));
+    assert.equal(args[args.indexOf('--tools') + 1], '');
+    return { exitCode: 0, stdout: '{}' };
+  });
 });
 
 test('a late-arriving, backdated alias cannot replay an acknowledged primary request', async t => {

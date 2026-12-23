@@ -62,11 +62,15 @@ A session that finished its turn does not see new handoffs. [coop-wake.mjs](./sc
 
 ### Parallel PR reviews
 
+Enable a pool to let the primary thread continue other work while separate CLI sessions inspect committed PR diffs. The pool is off by default. Configure it only on a trusted local board with providers authorized to receive the diff.
+
 On Windows, install native CLI executables or configure a direct executable and argument array. Batch wrappers are unsupported. If the review log is corrupt, automatic verdicts stop and the worker reports a review error. Ordinary handoffs and manual delivery remain available.
 
 If the job state for a route is damaged, its automatic reviews pause. Inspect the file in `wake/reviews/` and reconcile it with the verdict log before restoring state. Ordinary messages and other pools continue. Check `status` and `wait` for notices about interrupted jobs or requests that need an independent reviewer. Reconcile interrupted jobs manually to avoid duplicate launches.
 
 Pool verdicts carry `source: "review-pool"` in both the review log and the event log. The review gate counts them as peer verdicts. Treat the review like any model output on untrusted content. Inspect findings before acting on them.
+
+The CLI restrictions reduce tool access. They do not guarantee isolation or prevent prompt injection. Claude requires a version supporting `--restricted`. Antigravity uses a session deny list. Grok limits tool selection and denies reads and MCP. New tools, installed extensions and provider changes may affect those restrictions. Use a separate sandboxed account for untrusted projects. If cleanup of a temporary directory fails after retries, inspect the directory for retained source and review the request manually.
 
 Send one `--mode review` or `--mode blind-review` handoff per PR head. Use the actual author as `--from`, the peer as `--to` and the full 40-character commit as `--sha`. All routes, including `wait`, skip requests with an existing `approve` or `request-changes` for that author, reviewer and SHA. A receipt never counts as a verdict. A different SHA starts a fresh review. Keep multi-commit requests separate. Unpinned requests and messages naming other full SHAs stay on the ordinary route.
 
@@ -89,6 +93,8 @@ If a review returns to the Codex thread, `wait` can still show the pending reque
 - For a custom `via: "command"` target set `reviewPool.reviewer` to an alias in `agents` and `reviewPool.command` to a trusted executable and fixed arguments, e.g. `["node", "/opt/coop/review.mjs"]`. The override also works for built-in providers. It reads the prompt from stdin and must print only JSON with `sha`, `verdict` and `summary`. Only a matching SHA and an explicit, nonempty review can reach the review log. A concurrent verdict wins. Do not use shell wrappers.
 - Check `coop-wake.mjs status --only <route>` before enabling delivery. It previews jobs without launching sessions. `serve` fills free slots independently of the primary thread and quiet timer. `--once` handles one wave. Each pool has its own `options.maxPerDay` budget. Local records under `wake/reviews/` prevent repeat launches across restarts. Run one owner per reviewer across machines.
 - A missing or binary diff, a diff larger than 512 KiB, a failed command or an inconclusive answer goes back to normal delivery on the next pass. After an interrupted worker, inspect `unknown` jobs manually before recording a verdict. Never infer approval from a successful exit. To stop launching reviews, remove `reviewPool` after current sessions finish.
+
+### Team status and integration tests
 
 **Live status & pinned threads (0 tokens).** [coop-status.mjs](./scripts/coop-status.mjs) `serve --watch --port 4317` updates `STATUS.html` and `STATUS.md` instantly via `fs.watch` (including `## Threads` with safe links and `## Connected nodes` `local` / `remote` badges) and serves a read-only loopback SSE dashboard at `http://127.0.0.1:4317/`. When starting coordination, **inform the user** of the live URL (`http://127.0.0.1:4317/`) and `STATUS.md` so they can pin the tab: in **Antigravity**, pass `--pin-antigravity` to auto-create/pin one `agent-coop · Live Status` thread (no duplicates); in **Claude** and **Codex**, remind the user to pin the coordinator thread manually (no external pin API). Agents still report progress at start, each step, and completion with an honest estimate in minutes (`0` when finished): `coop-status.mjs progress --agent <your-name> --doing "<text>" --eta <minutes> [--done "<text>"]`.
 
