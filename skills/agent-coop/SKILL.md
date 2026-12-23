@@ -64,6 +64,10 @@ A session that finished its turn does not see new handoffs. [coop-wake.mjs](./sc
 
 On Windows, install native CLI executables or configure a direct executable and argument array. Batch wrappers are unsupported. If the review log is corrupt, automatic verdicts stop and the worker reports a review error. Ordinary handoffs and manual delivery remain available.
 
+If the job state for a route is damaged, its automatic reviews pause. Inspect the file in `wake/reviews/` and reconcile it with the verdict log before restoring state. Ordinary messages and other pools continue. Check `status` and `wait` for notices about interrupted jobs or requests that need an independent reviewer. Reconcile interrupted jobs manually to avoid duplicate launches.
+
+Pool verdicts carry `source: "review-pool"` in both the review log and the event log. The review gate counts them as peer verdicts. Treat the review like any model output on untrusted content. Inspect findings before acting on them.
+
 Send one `--mode review` or `--mode blind-review` handoff per PR head. Use the actual author as `--from`, the peer as `--to` and the full 40-character commit as `--sha`. All routes, including `wait`, skip requests with an existing `approve` or `request-changes` for that author, reviewer and SHA. A receipt never counts as a verdict. A different SHA starts a fresh review. Keep multi-commit requests separate. Unpinned requests and messages naming other full SHAs stay on the ordinary route.
 
 To authorize independent CLI reviews, add the following property to the selected target in **local** `wake.json`.

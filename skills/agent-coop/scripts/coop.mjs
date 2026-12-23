@@ -2436,6 +2436,7 @@ function recordReview(stateDir, cwd, { reviewer, model, verdict, summary, commit
     const rec = {
       schemaVersion: 1, reviewId: crypto.randomUUID(), ts: nowIso(),
       commitSha, author, reviewer, model, verdict, summary,
+      ...(poolAliases ? { source: "review-pool" } : {}),
     };
     validateReviewEvent(rec);
     appendJsonLineAtomic(paths.reviewsLog, rec);

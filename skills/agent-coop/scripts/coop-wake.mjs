@@ -217,28 +217,23 @@ async function openPrs(config) {
 function splitForDelivery(dir, board, target, now, options) {
   if (target.via !== 'codex' || target.architect) {
     const active = new Map(target.agents.map(a => [a, lastActive(board, [a])]));
-    return splitReviews(board, target, now, options, h => {
+    const consumed = h => {
       if (board.awaitingReceipt?.has(h)) return false;
       const created = Date.parse(h.createdAt);
       return (!target.reviewPool || created <= Date.parse(target.reviewPool.since)) && created <= active.get(h.toAgent);
-    });
+    };
+    return splitReviews(board, target, now, options, { consumed });
   }
   const items = readJson(join(dir, 'wake', target.name + '.json'), {}).items ?? {};
   const acks = new Map(board.handoffs.filter(h => h.mode === 'ack').map(h => [h.id, h]));
-  const confirmedThrough = new Map();
-  return splitReviews(board, target, now, options, (h, reviewId) => {
+  const confirmedDispatch = h => {
     const id = 'wake-ack-' + hash([target.thread, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent]);
     const reply = acks.get(id);
     const sentAt = items[id]?.at ?? Date.parse(h.createdAt);
     if (items[id]?.state === 'confirmed' || (reply?.fromAgent === h.toAgent && reply.toAgent === h.fromAgent
-        && Date.parse(reply.createdAt) >= sentAt)) {
-      // Requests are visited oldest first. Cover aliases already present
-      // at dispatch, while keeping later requests eligible without a verdict.
-      confirmedThrough.set(reviewId, Math.max(confirmedThrough.get(reviewId) ?? 0, sentAt));
-      return true;
-    }
-    return Date.parse(h.createdAt) < (confirmedThrough.get(reviewId) ?? 0);
-  });
+        && Date.parse(reply.createdAt) >= sentAt)) return sentAt;
+  };
+  return splitReviews(board, target, now, options, { confirmedDispatch });
 }
 
 // A queue acceptance is durable. Never enqueue it again to recover a missing receipt.
@@ -327,6 +322,14 @@ async function codexPass({ dir, path, target, board, options, now, config, dry, 
   return { ...result, action, attempted: true };
 }
 
+function reviewAttention(board, jobs) {
+  const messages = [];
+  const unknown = jobs.filter(j => j.state === 'unknown').map(j => j.sha.slice(0, 8));
+  if (unknown.length) messages.push('Interrupted review needs manual inspection · ' + unknown.join(', '));
+  if (board.selfReviews.size) messages.push('Self-review skipped, select an independent reviewer · ' + [...board.selfReviews].join(', '));
+  return messages.join(' / ');
+}
+
 export async function pass(dir, flags, { workers, send = deliver, tasks, session } = {}) {
   const syncOpts = flags.sync ? {
     stateDir: dir,
@@ -399,11 +402,14 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
         row = { action, ...(result.why ? { why: result.why } : {}), mail: (result.mail ?? []).map(m => m.id), prs: (result.untested ?? []).map(p => p.number) };
       }
       if (reviews.length) row.reviews = reviews;
-      if (snapshot.reviewError) row.reviewError = snapshot.reviewError;
+      if (board.reviewError) row.reviewError = board.reviewError;
+      const attention = reviewAttention(board, reviews);
+      if (attention) row.reviewAttention = attention;
       report.push({ target: target.name, ...row, ...(dry ? wakeHealth(dir, target.name, now) : {}) });
       if (!dry) {
         const heartbeat = () => {
-          const summary = row.reviewError ?? reviews.map(r => r.sha.slice(0, 8) + ' ' + r.state).join(', ');
+          const summary = row.reviewError ?? (reviewAttention(board, reviews)
+            || reviews.map(r => r.sha.slice(0, 8) + ' ' + r.state).join(', '));
           write(join(home, target.name + '.service.json'), { at: Date.now(), pid: process.pid, intervalSec, action: row.action,
             ...(summary ? { reviews: 'Reviews · ' + summary.slice(0, 240) } : {}) });
         };
@@ -483,6 +489,7 @@ async function main(argv) {
     const intervalSec = resolveIntervalSec(flags.interval, DEFAULTS.intervalSec, synced);
     const until = Number(flags['max-min'] ?? 0) > 0 ? Date.now() + Number(flags['max-min']) * 60_000 : Infinity;
     let lastSyncAt = 0;
+    let priorWarning = '';
     for (;;) {
       if (synced && Date.now() - lastSyncAt >= intervalSec * 1000) {
         lastSyncAt = Date.now();
@@ -501,15 +508,22 @@ async function main(argv) {
       let config;
       try { config = loadWakeConfig(dir); } catch { /* wait also works without a valid local service. */ }
       const options = { ...DEFAULTS, ...config?.options };
+      const warnings = [];
       if (config && !board.reviewError) {
         for (const target of config.targets) {
           if (!target.paused && target.reviewPool && target.agents.some(a => agents.includes(a))
               && wakeHealth(dir, target.name, now).service.startsWith('Running')) {
             board = splitForDelivery(dir, board, target, now, options);
-            scheduleReviews({ dir, target, board, options, now, dry: true, tasks: new Map(), waitingFor: agents });
+            const jobs = scheduleReviews({ dir, target, board, options, now, dry: true, tasks: new Map(), waitingFor: agents });
+            const warning = board.reviewError || reviewAttention(board, jobs);
+            if (warning) warnings.push(warning);
+            delete board.reviewError;
           }
         }
       }
+      const warning = warnings.join('\n');
+      if (warning && warning !== priorWarning) console.error(warning);
+      priorWarning = warning;
       const mail = pending(splitForDelivery(dir, board, { agents }, now, options), agents, now, options);
       if (mail.length) { console.log(message({ agents }, { mail, untested: [] })); return; }
       if (Date.now() >= until) { console.log('Nothing new on the board.'); return; }
