@@ -170,6 +170,30 @@ test('two computers sync claims, handoffs, and reviews via refs/coop/state witho
   }
 });
 
+test('regression: synced files larger than 1 MiB (default execFileSync maxBuffer) still pull', () => {
+  const env = setupTwoMachines();
+  try {
+    const stateA = stateDirOf(env.pcA);
+    const stateB = stateDirOf(env.pcB);
+    mkdirSync(stateA, { recursive: true });
+    // ~1.5 MiB of valid JSONL, like a long-lived events.jsonl.
+    const pad = 'x'.repeat(200);
+    const lines = [];
+    for (let i = 0; i < 7000; i++) lines.push(JSON.stringify({ id: `e${i}`, ts: `2026-12-23T00:00:${String(i % 60).padStart(2, '0')}Z`, pad }));
+    const big = `${lines.join('\n')}\n`;
+    assert.ok(Buffer.byteLength(big) > 1024 * 1024);
+    writeFileSync(join(stateA, 'events.jsonl'), big);
+    const pushA = syncState({ cwd: env.pcA, stateDir: stateA, remote: 'origin', nodeId: 'win-laptop' });
+    assert.equal(pushA.pushed, true);
+    // Before the fix this threw: "git cat-file blob <sha> failed" (ENOBUFS).
+    syncState({ cwd: env.pcB, stateDir: stateB, remote: 'origin', nodeId: 'mac-mini' });
+    const pulled = readFileSync(join(stateB, 'events.jsonl'), 'utf8').trim().split('\n');
+    assert.equal(pulled.length, 7000);
+  } finally {
+    rmSync(env.root, { recursive: true, force: true });
+  }
+});
+
 test('mergeSnapshots respects owner authority for released claims and detects cross-node conflicts', () => {
   const future = new Date(Date.now() + 3_600_000).toISOString();
   const claimA = Buffer.from(JSON.stringify({ agent: 'codex', nodeId: 'win', paths: ['src/auth'], expiresAt: future }));
