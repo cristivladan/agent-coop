@@ -481,7 +481,10 @@ export function waitForBoardChange(dir, timeoutMs, { debounceMs = 50 } = {}) {
     };
     watchTarget(dir, (name) => !name || ['handoffs', 'mail.jsonl', 'events.jsonl', 'reviews.jsonl', 'locks', 'wake.json'].includes(String(name)));
     watchTarget(join(dir, 'handoffs'));
-    watchTarget(join(dir, 'wake', 'reviews'));
+    // Some platforms also report the directory itself. A named review
+    // update is published only on the final JSON path. Keep anonymous
+    // events as a conservative wake-up when no filename is available.
+    watchTarget(join(dir, 'wake', 'reviews'), name => !name || /\.json$/i.test(String(name)));
   });
 }
 

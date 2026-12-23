@@ -760,12 +760,32 @@ test('a stopped worker never advertises active review sessions from an expired h
   assert.doesNotMatch(row.delivery, /running/);
 });
 
-test('atomic review scratch files do not wake the worker before publication', async t => {
-  const { dir, put } = fixture(t);
-  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
-  const result = waitForBoardChange(dir, 250, { debounceMs: 10 });
-  put('wake/reviews/audit.json.tmp.1234.aabbccddeeff', {});
-  assert.equal(await result, 'timeout');
+test('only published review files trigger a wake from named directory events', async t => {
+  const { dir } = fixture(t);
+  const reviews = join(dir, 'wake', 'reviews');
+  mkdirSync(reviews, { recursive: true });
+  // Replay named events deterministically. Some filesystems also emit
+  // anonymous or delayed setup events unrelated to the publication.
+  const original = fs.watch;
+  const handlers = new Map();
+  try {
+    fs.watch = (path, handler) => {
+      handlers.set(path, handler);
+      return { on() {}, close() {} };
+    };
+    syncBuiltinESMExports();
+    const before = waitForBoardChange(dir, 100, { debounceMs: 1 });
+    handlers.get(reviews)('rename', 'audit.json.tmp.1234.aabbccddeeff');
+    handlers.get(reviews)('change', 'reviews');
+    handlers.get(join(dir, 'handoffs'))('rename', 'draft.json.tmp.1234.aabbccddeeff');
+    assert.equal(await before, 'timeout');
+    const after = waitForBoardChange(dir, 1000, { debounceMs: 1 });
+    handlers.get(reviews)('rename', 'audit.json');
+    assert.equal(await after, 'change');
+  } finally {
+    fs.watch = original;
+    syncBuiltinESMExports();
+  }
 });
 
 test('Claude ignores local settings and disables built-in tools, commands and MCP', async () => {
