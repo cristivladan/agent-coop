@@ -1670,8 +1670,8 @@ test('regression: persisted supersession holds when original PR-prefixed handoff
 
   // 2) Failed review under --review-only must surface in reviewAttention.
   const { dir: d2, put: put2, request: req2, step: step2 } = fixture(t);
-  const { cwd: cwd2, commits: c2 } = repository(d2, 1);
-  const [failSha] = c2;
+  const { cwd: cwd2, commits: c2 } = repository(d2, 2);
+  const [failSha, c2Head] = c2;
   const base2 = Date.now();
   put2('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, since: new Date(base2 - 10_000).toISOString(), maxPerDay: 5 } }], options: { quietSec: 0, retryMin: 10 } });
   req2('pr50-fail', { fromAgent: 'antigravity', toAgent: 'claude', commitSha: failSha, goal: 'Review PR #50', createdAt: new Date(base2 - 1000).toISOString() });
@@ -1681,4 +1681,14 @@ test('regression: persisted supersession holds when original PR-prefixed handoff
   await Promise.all(tasks2.values());
   const [afterFail] = await step2({ session: failSess, tasks: tasks2, listPrs: async () => [] }, { cwd: cwd2, 'review-only': true });
   assert.match(afterFail.reviewAttention ?? '', /fallback withheld under --review-only/i);
+  // Once PR #50 moves to a newer head, the superseded failed entry must move to supersededNotice instead of withheld-fallback warning.
+  req2('pr50-head', { fromAgent: 'antigravity', toAgent: 'claude', commitSha: c2Head, goal: 'Review PR #50', createdAt: new Date(base2).toISOString() });
+  const okSess = async (_, __, prompt) => {
+    const m = prompt.match(/"sha":"([a-f0-9]{40})"/);
+    return { sha: m ? m[1] : c2Head, verdict: 'approve', summary: 'ok' };
+  };
+  const [afterSupFail] = await step2({ session: okSess, tasks: tasks2, listPrs: async () => [{ number: 50, headRefOid: c2Head }] }, { cwd: cwd2, 'review-only': true });
+  await Promise.all(tasks2.values());
+  assert.doesNotMatch(afterSupFail.reviewAttention ?? '', /fallback withheld under --review-only/i);
+  assert.match(afterSupFail.reviewAttention ?? '', /Superseded stale review skipped/i);
 });
