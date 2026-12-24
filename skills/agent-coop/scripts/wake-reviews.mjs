@@ -372,7 +372,8 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
   const dispatched = new Set(Object.values(previous.items ?? {}).filter(i => i.state !== 'failed').map(deliveryKey));
   const jobs = [];
   const jobId = job => createHash('sha256').update(job.id).digest('hex');
-  const requested = new Set(board.requests.map(jobId));
+  const liveSupersededIds = new Set((board.superseded ?? []).filter(s => s.state !== 'clear-superseded' && s.jobId).map(s => s.jobId));
+  const requested = new Set([...board.requests.map(jobId), ...liveSupersededIds]);
   let running = 0;
   let changed = false;
   const cutoff = now - options.maxAgeHours * 3600000;
@@ -385,7 +386,6 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
       changed = true;
     }
   }
-  const liveSupersededIds = new Set((board.superseded ?? []).map(s => s.jobId).filter(Boolean));
   for (const mapName of ['limitFallbackAt', 'limitFallbackAccepted']) {
     if (!state[mapName]) continue;
     for (const [id, at] of Object.entries(state[mapName])) {
@@ -426,7 +426,8 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
       }
       continue;
     }
-    jobs.push(s);
+    const existing = s.jobId ? state.items[s.jobId] : null;
+    jobs.push(existing?.state === 'unknown' ? { ...s, state: 'unknown' } : s);
     supersededJobs.push(s);
   }
   const persistSuperseded = (id, info) => {

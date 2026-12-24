@@ -1691,4 +1691,23 @@ test('regression: persisted supersession holds when original PR-prefixed handoff
   await Promise.all(tasks2.values());
   assert.doesNotMatch(afterSupFail.reviewAttention ?? '', /fallback withheld under --review-only/i);
   assert.match(afterSupFail.reviewAttention ?? '', /Superseded stale review skipped/i);
+
+  // Interrupted pooled review (unknown) moved pre-pool by advancing reviewPool.since and superseded must preserve unknown warning & ledger evidence.
+  const { createHash } = await import('node:crypto');
+  const { dir: d4, put: put4, request: req4, step: step4 } = fixture(t);
+  const { cwd: cwd4, commits: c4 } = repository(d4, 2);
+  const [uOld, uHead] = c4;
+  const base4 = Date.now();
+  const uId = createHash('sha256').update(JSON.stringify(['antigravity', 'claude', uOld]).toLowerCase()).digest('hex');
+  mkdirSync(join(d4, 'wake/reviews'), { recursive: true });
+  put4('wake/reviews/claude-pool.json', { items: { [uId]: { state: 'running', at: base4 - 999 * 3600_000 } } });
+  put4('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, since: new Date(base4 + 1000).toISOString(), maxPerDay: 5 } }], options: { quietSec: 0, retryMin: 10 } });
+  req4('pr60-old', { fromAgent: 'antigravity', toAgent: 'claude', commitSha: uOld, goal: 'Review PR #60', createdAt: new Date(base4 - 4000).toISOString() });
+  req4('pr60-head', { fromAgent: 'antigravity', toAgent: 'claude', commitSha: uHead, goal: 'Review PR #60', createdAt: new Date(base4 - 3000).toISOString() });
+  const tasks4 = new Map();
+  const [uRes] = await step4({ session: okSess, tasks: tasks4, send: async () => {}, listPrs: async () => [{ number: 60, headRefOid: uHead }] }, { cwd: cwd4 });
+  await Promise.all(tasks4.values());
+  assert.match(uRes.reviewAttention ?? '', /Interrupted review needs manual inspection/i);
+  const uLedger = JSON.parse(readFileSync(join(d4, 'wake/reviews/claude-pool.json'), 'utf8'));
+  assert.equal(uLedger.items[uId]?.state, 'unknown', 'interruption evidence must be retained for pre-pool superseded handoff');
 });
