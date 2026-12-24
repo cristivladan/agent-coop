@@ -1183,6 +1183,21 @@ test('regression: --review-only cap does not strand jobs across day rollover and
   request('batch', { toAgent: 'claude', commitSha: seqSha, goal: 'Review PR #203', createdAt: new Date(Date.now() - 50).toISOString() });
   const [conflictBatch] = await step({ session, tasks, listPrs: async () => [{ number: 202, headRefOid: commits[1] }, { number: 203, headRefOid: seqSha }] }, { cwd, 'dry-run': true });
   assert.notEqual(conflictBatch.reviews.find(r => r.sha === seqSha)?.state, 'superseded', 'conflicting non-PR-id handoff must not inherit supersession');
+  rmSync(join(dir, 'handoffs/batch.json'));
+  // Regression: a follow-up with no PR-prefix ID naming the SAME PR #202 keeps PR #202 supersession.
+  request('same-pr-followup', { toAgent: 'claude', commitSha: seqSha, goal: 'Ping on PR #202', createdAt: new Date(Date.now() - 40).toISOString() });
+  const [samePrSup] = await step({ session, tasks, listPrs: async () => [{ number: 202, headRefOid: commits[1] }] }, { cwd, 'dry-run': true });
+  assert.equal(samePrSup.reviews.find(r => r.sha === seqSha)?.state, 'superseded', 'same-PR follow-up without PR-prefixed ID must keep supersession');
+  rmSync(join(dir, 'handoffs/same-pr-followup.json'));
+  // Regression: PR#N / PR-N compact forms and conflicting bare-hash PR-prefixed handoffs must be treated as conflicts.
+  request('pr203-head', { toAgent: 'claude', commitSha: seqSha, goal: 'Review #203 and #204', createdAt: new Date(Date.now() - 30).toISOString() });
+  const [bareHashConflict] = await step({ session, tasks, listPrs: async () => [{ number: 202, headRefOid: commits[1] }] }, { cwd, 'dry-run': true });
+  assert.notEqual(bareHashConflict.reviews.find(r => r.sha === seqSha)?.state, 'superseded', 'bare-hash conflict must not inherit supersession');
+  rmSync(join(dir, 'handoffs/pr203-head.json'));
+  const compactSha = '8'.repeat(40);
+  request('pr301-x', { toAgent: 'claude', commitSha: compactSha, goal: 'Review PR#302', createdAt: new Date(Date.now() - 20).toISOString() });
+  const [compactConflict] = await step({ session, tasks, listPrs: async () => [{ number: 301, headRefOid: commits[0] }, { number: 302, headRefOid: compactSha }] }, { cwd, 'dry-run': true });
+  assert.notEqual(compactConflict.reviews.find(r => r.sha === compactSha)?.state, 'superseded', 'PR#302 must conflict with pr301-x');
   // Regression: expired superseded entries are pruned while live active supersession is preserved.
   const pruneLedger = JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8'));
   const deadKey = 'a'.repeat(64);

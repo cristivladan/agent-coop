@@ -37,10 +37,10 @@ function reviewable(h) {
 
 const handoffKey = h => deliveryKey({ id: h.id, from: h.fromAgent, to: h.toAgent, created: Date.parse(h.createdAt) });
 
-/** Collect PR numbers mentioned in text (`PR #1151`, `PR #1151 and #1152`, `/pull/1151`). */
+/** Collect PR numbers mentioned in text (`PR #1151`, `PR#1151`, `PR-1151`, `PR #1151 and #1152`, `/pull/1151`). */
 function textPrNumbers(text, { includeBareHash = false } = {}) {
   const found = new Set();
-  for (const [span] of text.matchAll(/\bPR\s+#?\d+(?:\s*(?:,|\/|&|\band\b)\s*#?\d+)*/gi)) {
+  for (const [span] of text.matchAll(/\bPR(?:[-\s#]+)\d+(?:\s*(?:,|\/|&|\band\b)\s*#?\d+)*/gi)) {
     for (const [, num] of span.matchAll(/#?(\d+)\b/g)) {
       const n = Number(num);
       if (Number.isInteger(n) && n > 0) found.add(n);
@@ -68,23 +68,19 @@ export function extractPrNumber(h) {
   return found.size === 1 ? [...found][0] : null;
 }
 
-/** Return a reliable PR number suitable for superseding stale SHAs (explicit prNumber or ID prefix with no conflicting text PRs). */
-function reliablePrNumber(h) {
-  if (Number.isInteger(h?.prNumber) && h.prNumber > 0) return h.prNumber;
-  const idMatch = String(h?.id ?? '').match(/^(?:pr|auto-review-[a-z-]+-?)(\d+)(?:\b|-)/i);
-  if (!idMatch) return null;
-  const idPr = Number(idMatch[1]);
-  const textNums = textPrNumbers(requestText(h), { includeBareHash: true });
-  for (const n of textNums) if (n !== idPr) return null;
-  return idPr;
-}
-
-/** Classify a handoff's PR scope: unambiguous PR number, no PR reference (plain follow-up), or conflicting/foreign PR reference. */
+/** Classify a handoff's PR scope using one rule: unambiguous PR number, no PR ref, or conflicting/multi-PR ref. */
 function handoffPrInfo(h) {
-  const pr = reliablePrNumber(h);
-  if (pr !== null) return { kind: 'pr', pr };
-  const textNums = textPrNumbers(requestText(h), { includeBareHash: false });
-  return textNums.size > 0 ? { kind: 'conflict' } : { kind: 'none' };
+  const explicitPr = Number.isInteger(h?.prNumber) && h.prNumber > 0 ? h.prNumber : null;
+  const idMatch = String(h?.id ?? '').match(/^(?:pr|auto-review-[a-z-]+-?)(\d+)(?:\b|-)/i);
+  const idPr = explicitPr ?? (idMatch ? Number(idMatch[1]) : null);
+  const textNums = textPrNumbers(requestText(h), { includeBareHash: idPr !== null });
+  if (idPr !== null) {
+    for (const n of textNums) if (n !== idPr) return { kind: 'conflict' };
+    return { kind: 'pr', pr: idPr };
+  }
+  if (textNums.size > 1) return { kind: 'conflict' };
+  if (textNums.size === 1) return { kind: 'text-pr', pr: [...textNums][0] };
+  return { kind: 'none' };
 }
 
 export function splitReviews(board, target, now, options, { consumed, confirmedDispatch, onlyVerdicts = false, openPrHeads, persistedSuperseded } = {}) {
@@ -139,12 +135,15 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     if (!job.handoffs.length) continue;
     job.created = Date.parse(job.handoffs[0].createdAt);
     if (pool) {
-      // Allow plain follow-ups with no PR reference, but reject groups containing conflicting/foreign PR refs.
+      // Superseding requires at least one handoff with an explicit/ID PR number (so incidental mentions like
+      // 'Fix regression from PR #1151' never trigger supersession alone). Plain follow-ups with no PR ref and
+      // text-only refs matching that exact PR remain compatible; any conflicting/multi-PR ref disables supersession.
       const infos = job.handoffs.map(handoffPrInfo);
       const hasConflict = infos.some(i => i.kind === 'conflict');
-      const prNumbers = new Set(infos.filter(i => i.kind === 'pr').map(i => i.pr));
-      const [pr] = prNumbers;
-      if (!hasConflict && prNumbers.size === 1 && pr) {
+      const idPrs = infos.filter(i => i.kind === 'pr').map(i => i.pr);
+      const allPrs = new Set(infos.filter(i => i.kind === 'pr' || i.kind === 'text-pr').map(i => i.pr));
+      const [pr] = allPrs;
+      if (!hasConflict && idPrs.length > 0 && allPrs.size === 1 && pr) {
         job.pr = pr;
         if (openPrHeads?.has(pr)) {
           const currentSha = openPrHeads.get(pr);
@@ -443,8 +442,8 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     }
     if (state.limitFallbackAccepted?.[id]) {
       row.state = 'primary';
-      // Keep the fallback visible to decide() until consumed or reviewed, while blocking a pool re-run.
-      // Check before maxParallel so a full pool never hides an already-accepted fallback or newer same-SHA handoff.
+      // Keep the fallback visible to decide() until consumed or reviewed (retries are bounded by decide()'s maxTries),
+      // while blocking any pool re-run after rollover or cap raise. Check before maxParallel so a full pool never hides it.
       // Prefer the original cap-fallback timestamp so delayed acceptance never shifts createdAt forward.
       if (!reviewOnly) pushFallback(job, state.limitFallbackAt?.[id] ?? state.limitFallbackAccepted[id], row);
       continue;
