@@ -1251,6 +1251,8 @@ test('regression: --review-only cap does not strand jobs across day rollover and
   // A later non-review handoff / ack carrying the old SHA must NOT corroborate a stale PR listing.
   staleListDir.request('pr500-ack-old', { toAgent: 'claude', mode: 'ack', commitSha: staleCommits[0], goal: 'Ack PR #500', createdAt: new Date(Date.now() - 50).toISOString() });
   staleListDir.request('pr500-note-old', { toAgent: 'claude', mode: 'handoff', commitSha: staleCommits[0], goal: 'Note PR #500', createdAt: new Date(Date.now() - 25).toISOString() });
+  // An incidental text-only PR mention in an unrelated review-mode handoff must NOT corroborate a stale PR listing.
+  staleListDir.request('other-fix', { toAgent: 'claude', mode: 'review', commitSha: staleCommits[0], goal: 'Fix regression from PR #500', createdAt: new Date(Date.now() - 10).toISOString() });
   const [staleListPass] = await staleListDir.step({ session: async () => ({ sha: staleCommits[1], verdict: 'approve', summary: 'ok' }), listPrs: async () => [{ number: 500, headRefOid: staleCommits[0] }] }, { cwd: staleCwd, 'dry-run': true });
   assert.notEqual(staleListPass.reviews.find(r => r.sha === staleCommits[1])?.state, 'superseded', 'stale PR listing returning older commit A must never supersede newer B');
   // B -> A -> B sequence on the same PR: latest request targets B, so stale listing A must NOT supersede B.

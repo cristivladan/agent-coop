@@ -166,7 +166,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
               if (h.commitSha.toLowerCase() !== currentSha) return false;
               if (!(Date.parse(h.createdAt) > latestJobCreated)) return false;
               const hi = handoffPrInfo(h, false, repo);
-              return (hi.kind === 'pr' || hi.kind === 'text-pr') && hi.pr === pr;
+              return hi.kind === 'pr' && hi.pr === pr;
             });
             const ancestorProven = typeof isAncestor === 'function' && Boolean(isAncestor(job.sha, currentSha));
             if (hasNewerHeadHandoff || ancestorProven) {
