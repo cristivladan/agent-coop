@@ -69,11 +69,13 @@ export function extractPrNumber(h) {
 }
 
 /** Classify a handoff's PR scope using one rule: unambiguous PR number, no PR ref, or conflicting/multi-PR ref. */
-function handoffPrInfo(h) {
+function handoffPrInfo(h, groupHasExplicitPr = false) {
   const explicitPr = Number.isInteger(h?.prNumber) && h.prNumber > 0 ? h.prNumber : null;
   const idMatch = String(h?.id ?? '').match(/^(?:pr|auto-review-[a-z-]+-?)(\d+)(?:\b|-)/i);
-  const idPr = explicitPr ?? (idMatch ? Number(idMatch[1]) : null);
-  const textNums = textPrNumbers(requestText(h), { includeBareHash: idPr !== null });
+  const idFromName = idMatch ? Number(idMatch[1]) : null;
+  if (explicitPr !== null && idFromName !== null && explicitPr !== idFromName) return { kind: 'conflict' };
+  const idPr = explicitPr ?? idFromName;
+  const textNums = textPrNumbers(requestText(h), { includeBareHash: idPr !== null || groupHasExplicitPr });
   if (idPr !== null) {
     for (const n of textNums) if (n !== idPr) return { kind: 'conflict' };
     return { kind: 'pr', pr: idPr };
@@ -138,7 +140,10 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
       // Superseding requires at least one handoff with an explicit/ID PR number (so incidental mentions like
       // 'Fix regression from PR #1151' never trigger supersession alone). Plain follow-ups with no PR ref and
       // text-only refs matching that exact PR remain compatible; any conflicting/multi-PR ref disables supersession.
-      const infos = job.handoffs.map(handoffPrInfo);
+      const groupHasExplicitPr = job.handoffs.some(h =>
+        (Number.isInteger(h?.prNumber) && h.prNumber > 0)
+        || /^(?:pr|auto-review-[a-z-]+-?)(\d+)(?:\b|-)/i.test(String(h?.id ?? '')));
+      const infos = job.handoffs.map(h => handoffPrInfo(h, groupHasExplicitPr));
       const hasConflict = infos.some(i => i.kind === 'conflict');
       const idPrs = infos.filter(i => i.kind === 'pr').map(i => i.pr);
       const allPrs = new Set(infos.filter(i => i.kind === 'pr' || i.kind === 'text-pr').map(i => i.pr));

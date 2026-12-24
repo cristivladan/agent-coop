@@ -1198,6 +1198,14 @@ test('regression: --review-only cap does not strand jobs across day rollover and
   request('pr301-x', { toAgent: 'claude', commitSha: compactSha, goal: 'Review PR#302', createdAt: new Date(Date.now() - 20).toISOString() });
   const [compactConflict] = await step({ session, tasks, listPrs: async () => [{ number: 301, headRefOid: commits[0] }, { number: 302, headRefOid: compactSha }] }, { cwd, 'dry-run': true });
   assert.notEqual(compactConflict.reviews.find(r => r.sha === compactSha)?.state, 'superseded', 'PR#302 must conflict with pr301-x');
+  // Regression: explicit prNumber disagreeing with PR-prefixed ID, and bare-hash follow-up grouped with PR-prefixed ID.
+  const mismatchSha = '7'.repeat(40);
+  request('pr402-head', { toAgent: 'claude', prNumber: 401, commitSha: mismatchSha, goal: 'Please review', createdAt: new Date(Date.now() - 15).toISOString() });
+  const [mismatchRes] = await step({ session, tasks, listPrs: async () => [{ number: 401, headRefOid: commits[0] }, { number: 402, headRefOid: mismatchSha }] }, { cwd, 'dry-run': true });
+  assert.notEqual(mismatchRes.reviews.find(r => r.sha === mismatchSha)?.state, 'superseded', 'explicit prNumber disagreeing with ID must conflict');
+  request('followup-bare-hash', { toAgent: 'claude', commitSha: seqSha, goal: 'Review #204', createdAt: new Date(Date.now() - 10).toISOString() });
+  const [bareFollowupConflict] = await step({ session, tasks, listPrs: async () => [{ number: 202, headRefOid: commits[1] }, { number: 204, headRefOid: seqSha }] }, { cwd, 'dry-run': true });
+  assert.notEqual(bareFollowupConflict.reviews.find(r => r.sha === seqSha)?.state, 'superseded', 'bare-hash follow-up grouped with pr202-old must conflict');
   // Regression: expired superseded entries are pruned while live active supersession is preserved.
   const pruneLedger = JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8'));
   const deadKey = 'a'.repeat(64);
