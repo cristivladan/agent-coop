@@ -89,7 +89,7 @@ function handoffPrInfo(h, groupHasExplicitPr = false, repo = null) {
   return { kind: 'none' };
 }
 
-export function splitReviews(board, target, now, options, { consumed, confirmedDispatch, onlyVerdicts = false, openPrHeads, persistedSuperseded, repo } = {}) {
+export function splitReviews(board, target, now, options, { consumed, confirmedDispatch, onlyVerdicts = false, openPrHeads, persistedSuperseded, repo, isAncestor } = {}) {
   const pool = target.reviewPool;
   const cutoff = Math.max(Date.parse(target.since) || 0, now - options.maxAgeHours * 3600000);
   const groups = new Map(), resolved = new Set(), confirmedThrough = new Map();
@@ -157,8 +157,19 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
         if (openPrHeads?.has(pr)) {
           const currentSha = openPrHeads.get(pr);
           if (currentSha !== job.sha) {
-            // Attach superseding metadata so scheduleJobs preserves existing ledger entries (running/unknown/failed).
-            job.superseded = { pr, currentSha };
+            // Only supersede when there is evidence job.sha is obsolete: either a strictly newer handoff for the
+            // same PR already targets currentSha, or git proves job.sha is an ancestor of currentSha.
+            // A stale PR listing returning old A after a request for new B must never suppress B.
+            const hasNewerHeadHandoff = board.handoffs.some(h => {
+              if (typeof h?.commitSha !== 'string' || h.commitSha.toLowerCase() !== currentSha) return false;
+              if (!(Date.parse(h.createdAt) > job.created)) return false;
+              const hi = handoffPrInfo(h, false, repo);
+              return (hi.kind === 'pr' || hi.kind === 'text-pr') && hi.pr === pr;
+            });
+            const ancestorProven = typeof isAncestor === 'function' && Boolean(isAncestor(job.sha, currentSha));
+            if (hasNewerHeadHandoff || ancestorProven) {
+              job.superseded = { pr, currentSha };
+            }
           } else {
             // Authoritative PR lookup confirms this SHA is HEAD again (e.g. force-push revert A -> B -> A).
             job.isCurrentHead = true;

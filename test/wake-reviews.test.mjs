@@ -1114,10 +1114,12 @@ test('regression: --review-only cap does not strand jobs across day rollover and
   assert.equal(p2.reviews.find(r => r.sha === commits[1]).state, 'reviewed');
   assert.equal(launches, 2);
 
-  // Seed a failed entry for a stale PR SHA and verify it stays in ledger without falling back to primary.
+  // Seed a failed entry for a stale PR SHA (with a newer head request proving obsolescence)
+  // and verify it stays in ledger without falling back to primary.
   const { createHash } = await import('node:crypto');
   const staleSha = commits[2];
-  request('pr77-stale', { toAgent: 'claude', commitSha: staleSha, goal: 'Review PR #77' });
+  request('pr77-stale', { toAgent: 'claude', commitSha: staleSha, goal: 'Review PR #77', createdAt: new Date(Date.now() - 2000).toISOString() });
+  request('pr77-head', { toAgent: 'claude', commitSha: commits[0], goal: 'Review PR #77', createdAt: new Date(Date.now() - 1000).toISOString() });
   const staleKey = createHash('sha256').update(JSON.stringify(['alice', 'claude', staleSha]).toLowerCase()).digest('hex');
   const curLedger = JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8'));
   curLedger.items[staleKey] = { state: 'failed', at: Date.now() - 1000 };
@@ -1147,7 +1149,8 @@ test('regression: --review-only cap does not strand jobs across day rollover and
   const since = new Date(Date.now() + 60000).toISOString();
   const preSha = 'f'.repeat(40);
   put('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, since, maxPerDay: 5 } }], options: { quietSec: 0, retryMin: 10 } });
-  request('pr88-pre', { toAgent: 'claude', commitSha: preSha, goal: 'Review PR #88', createdAt: new Date(Date.now() - 1000).toISOString() });
+  request('pr88-pre', { toAgent: 'claude', commitSha: preSha, goal: 'Review PR #88', createdAt: new Date(Date.now() - 2000).toISOString() });
+  request('pr88-head', { toAgent: 'claude', commitSha: commits[0], goal: 'Review PR #88', createdAt: new Date(Date.now() - 1000).toISOString() });
   const [pre1] = await step({ session, tasks, listPrs: async () => [{ number: 88, headRefOid: commits[0] }] }, { cwd });
   assert.equal(pre1.reviews.find(r => r.sha === preSha).state, 'superseded');
   assert.equal(pre1.mail.includes('pr88-pre'), false);
@@ -1167,7 +1170,8 @@ test('regression: --review-only cap does not strand jobs across day rollover and
   // Regression: persisted supersession from PR #1 must NOT suppress a later request for the same SHA on PR #2.
   const crossPrSha = 'e'.repeat(40);
   put('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, maxPerDay: 5 } }], options: { quietSec: 0, retryMin: 10 } });
-  request('pr101-old', { toAgent: 'claude', commitSha: crossPrSha, goal: 'Review PR #101', createdAt: new Date(Date.now() - 500).toISOString() });
+  request('pr101-old', { toAgent: 'claude', commitSha: crossPrSha, goal: 'Review PR #101', createdAt: new Date(Date.now() - 600).toISOString() });
+  request('pr101-head', { toAgent: 'claude', commitSha: commits[0], goal: 'Review PR #101', createdAt: new Date(Date.now() - 550).toISOString() });
   const [sup101] = await step({ session, tasks, listPrs: async () => [{ number: 101, headRefOid: commits[0] }] }, { cwd });
   assert.equal(sup101.reviews.find(r => r.sha === crossPrSha).state, 'superseded');
   // Now request the exact same SHA on PR #102 (grouped handoffs have conflicting PR #101 and #102).
@@ -1178,6 +1182,7 @@ test('regression: --review-only cap does not strand jobs across day rollover and
   // Regression: sequential non-overlapping supersede updates persisted PR number/head, and plain follow-up keeps PR scoping.
   const seqSha = '9'.repeat(40);
   request('pr201-old', { toAgent: 'claude', commitSha: seqSha, goal: 'Review PR #201', createdAt: new Date(Date.now() - 400).toISOString() });
+  request('pr201-head', { toAgent: 'claude', commitSha: commits[0], goal: 'Review PR #201', createdAt: new Date(Date.now() - 350).toISOString() });
   await step({ session, tasks, listPrs: async () => [{ number: 201, headRefOid: commits[0] }] }, { cwd });
   const seqKey = createHash('sha256').update(JSON.stringify(['alice', 'claude', seqSha]).toLowerCase()).digest('hex');
   assert.equal(JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8')).superseded[seqKey].pr, 201);
@@ -1187,8 +1192,10 @@ test('regression: --review-only cap does not strand jobs across day rollover and
   assert.equal(plainSup.reviews.find(r => r.sha === seqSha).state, 'superseded', 'null PR follow-up must not revive superseded SHA');
   // Expire PR #201 handoffs and supersede same SHA on PR #202: saved entry MUST update to PR #202.
   rmSync(join(dir, 'handoffs/pr201-old.json'));
+  rmSync(join(dir, 'handoffs/pr201-head.json'));
   rmSync(join(dir, 'handoffs/plain-followup.json'));
   request('pr202-old', { toAgent: 'claude', commitSha: seqSha, goal: 'Review PR #202', createdAt: new Date(Date.now() - 100).toISOString() });
+  request('pr202-head', { toAgent: 'claude', commitSha: commits[1], goal: 'Review PR #202', createdAt: new Date(Date.now() - 80).toISOString() });
   await step({ session, tasks, listPrs: async () => [{ number: 202, headRefOid: commits[1] }] }, { cwd });
   const seqSaved = JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8')).superseded[seqKey];
   assert.equal(seqSaved.pr, 202);
@@ -1235,6 +1242,16 @@ test('regression: --review-only cap does not strand jobs across day rollover and
   const afterPrune = JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8')).superseded;
   assert.equal(afterPrune[deadKey], undefined, 'expired superseded entry must be pruned');
   assert.equal(afterPrune[seqKey]?.pr, 202, 'active superseded entry must be preserved');
+  // Regression: stale PR listing returning older commit A after a new request for commit B must NOT supersede B,
+  // including across a subsequent listPrs failure.
+  const staleListDir = fixture(t);
+  const { cwd: staleCwd, commits: staleCommits } = repository(staleListDir.dir, 2);
+  staleListDir.put('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, maxPerDay: 5 } }], options: { quietSec: 0, retryMin: 10 } });
+  staleListDir.request('pr500-newer', { toAgent: 'claude', commitSha: staleCommits[1], goal: 'Review PR #500', createdAt: new Date(Date.now() - 100).toISOString() });
+  const [staleListPass] = await staleListDir.step({ session: async () => ({ sha: staleCommits[1], verdict: 'approve', summary: 'ok' }), listPrs: async () => [{ number: 500, headRefOid: staleCommits[0] }] }, { cwd: staleCwd, 'dry-run': true });
+  assert.notEqual(staleListPass.reviews.find(r => r.sha === staleCommits[1])?.state, 'superseded', 'stale PR listing returning older commit A must never supersede newer B');
+  const [staleAfterErr] = await staleListDir.step({ session: async () => ({ sha: staleCommits[1], verdict: 'approve', summary: 'ok' }), listPrs: async () => { throw new Error('gh down'); } }, { cwd: staleCwd, 'dry-run': true });
+  assert.notEqual(staleAfterErr.reviews.find(r => r.sha === staleCommits[1])?.state, 'superseded');
   await Promise.all(tasks.values());
 });
 
