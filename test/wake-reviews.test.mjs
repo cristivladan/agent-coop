@@ -1127,6 +1127,14 @@ test('regression: --review-only cap does not strand jobs across day rollover and
   assert.equal(preClosed.mail.includes('pr88-pre'), false);
   const [preErr] = await step({ session, tasks, listPrs: async () => { throw new Error('gh timeout'); } }, { cwd });
   assert.equal(preErr.mail.includes('pr88-pre'), false);
+  // Pre-pool.since force-push revert A -> B -> A clears persisted supersession so subsequent lookup failure still delivers.
+  const [preRevert] = await step({ session, tasks, listPrs: async () => [{ number: 88, headRefOid: preSha }], send: async () => { throw new Error('retry later'); } }, { cwd });
+  assert.equal(preRevert.mail.includes('pr88-pre'), true);
+  const preLedger = JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8'));
+  const preKey = createHash('sha256').update(JSON.stringify(['alice', 'claude', preSha]).toLowerCase()).digest('hex');
+  assert.equal(preLedger.superseded?.[preKey], undefined, 'pre-pool supersession must be cleared on authoritative HEAD revert');
+  const [preAfterErr] = await step({ session, tasks, listPrs: async () => { throw new Error('gh down again'); } }, { cwd });
+  assert.equal(preAfterErr.mail.includes('pr88-pre'), true, 'restored pre-pool request must remain deliverable after subsequent listPrs failure');
 });
 
 test('regression: superseded state survives PR close and listPrs failure, failed primary send recovers on rollover, and suppressedMail is in heartbeat', async t => {

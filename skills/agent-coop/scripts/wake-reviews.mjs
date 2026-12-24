@@ -147,6 +147,11 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     const prePool = !pool || job.created <= Date.parse(pool.since);
     if (prePool && pool) {
       const jid = createHash('sha256').update(job.id).digest('hex');
+      if (job.isCurrentHead && persistedSuperseded?.[jid]) {
+        superseded.push({ jobId: jid, ids: job.handoffs.map(h => h.id), sha: job.sha, state: 'clear-superseded' });
+        handoffs.push(job.handoffs[0]);
+        continue;
+      }
       const saved = !job.isCurrentHead ? persistedSuperseded?.[jid] : null;
       const effective = job.superseded ?? saved ?? null;
       if (effective) {
@@ -323,6 +328,14 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
   const limitShas = [];
   const supersededJobs = [];
   for (const s of board.superseded ?? []) {
+    if (s.state === 'clear-superseded') {
+      if (!dry && s.jobId && state.superseded?.[s.jobId]) {
+        delete state.superseded[s.jobId];
+        if (Object.keys(state.superseded).length === 0) delete state.superseded;
+        changed = true;
+      }
+      continue;
+    }
     jobs.push(s);
     supersededJobs.push(s);
   }
