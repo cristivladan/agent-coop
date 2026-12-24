@@ -17,8 +17,8 @@ import { promisify } from 'node:util';
 import { claimWorker, loadWakeConfig, readJson, wakeHealth } from './wake-state.mjs';
 import { syncState } from './coop-sync.mjs';
 import { atomicWriteJson as write } from './coop.mjs';
-import { canDeliver, codexActivity, deliver } from './wake-adapters.mjs';
-import { deliveryKey, reviewKeys, scheduleReviews, splitReviews } from './wake-reviews.mjs';
+import { canDeliver, codexActivity, deliver, unreachableReason } from './wake-adapters.mjs';
+import { deliveryKey, recordLimitFallbackAccepted, reviewKeys, scheduleReviews, splitReviews } from './wake-reviews.mjs';
 
 export { canDeliver, deliver };
 
@@ -214,7 +214,13 @@ async function openPrs(config) {
   return JSON.parse(stdout).filter((p) => !(config.skipPrs ?? []).includes(p.number));
 }
 
-function splitForDelivery(dir, board, target, now, options) {
+function splitForDelivery(dir, board, target, now, options, openPrHeads, repo) {
+  let persistedSuperseded;
+  if (target.reviewPool) {
+    try {
+      persistedSuperseded = readJson(join(dir, 'wake', 'reviews', target.name + '.json'), {}).superseded;
+    } catch { /* Handled by scheduleReviews. */ }
+  }
   if (target.via !== 'codex' || target.architect) {
     const active = new Map(target.agents.map(a => [a, lastActive(board, [a])]));
     const consumed = h => {
@@ -222,7 +228,7 @@ function splitForDelivery(dir, board, target, now, options) {
       const created = Date.parse(h.createdAt);
       return (!target.reviewPool || created <= Date.parse(target.reviewPool.since)) && created <= active.get(h.toAgent);
     };
-    return splitReviews(board, target, now, options, { consumed });
+    return splitReviews(board, target, now, options, { consumed, openPrHeads, persistedSuperseded, repo });
   }
   const items = readJson(join(dir, 'wake', target.name + '.json'), {}).items ?? {};
   const acks = new Map(board.handoffs.filter(h => h.mode === 'ack').map(h => [h.id, h]));
@@ -233,7 +239,7 @@ function splitForDelivery(dir, board, target, now, options) {
     if (items[id]?.state === 'confirmed' || (reply?.fromAgent === h.toAgent && reply.toAgent === h.fromAgent
         && Date.parse(reply.createdAt) >= sentAt)) return sentAt;
   };
-  return splitReviews(board, target, now, options, { confirmedDispatch });
+  return splitReviews(board, target, now, options, { confirmedDispatch, openPrHeads, persistedSuperseded, repo });
 }
 
 // A queue acceptance is durable. Never enqueue it again to recover a missing receipt.
@@ -325,15 +331,29 @@ async function codexPass({ dir, path, target, board, options, now, config, dry, 
   return { ...result, action, attempted: true };
 }
 
-function reviewAttention(board, jobs) {
+function reviewAttention(board, jobs, reviewOnly = false) {
   const messages = [];
   const unknown = jobs.filter(j => j.state === 'unknown').map(j => j.sha.slice(0, 8));
   if (unknown.length) messages.push('Interrupted review needs manual inspection · ' + unknown.join(', '));
+  if (reviewOnly) {
+    const withheld = jobs.filter(j => !j.currentSha && ['failed', 'needs-review', 'diff-unavailable'].includes(j.state)).map(j => j.sha.slice(0, 8));
+    if (withheld.length) messages.push('Review needs attention (fallback withheld under --review-only) · ' + withheld.join(', '));
+  }
+  if (board.reviewLimit) {
+    messages.push(`Review daily cap reached (${board.reviewLimit.sent}/${board.reviewLimit.maxPerDay}) · ${board.reviewLimit.shas.join(', ')}`);
+  }
   if (board.selfReviews.size) messages.push('Self-review skipped, select an independent reviewer · ' + [...board.selfReviews].join(', '));
   return messages.join(' / ');
 }
 
-export async function pass(dir, flags, { workers, send = deliver, tasks, session } = {}) {
+function supersededNotice(jobs) {
+  const superseded = jobs
+    .filter(j => j.state === 'superseded' || (j.currentSha && ['failed', 'needs-review', 'diff-unavailable'].includes(j.state)))
+    .map(j => `${j.sha.slice(0, 8)}→${j.currentSha.slice(0, 8)}`);
+  return superseded.length ? 'Superseded stale review skipped · ' + superseded.join(', ') : '';
+}
+
+export async function pass(dir, flags, { workers, send = deliver, tasks, session, listPrs = openPrs } = {}) {
   const syncOpts = flags.sync ? {
     stateDir: dir,
     cwd: flags.cwd ? resolve(flags.cwd) : process.cwd(),
@@ -371,7 +391,12 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
     }
     const snapshot = wakeSnapshot(dir);
     let prs = [];
-    if (!architectConflict && targets.some((t) => t.architect)) try { prs = await openPrs(config); } catch { /* Board only. */ }
+    if (config.repo && targets.some((t) => (!architectConflict && t.architect) || t.reviewPool)) {
+      try { prs = await listPrs(config); } catch { /* Board only. */ }
+    }
+    const openPrHeads = new Map(prs
+      .filter((p) => Number.isInteger(p?.number) && /^[a-f0-9]{40}$/i.test(p?.headRefOid ?? ''))
+      .map((p) => [p.number, p.headRefOid.toLowerCase()]));
     const report = [];
     const finalHeartbeats = [];
     for (const target of targets) {
@@ -379,14 +404,32 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
       const now = Date.now();
       const receipts = target.via === 'codex' && !target.architect;
       const memory = receipts ? null : readJson(path, null);
+      // Flush any limit-fallback acceptances recovered from memory after a prior review-ledger write failure.
+      if (!dry && memory?.pendingLimitAccepted?.length) {
+        try {
+          recordLimitFallbackAccepted(dir, target.name, memory.pendingLimitAccepted, now);
+          delete memory.pendingLimitAccepted;
+          write(path, memory);
+        } catch { /* Keep pendingLimitAccepted in memory and pass it to scheduleReviews below. */ }
+      }
+      const confirmedLimitIds = memory?.pendingLimitAccepted?.length ? new Set(memory.pendingLimitAccepted) : null;
       const routing = snapshot.reviewError ? { ...target, reviewPool: undefined } : target;
-      const board = splitForDelivery(dir, snapshot, routing, now, options);
+      const board = splitForDelivery(dir, snapshot, routing, now, options, openPrHeads, config.repo);
       const reviews = routing.reviewPool && !(architectConflict && target.architect)
         ? scheduleReviews({ dir, cwd: resolve(flags.cwd ?? process.cwd()), target, board,
-          config, options, now, dry, tasks, session }) : [];
+          config, options, now, dry, tasks, session,
+          reviewOnly: Boolean(flags['review-only']), primaryReachable: canDeliver(target), confirmedLimitIds }) : [];
       let row, attempted = false;
       if (architectConflict && target.architect) {
         row = { action: 'needs_human', why: 'multiple targets claim architect; human must decide', mail: [], prs: [] };
+      } else if (flags['review-only']) {
+        const suppressed = pending(board, target.agents, now, options).length;
+        row = {
+          action: board.reviewLimit ? 'limit' : 'review-only',
+          ...(suppressed ? { suppressedMail: suppressed } : {}),
+          mail: [],
+          prs: [],
+        };
       } else if (receipts) {
         const delivery = await codexPass({ dir, path, target, board, options, now, config, dry, send });
         attempted = delivery.attempted;
@@ -395,30 +438,62 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
         const result = decide({ target, board, prs, global: json(join(home, 'global.json'), null), memory, now, options,
           busyAt: target.via === 'codex' ? codexActivity(target.thread) : 0 });
         let action = result.action;
-        if (action === 'send' && !canDeliver(target)) action = 'unreachable';
+        let why = result.why;
+        if (action === 'send' && !canDeliver(target)) {
+          action = 'unreachable';
+          why = unreachableReason(target);
+        }
         if (action === 'send' && !dry) {
           attempted = true;
+          const accepted = reviews
+            .filter(r => r.state === 'limit' && r.fallback === 'primary' && r.limitFallbackId
+              && r.ids?.some(id => (result.mail ?? []).some(m => m.id === id)))
+            .map(r => r.limitFallbackId);
+          let sentOk = false;
           try {
             const outcome = await send(target, message(target, result), config);
+            // Persist pendingLimitAccepted (including any previously unflushed markers) in the very first memory write
+            // after send() resolves so a crash between writes never loses the recovery marker.
+            sentOk = true;
+            const carry = [...new Set([...(memory?.pendingLimitAccepted ?? []), ...(result.memory.pendingLimitAccepted ?? []), ...accepted])];
+            if (carry.length) result.memory.pendingLimitAccepted = carry;
             write(path, result.memory);
             if (outcome?.resume === 'failed') action = 'resume_failed';
           } catch { action = 'failed'; }
+          if (sentOk && accepted.length) {
+            try {
+              recordLimitFallbackAccepted(dir, target.name, accepted, now);
+              const acceptedSet = new Set(accepted);
+              const remaining = (result.memory.pendingLimitAccepted ?? []).filter(id => !acceptedSet.has(id));
+              if (remaining.length) result.memory.pendingLimitAccepted = remaining;
+              else delete result.memory.pendingLimitAccepted;
+              write(path, result.memory);
+            } catch {
+              board.reviewError ??= 'Review state update failed for ' + target.name;
+            }
+          }
         }
-        row = { action, ...(result.why ? { why: result.why } : {}), mail: (result.mail ?? []).map(m => m.id), prs: (result.untested ?? []).map(p => p.number) };
+        row = { action, ...(why ? { why } : {}), mail: (result.mail ?? []).map(m => m.id), prs: (result.untested ?? []).map(p => p.number) };
       }
       if (reviews.length) row.reviews = reviews;
       if (board.reviewError) row.reviewError = board.reviewError;
-      const attention = reviewAttention(board, reviews);
+      const attention = [reviewAttention(board, reviews, Boolean(flags['review-only'])), supersededNotice(reviews)].filter(Boolean).join(' / ');
       if (attention) row.reviewAttention = attention;
       const reported = { target: target.name, ...row, ...(dry ? wakeHealth(dir, target.name, now) : {}) };
       report.push(reported);
       if (!dry) {
         const heartbeat = () => {
-          const warning = reviewAttention(board, reviews);
+          const critical = reviewAttention(board, reviews, Boolean(flags['review-only']));
+          const skipped = supersededNotice(reviews);
+          const warning = [critical, skipped].filter(Boolean).join(' / ');
           if (warning) reported.reviewAttention = warning;
-          const summary = row.reviewError ?? (warning
-            || reviews.map(r => r.sha.slice(0, 8) + ' ' + r.state).join(', '));
+          const activeReviews = reviews.filter(r => r.state !== 'superseded');
+          const statusPart = activeReviews.map(r => r.sha.slice(0, 8) + ' ' + r.state).join(', ');
+          // Keep active running/reviewed states visible even when a stale superseded SHA is present.
+          const summary = row.reviewError ?? ([critical || statusPart, skipped].filter(Boolean).join(' / '));
           write(join(home, target.name + '.service.json'), { at: Date.now(), pid: process.pid, intervalSec, action: row.action,
+            ...(row.why ? { why: row.why } : {}),
+            ...(row.suppressedMail ? { suppressedMail: row.suppressedMail } : {}),
             ...(summary ? { reviews: 'Reviews · ' + summary.slice(0, 240) } : {}) });
         };
         heartbeat();

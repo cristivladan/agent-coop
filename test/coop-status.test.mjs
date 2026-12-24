@@ -279,3 +279,60 @@ test('startupNotice informs users and ensureAntigravityStatusThread is idempoten
   assert.deepEqual(await ensureAntigravityStatusThread('http://127.0.0.1:4317/', { env, fetchImpl: fakeFetch }), { status: 'created', id: 'c2' });
   assert.equal(calls.filter(([m]) => m === 'CreateConversation').length, 1);
 });
+
+test('wakeHealth surfaces unreachable reason and hides review-only as a normal state while keeping review details', async () => {
+  const { wakeHealth } = await import('../skills/agent-coop/scripts/wake-state.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'coop-health-'));
+  try {
+    mkdirSync(join(dir, 'wake'), { recursive: true });
+    writeFileSync(join(dir, 'wake', 'ag.service.json'), JSON.stringify({
+      at: Date.now(),
+      pid: process.pid,
+      intervalSec: 30,
+      action: 'unreachable',
+      why: 'no ANTIGRAVITY_LS_ADDRESS (start inside Antigravity or use --review-only)',
+      reviews: 'Reviews · Review daily cap reached (40/40) · e21a703a',
+    }));
+    const h = wakeHealth(dir, 'ag', Date.now());
+    assert.match(h.delivery, /unreachable \(no ANTIGRAVITY_LS_ADDRESS/);
+    assert.match(h.delivery, /Review daily cap reached \(40\/40\)/);
+
+    writeFileSync(join(dir, 'wake', 'ag.service.json'), JSON.stringify({
+      at: Date.now(),
+      pid: process.pid,
+      intervalSec: 30,
+      action: 'review-only',
+      reviews: 'Reviews · e21a703a running',
+    }));
+    const ro = wakeHealth(dir, 'ag', Date.now());
+    assert.doesNotMatch(ro.delivery, /review-only/);
+    assert.match(ro.delivery, /e21a703a running/);
+
+    writeFileSync(join(dir, 'wake', 'ag.service.json'), JSON.stringify({
+      at: Date.now(),
+      pid: process.pid,
+      intervalSec: 30,
+      action: 'review-only',
+      suppressedMail: 3,
+      reviews: 'Reviews · e21a703a running',
+    }));
+    const roHeld = wakeHealth(dir, 'ag', Date.now());
+    assert.match(roHeld.delivery, /review-only · 3 held/);
+    assert.match(roHeld.delivery, /e21a703a running/);
+
+    // Regression: when --review-only hits the daily cap (action: 'limit'), held mail must still appear.
+    writeFileSync(join(dir, 'wake', 'ag.service.json'), JSON.stringify({
+      at: Date.now(),
+      pid: process.pid,
+      intervalSec: 30,
+      action: 'limit',
+      suppressedMail: 2,
+      reviews: 'Reviews · Review daily cap reached (1/1) · e21a703a',
+    }));
+    const roLimit = wakeHealth(dir, 'ag', Date.now());
+    assert.match(roLimit.delivery, /review-only · 2 held/);
+    assert.match(roLimit.delivery, /Review daily cap reached \(1\/1\)/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
