@@ -203,7 +203,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
       const jid = createHash('sha256').update(job.id).digest('hex');
       const savedEntry = persistedSuperseded?.[jid];
       const matchesPr = job.pr != null && savedEntry?.pr === job.pr;
-      const newerThanSaved = Number.isFinite(savedEntry?.supersededByAt) && job.latestExplicitPrCreated > savedEntry.supersededByAt;
+      const newerThanSaved = Number.isFinite(savedEntry?.supersededByAt) && job.latestExplicitPrCreated >= savedEntry.supersededByAt;
       if (!job.superseded && (job.isCurrentHead || newerThanSaved) && matchesPr) {
         superseded.push({ jobId: jid, ids: job.handoffs.map(h => h.id), sha: job.sha, state: 'clear-superseded' });
         handoffs.push(job.handoffs[0]);
@@ -436,7 +436,7 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     jobs.push(row);
     const savedSuperseded = state.superseded?.[id];
     const matchesSavedPr = job.pr != null && savedSuperseded?.pr === job.pr;
-    const newerThanSaved = Number.isFinite(savedSuperseded?.supersededByAt) && (job.latestExplicitPrCreated ?? 0) > savedSuperseded.supersededByAt;
+    const newerThanSaved = Number.isFinite(savedSuperseded?.supersededByAt) && (job.latestExplicitPrCreated ?? 0) >= savedSuperseded.supersededByAt;
     let knownSuperseded = job.superseded ?? (matchesSavedPr && !newerThanSaved ? savedSuperseded : null);
     if (job.superseded) {
       // Newly established supersession takes precedence over clearing a saved record (e.g. A -> B -> A -> C).

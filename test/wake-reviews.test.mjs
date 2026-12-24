@@ -1423,6 +1423,36 @@ test('regression: newly established supersession A -> B -> A -> C takes preceden
   assert.equal(fp.reviews.find(r => r.sha === fa)?.state, 'superseded', 'first-pass supersession must ignore plain follow-up timestamp just like persisted supersession');
   assert.equal(fp.reviews.find(r => r.sha === fb)?.state, 'reviewed');
   assert.equal(launches3, 1);
+
+  // 4) Equal-timestamp consistency: A is superseded by B (ts = tEq), then explicit A arrives with ts = tEq, then listPrs fails.
+  const tEq = base - 1500;
+  for (const mode of ['pooled', 'pre-pool']) {
+    const { dir: de, put: pute, request: reqe, step: stepe } = fixture(t);
+    const { cwd: cwde, commits: ce } = repository(de, 2);
+    const [ea, eb] = ce;
+    const eqSince = mode === 'pooled' ? new Date(base - 10_000).toISOString() : new Date(base + 1000).toISOString();
+    pute('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, since: eqSince, maxPerDay: 5 } }], options: { quietSec: 0, retryMin: 10 } });
+    reqe('pr91-a1', { toAgent: 'claude', commitSha: ea, goal: 'Review PR #91', createdAt: new Date(tEq - 2000).toISOString() });
+    reqe('pr91-b', { toAgent: 'claude', commitSha: eb, goal: 'Review PR #91', createdAt: new Date(tEq).toISOString() });
+    const sentE = [];
+    const sendE = async (_, msg) => { sentE.push(typeof msg === 'string' ? msg : JSON.stringify(msg)); };
+    const tasksE = new Map();
+    const sessE = async (_, __, prompt) => {
+      const match = prompt.match(/"sha":"([a-f0-9]{40})"/);
+      return { sha: match ? match[1] : eb, verdict: 'approve', summary: 'ok' };
+    };
+    await stepe({ session: sessE, tasks: tasksE, send: sendE, listPrs: async () => [{ number: 91, headRefOid: eb }] }, { cwd: cwde });
+    await Promise.all(tasksE.values());
+    reqe('pr91-a2', { toAgent: 'claude', commitSha: ea, goal: 'Review PR #91', createdAt: new Date(tEq).toISOString() });
+    const [afterEq] = await stepe({ session: sessE, tasks: tasksE, send: sendE, listPrs: async () => { throw new Error('gh down'); } }, { cwd: cwde });
+    await Promise.all(tasksE.values());
+    if (mode === 'pooled') {
+      assert.notEqual(afterEq.reviews.find(r => r.sha === ea)?.state, 'superseded', 'pooled equal-timestamp explicit A must clear saved supersession');
+    } else {
+      const ledE = JSON.parse(readFileSync(join(de, 'wake/reviews/claude-pool.json'), 'utf8'));
+      assert.equal(Object.keys(ledE.superseded ?? {}).length, 0, 'pre-pool equal-timestamp explicit A must clear saved supersession');
+    }
+  }
 });
 
 test('regression: extractPrNumber catches PR1152 and PRs 1151 and 1152, and cross-author request cannot supersede another author', async t => {
