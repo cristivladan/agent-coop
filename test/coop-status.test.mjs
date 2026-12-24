@@ -319,6 +319,19 @@ test('wakeHealth surfaces unreachable reason and hides review-only as a normal s
     const roHeld = wakeHealth(dir, 'ag', Date.now());
     assert.match(roHeld.delivery, /review-only · 3 held/);
     assert.match(roHeld.delivery, /e21a703a running/);
+
+    // Regression: when --review-only hits the daily cap (action: 'limit'), held mail must still appear.
+    writeFileSync(join(dir, 'wake', 'ag.service.json'), JSON.stringify({
+      at: Date.now(),
+      pid: process.pid,
+      intervalSec: 30,
+      action: 'limit',
+      suppressedMail: 2,
+      reviews: 'Reviews · Review daily cap reached (1/1) · e21a703a',
+    }));
+    const roLimit = wakeHealth(dir, 'ag', Date.now());
+    assert.match(roLimit.delivery, /review-only · 2 held/);
+    assert.match(roLimit.delivery, /Review daily cap reached \(1\/1\)/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

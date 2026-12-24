@@ -117,7 +117,7 @@ export function wakeHealth(dir, name, now) {
     const states = pending.slice(0, 4).map(i => (i.state === 'resume_failed' ? 'queued · ' : '') + i.state + ' · ' + i.id);
     if (pending.length > 4) states.push('+' + (pending.length - 4));
     if (running && beat.reviews) states.push(beat.reviews);
-    if (running && beat.action === 'review-only' && Number.isInteger(beat.suppressedMail) && beat.suppressedMail > 0) {
+    if (running && Number.isInteger(beat.suppressedMail) && beat.suppressedMail > 0) {
       states.unshift(`review-only · ${beat.suppressedMail} held`);
     }
     if (beat?.action && !['none', 'queued', 'waiting', 'send', 'review-only'].includes(beat.action)

@@ -1160,6 +1160,25 @@ test('regression: --review-only cap does not strand jobs across day rollover and
   request('pr102-head', { toAgent: 'claude', commitSha: crossPrSha, goal: 'Review PR #102', createdAt: new Date(Date.now() - 200).toISOString() });
   const [cross102] = await step({ session, tasks, listPrs: async () => [{ number: 102, headRefOid: crossPrSha }] }, { cwd, 'dry-run': true });
   assert.notEqual(cross102.reviews.find(r => r.sha === crossPrSha)?.state, 'superseded', 'PR #101 supersession must not suppress PR #102 request for same SHA');
+
+  // Regression: sequential non-overlapping supersede updates persisted PR number/head, and plain follow-up keeps PR scoping.
+  const seqSha = '9'.repeat(40);
+  request('pr201-old', { toAgent: 'claude', commitSha: seqSha, goal: 'Review PR #201', createdAt: new Date(Date.now() - 400).toISOString() });
+  await step({ session, tasks, listPrs: async () => [{ number: 201, headRefOid: commits[0] }] }, { cwd });
+  const seqKey = createHash('sha256').update(JSON.stringify(['alice', 'claude', seqSha]).toLowerCase()).digest('hex');
+  assert.equal(JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8')).superseded[seqKey].pr, 201);
+  // Plain follow-up without PR number must NOT break PR #201 supersession.
+  request('plain-followup', { toAgent: 'claude', commitSha: seqSha, goal: 'please look again', createdAt: new Date(Date.now() - 300).toISOString() });
+  const [plainSup] = await step({ session, tasks, listPrs: async () => [{ number: 201, headRefOid: commits[0] }] }, { cwd });
+  assert.equal(plainSup.reviews.find(r => r.sha === seqSha).state, 'superseded', 'null PR follow-up must not revive superseded SHA');
+  // Expire PR #201 handoffs and supersede same SHA on PR #202: saved entry MUST update to PR #202.
+  rmSync(join(dir, 'handoffs/pr201-old.json'));
+  rmSync(join(dir, 'handoffs/plain-followup.json'));
+  request('pr202-old', { toAgent: 'claude', commitSha: seqSha, goal: 'Review PR #202', createdAt: new Date(Date.now() - 100).toISOString() });
+  await step({ session, tasks, listPrs: async () => [{ number: 202, headRefOid: commits[1] }] }, { cwd });
+  const seqSaved = JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8')).superseded[seqKey];
+  assert.equal(seqSaved.pr, 202);
+  assert.equal(seqSaved.currentSha, commits[1]);
   await Promise.all(tasks.values());
 });
 

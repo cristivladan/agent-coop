@@ -131,7 +131,8 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     if (!job.handoffs.length) continue;
     job.created = Date.parse(job.handoffs[0].createdAt);
     if (pool) {
-      const prNumbers = new Set(job.handoffs.map(reliablePrNumber));
+      // Filter out null so a plain follow-up ("please look again") for the same PR does not break PR scoping.
+      const prNumbers = new Set(job.handoffs.map(reliablePrNumber).filter(n => n != null));
       const [pr] = prNumbers;
       if (prNumbers.size === 1 && pr) {
         job.pr = pr;
@@ -309,14 +310,22 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
   const requested = new Set(board.requests.map(jobId));
   let running = 0;
   let changed = false;
+  const cutoff = now - options.maxAgeHours * 3600000;
   for (const [id, item] of Object.entries(state.items)) {
     if (item.state === 'running') {
       if (dry || tasks.has(file + ':' + id)) running++;
       else { item.state = 'unknown'; changed = true; }
-    } else if (!requested.has(id) && item.at < now - options.maxAgeHours * 3600000) {
+    } else if (!requested.has(id) && item.at < cutoff) {
       delete state.items[id];
       changed = true;
     }
+  }
+  for (const mapName of ['limitFallbackAt', 'limitFallbackAccepted']) {
+    if (!state[mapName]) continue;
+    for (const [id, at] of Object.entries(state[mapName])) {
+      if (!requested.has(id) && at < cutoff) { delete state[mapName][id]; changed = true; }
+    }
+    if (Object.keys(state[mapName]).length === 0) delete state[mapName];
   }
   const maxPerDay = target.reviewPool.maxPerDay ?? options.maxPerDay;
   const pushFallback = (job, at, row) => {
@@ -347,7 +356,8 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
   const persistSuperseded = (id, info) => {
     if (dry) return;
     state.superseded ??= {};
-    if (!state.superseded[id]) {
+    const prev = state.superseded[id];
+    if (!prev || prev.pr !== info.pr || prev.currentSha !== info.currentSha) {
       mkdirSync(home, { recursive: true });
       state.superseded[id] = info;
       changed = true;
