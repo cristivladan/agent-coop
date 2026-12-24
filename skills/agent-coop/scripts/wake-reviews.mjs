@@ -149,11 +149,17 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     job.handoffs = job.handoffs.filter(h => Date.parse(h.createdAt) >= through);
     if (!job.handoffs.length) continue;
     job.created = Date.parse(job.handoffs[0].createdAt);
+    const jid = pool ? createHash('sha256').update(job.id).digest('hex') : null;
+    const savedEntry = jid ? persistedSuperseded?.[jid] : null;
+    const validSaved = Number.isInteger(savedEntry?.pr) && savedEntry.pr > 0
+      && typeof savedEntry?.currentSha === 'string' && fullSha.test(savedEntry.currentSha);
     if (pool) {
       // Superseding requires at least one handoff with an explicit/ID PR number (so incidental mentions like
       // 'Fix regression from PR #1151' never trigger supersession alone). Plain follow-ups with no PR ref and
       // text-only refs matching that exact PR remain compatible; any conflicting/multi-PR ref disables supersession.
-      const groupHasExplicitPr = job.handoffs.some(h =>
+      // Include validSaved so bare-hash refs (e.g. 'Review #204') after the original PR-prefixed handoff expired
+      // are parsed and prevent reusing an unrelated PR's persisted supersession.
+      const groupHasExplicitPr = validSaved || job.handoffs.some(h =>
         (Number.isInteger(h?.prNumber) && h.prNumber > 0)
         || /^(?:pr|auto-review-[a-z-]+-?)(\d+)(?:\b|-)/i.test(String(h?.id ?? '')));
       const infos = job.handoffs.map(h => handoffPrInfo(h, groupHasExplicitPr, repo));
@@ -203,10 +209,6 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     }
     job.latestCreated ??= Math.max(...job.handoffs.map(h => Date.parse(h.createdAt) || 0));
     job.latestExplicitPrCreated ??= 0;
-    const jid = pool ? createHash('sha256').update(job.id).digest('hex') : null;
-    const savedEntry = jid ? persistedSuperseded?.[jid] : null;
-    const validSaved = Number.isInteger(savedEntry?.pr) && savedEntry.pr > 0
-      && typeof savedEntry?.currentSha === 'string' && fullSha.test(savedEntry.currentSha);
     const matchesSaved = !job.hasPrConflict && validSaved
       && (job.pr != null ? savedEntry.pr === job.pr : (!job.mentionedPrs?.size || (job.mentionedPrs.size === 1 && job.mentionedPrs.has(savedEntry.pr))));
     if (matchesSaved && openPrHeads?.get(savedEntry.pr) === job.sha) {

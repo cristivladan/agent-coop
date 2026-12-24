@@ -1636,6 +1636,35 @@ test('regression: persisted supersession holds when original PR-prefixed handoff
     }
   }
 
+  // 1b) After original PR #202 handoff expires, an unprefixed 'Review #204' for the same SHA must NOT be suppressed by saved PR #202.
+  for (const mode of ['pooled', 'pre-pool']) {
+    const { dir: d3, put: put3, request: req3, step: step3 } = fixture(t);
+    const { cwd: cwd3, commits: c3 } = repository(d3, 2);
+    const [sOld, sHead] = c3;
+    const base3 = Date.now();
+    const since3 = mode === 'pooled' ? new Date(base3 - 10_000).toISOString() : new Date(base3 + 1000).toISOString();
+    put3('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, since: since3, maxPerDay: 5 } }], options: { quietSec: 0, retryMin: 10 } });
+    req3('pr202-old', { fromAgent: 'antigravity', toAgent: 'claude', commitSha: sOld, goal: 'Review PR #202', createdAt: new Date(base3 - 4000).toISOString() });
+    req3('pr202-head', { fromAgent: 'antigravity', toAgent: 'claude', commitSha: sHead, goal: 'Review PR #202', createdAt: new Date(base3 - 3000).toISOString() });
+    const tasks3 = new Map();
+    const sent3 = [];
+    const sess3 = async (_, __, prompt) => {
+      const m = prompt.match(/"sha":"([a-f0-9]{40})"/);
+      return { sha: m ? m[1] : sHead, verdict: 'approve', summary: 'ok' };
+    };
+    await step3({ session: sess3, tasks: tasks3, send: async (_, m) => { sent3.push(m); }, listPrs: async () => [{ number: 202, headRefOid: sHead }] }, { cwd: cwd3 });
+    await Promise.all(tasks3.values());
+    rmSync(join(d3, 'handoffs/pr202-old.json'));
+    req3('unprefixed-other', { fromAgent: 'antigravity', toAgent: 'claude', commitSha: sOld, goal: 'Review #204', createdAt: new Date(base3 - 1000).toISOString() });
+    const [after204] = await step3({ session: sess3, tasks: tasks3, send: async (_, m) => { sent3.push(m); }, listPrs: async () => [{ number: 204, headRefOid: sOld }] }, { cwd: cwd3 });
+    await Promise.all(tasks3.values());
+    if (mode === 'pooled') {
+      assert.notEqual(after204.reviews?.find(r => r.sha === sOld)?.state, 'superseded', 'pooled bare-hash #204 must not be suppressed by expired PR #202');
+    } else {
+      assert.ok(after204.mail.includes('unprefixed-other') || sent3.some(m => JSON.stringify(m).includes('unprefixed-other')), 'pre-pool bare-hash #204 must still be delivered');
+    }
+  }
+
   // 2) Failed review under --review-only must surface in reviewAttention.
   const { dir: d2, put: put2, request: req2, step: step2 } = fixture(t);
   const { cwd: cwd2, commits: c2 } = repository(d2, 1);
