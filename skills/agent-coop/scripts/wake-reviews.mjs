@@ -73,6 +73,10 @@ function handoffPrInfo(h, groupHasExplicitPr = false, repo = null) {
     for (const [, urlRepo] of text.matchAll(/github\.com\/([^/\s]+\/[^/\s]+)\/pull\/\d+\b/gi)) {
       if (urlRepo.toLowerCase() !== expectedRepo) return { kind: 'conflict' };
     }
+    // Catch repository-qualified shorthand such as `other/repo#12` (ignoring URLs/paths already matched).
+    for (const [, shortRepo] of text.matchAll(/(?<![\w/.-])([a-z0-9_.-]+\/[a-z0-9_.-]+)#\d+\b/gi)) {
+      if (shortRepo.toLowerCase() !== expectedRepo) return { kind: 'conflict' };
+    }
   }
   const explicitPr = Number.isInteger(h?.prNumber) && h.prNumber > 0 ? h.prNumber : null;
   const idMatch = String(h?.id ?? '').match(/^(?:pr|auto-review-[a-z-]+-?)(\d+)(?:\b|-)/i);

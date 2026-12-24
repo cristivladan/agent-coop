@@ -439,31 +439,32 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
         }
         if (action === 'send' && !dry) {
           attempted = true;
+          const accepted = reviews
+            .filter(r => r.state === 'limit' && r.fallback === 'primary' && r.limitFallbackId
+              && r.ids?.some(id => (result.mail ?? []).some(m => m.id === id)))
+            .map(r => r.limitFallbackId);
           let sentOk = false;
           try {
             const outcome = await send(target, message(target, result), config);
-            // Mark delivery accepted immediately after send() resolves so a ledger/memory write error
-            // never causes a duplicate pool review after day rollover.
+            // Persist pendingLimitAccepted in the very first memory write after send() resolves so a crash
+            // between the memory write and the review-ledger write never loses the recovery marker.
             sentOk = true;
+            if (accepted.length) {
+              result.memory.pendingLimitAccepted = [...new Set([...(result.memory.pendingLimitAccepted ?? []), ...accepted])];
+            }
             write(path, result.memory);
             if (outcome?.resume === 'failed') action = 'resume_failed';
           } catch { action = 'failed'; }
-          if (sentOk) {
-            const accepted = reviews
-              .filter(r => r.state === 'limit' && r.fallback === 'primary' && r.limitFallbackId
-                && r.ids?.some(id => (result.mail ?? []).some(m => m.id === id)))
-              .map(r => r.limitFallbackId);
-            if (accepted.length) {
-              try { recordLimitFallbackAccepted(dir, target.name, accepted, now); }
-              catch {
-                board.reviewError ??= 'Review state update failed for ' + target.name;
-                // Persist recovery marker in target memory so a subsequent rollover/cap raise never re-runs the review.
-                try {
-                  const merged = [...new Set([...(result.memory.pendingLimitAccepted ?? []), ...accepted])];
-                  result.memory.pendingLimitAccepted = merged;
-                  write(path, result.memory);
-                } catch { /* Review error already surfaced; nothing else durable available. */ }
-              }
+          if (sentOk && accepted.length) {
+            try {
+              recordLimitFallbackAccepted(dir, target.name, accepted, now);
+              const acceptedSet = new Set(accepted);
+              const remaining = (result.memory.pendingLimitAccepted ?? []).filter(id => !acceptedSet.has(id));
+              if (remaining.length) result.memory.pendingLimitAccepted = remaining;
+              else delete result.memory.pendingLimitAccepted;
+              write(path, result.memory);
+            } catch {
+              board.reviewError ??= 'Review state update failed for ' + target.name;
             }
           }
         }
