@@ -163,7 +163,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
             const latestJobCreated = Math.max(...job.handoffs.map(h => Date.parse(h.createdAt) || 0));
             const newerHeadTimes = board.handoffs
               .filter(h => {
-                if (!reviewable(h) || !target.agents.includes(h.toAgent)) return false;
+                if (!reviewable(h) || !job.handoffs.some(orig => orig.toAgent === h.toAgent)) return false;
                 if (h.commitSha.toLowerCase() !== currentSha) return false;
                 if (!(Date.parse(h.createdAt) > latestJobCreated)) return false;
                 const hi = handoffPrInfo(h, false, repo);
@@ -182,12 +182,18 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
       }
     }
     job.latestCreated ??= Math.max(...job.handoffs.map(h => Date.parse(h.createdAt) || 0));
+    job.latestExplicitPrCreated = Math.max(0, ...job.handoffs
+      .filter(h => {
+        const hi = handoffPrInfo(h, false, repo);
+        return hi.kind === 'pr' && hi.pr === job.pr;
+      })
+      .map(h => Date.parse(h.createdAt) || 0));
     const prePool = !pool || job.created <= Date.parse(pool.since);
     if (prePool && pool) {
       const jid = createHash('sha256').update(job.id).digest('hex');
       const savedEntry = persistedSuperseded?.[jid];
       const matchesPr = job.pr != null && savedEntry?.pr === job.pr;
-      const newerThanSaved = Number.isFinite(savedEntry?.supersededByAt) && job.latestCreated > savedEntry.supersededByAt;
+      const newerThanSaved = Number.isFinite(savedEntry?.supersededByAt) && job.latestExplicitPrCreated > savedEntry.supersededByAt;
       if ((job.isCurrentHead || newerThanSaved) && matchesPr) {
         superseded.push({ jobId: jid, ids: job.handoffs.map(h => h.id), sha: job.sha, state: 'clear-superseded' });
         handoffs.push(job.handoffs[0]);
@@ -420,7 +426,7 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     jobs.push(row);
     const savedSuperseded = state.superseded?.[id];
     const matchesSavedPr = job.pr != null && savedSuperseded?.pr === job.pr;
-    const newerThanSaved = Number.isFinite(savedSuperseded?.supersededByAt) && (job.latestCreated ?? 0) > savedSuperseded.supersededByAt;
+    const newerThanSaved = Number.isFinite(savedSuperseded?.supersededByAt) && (job.latestExplicitPrCreated ?? 0) > savedSuperseded.supersededByAt;
     let knownSuperseded = job.superseded ?? (matchesSavedPr && !newerThanSaved ? savedSuperseded : null);
     if ((job.isCurrentHead || newerThanSaved) && matchesSavedPr) {
       // Clear stale supersession when an authoritative PR lookup shows this SHA is HEAD again

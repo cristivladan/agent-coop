@@ -1267,6 +1267,15 @@ test('regression: --review-only cap does not strand jobs across day rollover and
   babDir.request('pr600-b2', { toAgent: 'claude', commitSha: babCommits[1], goal: 'Review PR #600', createdAt: new Date(bt0 - 100).toISOString() });
   const [babRes] = await babDir.step({ session: async () => ({ sha: babCommits[1], verdict: 'approve', summary: 'ok' }), listPrs: async () => [{ number: 600, headRefOid: babCommits[0] }] }, { cwd: babCwd, 'dry-run': true });
   assert.notEqual(babRes.reviews.find(r => r.sha === babCommits[1])?.state, 'superseded', 'B->A->B must compare against latest B request');
+  // Multi-agent target: a newer HEAD request addressed to a different alias must NOT corroborate superseding the original alias.
+  const multiDir = fixture(t);
+  const { cwd: multiCwd, commits: multiCommits } = repository(multiDir.dir, 2);
+  multiDir.put('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude', 'claude-alt'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, maxPerDay: 5 } }], options: { quietSec: 0, retryMin: 10 } });
+  const mt0 = Date.now();
+  multiDir.request('pr700-old', { toAgent: 'claude', commitSha: multiCommits[0], goal: 'Review PR #700', createdAt: new Date(mt0 - 200).toISOString() });
+  multiDir.request('pr700-other-alias', { toAgent: 'claude-alt', commitSha: multiCommits[1], goal: 'Review PR #700', createdAt: new Date(mt0 - 100).toISOString() });
+  const [multiRes] = await multiDir.step({ session: async () => ({ sha: multiCommits[0], verdict: 'approve', summary: 'ok' }), listPrs: async () => [{ number: 700, headRefOid: multiCommits[1] }] }, { cwd: multiCwd, 'dry-run': true });
+  assert.notEqual(multiRes.reviews.find(r => r.sha === multiCommits[0])?.state, 'superseded', 'request to a different reviewer alias must not supersede original alias');
   const [staleAfterErr] = await staleListDir.step({ session: async () => ({ sha: staleCommits[1], verdict: 'approve', summary: 'ok' }), listPrs: async () => { throw new Error('gh down'); } }, { cwd: staleCwd, 'dry-run': true });
   assert.notEqual(staleAfterErr.reviews.find(r => r.sha === staleCommits[1])?.state, 'superseded');
   await Promise.all(tasks.values());
@@ -1322,6 +1331,11 @@ test('regression: superseded state survives PR close and listPrs failure, failed
   assert.equal(recovered.reviews.find(r => r.sha === capSha).state, 'reviewed');
   assert.equal(launches, 2);
 
+  // A plain follow-up WITHOUT explicit PR identity arriving AFTER supersession while listPrs fails must NOT revive stale A.
+  request('plain-followup-after', { toAgent: 'claude', commitSha: staleSha, goal: 'please look again', createdAt: new Date(t0 + 2000).toISOString() });
+  const [afterPlainErr] = await step({ session, tasks, listPrs: async () => { throw new Error('gh still down'); } }, { cwd });
+  assert.equal(afterPlainErr.reviews.find(r => r.sha === staleSha)?.state, 'superseded', 'plain follow-up without explicit PR identity must not clear saved supersession');
+  rmSync(join(dir, 'handoffs/plain-followup-after.json'));
   // After A -> B -> A revert with a fresh explicit request for A, even a failing listPrs MUST clear saved supersession.
   request('pr99-reask-a', { toAgent: 'claude', commitSha: staleSha, goal: 'Review PR #99', createdAt: new Date(t0 + 5000).toISOString() });
   const [afterReaskErr] = await step({ session, tasks, listPrs: async () => { throw new Error('gh still down'); } }, { cwd });
