@@ -161,7 +161,9 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
       const idPrs = infos.filter(i => i.kind === 'pr').map(i => i.pr);
       const allPrs = new Set(infos.filter(i => i.kind === 'pr' || i.kind === 'text-pr').map(i => i.pr));
       const [pr] = allPrs;
-      if (!hasConflict && idPrs.length > 0 && allPrs.size === 1 && pr) {
+      if (!hasConflict) {
+        job.mentionedPrs = allPrs;
+        if (idPrs.length > 0 && allPrs.size === 1 && pr) {
         job.pr = pr;
         job.latestExplicitPrCreated = Math.max(0, ...job.handoffs
           .filter(h => {
@@ -194,6 +196,9 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
             job.isCurrentHead = true;
           }
         }
+        }
+      } else {
+        job.hasPrConflict = true;
       }
     }
     job.latestCreated ??= Math.max(...job.handoffs.map(h => Date.parse(h.createdAt) || 0));
@@ -202,8 +207,10 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     if (prePool && pool) {
       const jid = createHash('sha256').update(job.id).digest('hex');
       const savedEntry = persistedSuperseded?.[jid];
-      const matchesPr = job.pr != null && savedEntry?.pr === job.pr
+      const validSaved = Number.isInteger(savedEntry?.pr) && savedEntry.pr > 0
         && typeof savedEntry?.currentSha === 'string' && fullSha.test(savedEntry.currentSha);
+      const matchesPr = !job.hasPrConflict && validSaved
+        && (job.pr != null ? savedEntry.pr === job.pr : (!job.mentionedPrs?.size || (job.mentionedPrs.size === 1 && job.mentionedPrs.has(savedEntry.pr))));
       const newerThanSaved = Number.isFinite(savedEntry?.supersededByAt) && job.latestExplicitPrCreated >= savedEntry.supersededByAt;
       if (!job.superseded && (job.isCurrentHead || newerThanSaved) && matchesPr) {
         superseded.push({ jobId: jid, ids: job.handoffs.map(h => h.id), sha: job.sha, state: 'clear-superseded' });
@@ -436,8 +443,10 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     const row = { ids: job.handoffs.map(h => h.id), sha: job.sha };
     jobs.push(row);
     const savedSuperseded = state.superseded?.[id];
-    const matchesSavedPr = job.pr != null && savedSuperseded?.pr === job.pr
+    const validSaved = Number.isInteger(savedSuperseded?.pr) && savedSuperseded.pr > 0
       && typeof savedSuperseded?.currentSha === 'string' && fullSha.test(savedSuperseded.currentSha);
+    const matchesSavedPr = !job.hasPrConflict && validSaved
+      && (job.pr != null ? savedSuperseded.pr === job.pr : (!job.mentionedPrs?.size || (job.mentionedPrs.size === 1 && job.mentionedPrs.has(savedSuperseded.pr))));
     const newerThanSaved = Number.isFinite(savedSuperseded?.supersededByAt) && (job.latestExplicitPrCreated ?? 0) >= savedSuperseded.supersededByAt;
     let knownSuperseded = job.superseded ?? (matchesSavedPr && !newerThanSaved ? savedSuperseded : null);
     if (job.superseded) {

@@ -331,10 +331,14 @@ async function codexPass({ dir, path, target, board, options, now, config, dry, 
   return { ...result, action, attempted: true };
 }
 
-function reviewAttention(board, jobs) {
+function reviewAttention(board, jobs, reviewOnly = false) {
   const messages = [];
   const unknown = jobs.filter(j => j.state === 'unknown').map(j => j.sha.slice(0, 8));
   if (unknown.length) messages.push('Interrupted review needs manual inspection · ' + unknown.join(', '));
+  if (reviewOnly) {
+    const withheld = jobs.filter(j => ['failed', 'needs-review', 'diff-unavailable'].includes(j.state)).map(j => j.sha.slice(0, 8));
+    if (withheld.length) messages.push('Review needs attention (fallback withheld under --review-only) · ' + withheld.join(', '));
+  }
   if (board.reviewLimit) {
     messages.push(`Review daily cap reached (${board.reviewLimit.sent}/${board.reviewLimit.maxPerDay}) · ${board.reviewLimit.shas.join(', ')}`);
   }
@@ -471,13 +475,13 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
       }
       if (reviews.length) row.reviews = reviews;
       if (board.reviewError) row.reviewError = board.reviewError;
-      const attention = [reviewAttention(board, reviews), supersededNotice(reviews)].filter(Boolean).join(' / ');
+      const attention = [reviewAttention(board, reviews, Boolean(flags['review-only'])), supersededNotice(reviews)].filter(Boolean).join(' / ');
       if (attention) row.reviewAttention = attention;
       const reported = { target: target.name, ...row, ...(dry ? wakeHealth(dir, target.name, now) : {}) };
       report.push(reported);
       if (!dry) {
         const heartbeat = () => {
-          const critical = reviewAttention(board, reviews);
+          const critical = reviewAttention(board, reviews, Boolean(flags['review-only']));
           const skipped = supersededNotice(reviews);
           const warning = [critical, skipped].filter(Boolean).join(' / ');
           if (warning) reported.reviewAttention = warning;

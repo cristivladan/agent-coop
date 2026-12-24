@@ -1584,3 +1584,52 @@ test('regression: malformed persisted supersession entry without valid currentSh
     }
   }
 });
+
+test('regression: persisted supersession holds when original PR-prefixed handoff is removed and --review-only surfaces failed reviews', async t => {
+  // 1) Original PR-prefixed handoff removed after persistence -> plain follow-up must still stay suppressed in both paths.
+  for (const mode of ['pooled', 'pre-pool']) {
+    const { dir, put, request, step } = fixture(t);
+    const { cwd, commits } = repository(dir, 2);
+    const [staleSha, headSha] = commits;
+    const base = Date.now();
+    const since = mode === 'pooled' ? new Date(base - 10_000).toISOString() : new Date(base + 1000).toISOString();
+    put('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, since, maxPerDay: 5 } }], options: { quietSec: 0, retryMin: 10 } });
+    request('pr42-old', { fromAgent: 'antigravity', toAgent: 'claude', commitSha: staleSha, goal: 'Review PR #42', createdAt: new Date(base - 4000).toISOString() });
+    request('pr42-head', { fromAgent: 'antigravity', toAgent: 'claude', commitSha: headSha, goal: 'Review PR #42', createdAt: new Date(base - 3000).toISOString() });
+    const tasks = new Map();
+    const sent = [];
+    let launches = 0;
+    const session = async (_, __, prompt) => {
+      launches++;
+      const m = prompt.match(/"sha":"([a-f0-9]{40})"/);
+      return { sha: m ? m[1] : headSha, verdict: 'approve', summary: 'ok' };
+    };
+    await step({ session, tasks, send: async (_, m) => { sent.push(m); }, listPrs: async () => [{ number: 42, headRefOid: headSha }] }, { cwd });
+    await Promise.all(tasks.values());
+    // Remove original PR-prefixed handoff and add plain follow-up (no PR ref).
+    rmSync(join(dir, 'handoffs/pr42-old.json'));
+    request('plain-after-expiry', { fromAgent: 'antigravity', toAgent: 'claude', commitSha: staleSha, goal: 'please check again', createdAt: new Date(base - 1000).toISOString() });
+    const [after] = await step({ session, tasks, send: async (_, m) => { sent.push(m); }, listPrs: async () => { throw new Error('gh down'); } }, { cwd });
+    await Promise.all(tasks.values());
+    if (mode === 'pooled') {
+      assert.equal(after.reviews.find(r => r.sha === staleSha)?.state, 'superseded', 'pooled plain follow-up after original expiry must stay suppressed');
+      assert.equal(launches, 1);
+    } else {
+      assert.equal(sent.filter(m => JSON.stringify(m).includes(staleSha)).length, 0, 'pre-pool plain follow-up after original expiry must stay suppressed');
+    }
+  }
+
+  // 2) Failed review under --review-only must surface in reviewAttention.
+  const { dir: d2, put: put2, request: req2, step: step2 } = fixture(t);
+  const { cwd: cwd2, commits: c2 } = repository(d2, 1);
+  const [failSha] = c2;
+  const base2 = Date.now();
+  put2('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, since: new Date(base2 - 10_000).toISOString(), maxPerDay: 5 } }], options: { quietSec: 0, retryMin: 10 } });
+  req2('pr50-fail', { fromAgent: 'antigravity', toAgent: 'claude', commitSha: failSha, goal: 'Review PR #50', createdAt: new Date(base2 - 1000).toISOString() });
+  const tasks2 = new Map();
+  const failSess = async () => { throw new Error('provider boom'); };
+  await step2({ session: failSess, tasks: tasks2, listPrs: async () => [] }, { cwd: cwd2, 'review-only': true });
+  await Promise.all(tasks2.values());
+  const [afterFail] = await step2({ session: failSess, tasks: tasks2, listPrs: async () => [] }, { cwd: cwd2, 'review-only': true });
+  assert.match(afterFail.reviewAttention ?? '', /fallback withheld under --review-only/i);
+});
