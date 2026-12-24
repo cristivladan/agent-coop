@@ -61,21 +61,25 @@ function textPrNumbers(text, { includeBareHash = false } = {}) {
 
 /** Return an unambiguous PR number from explicit metadata or ID/text references, or null if unclear/conflicting. */
 export function extractPrNumber(h) {
-  if (Number.isInteger(h?.prNumber) && h.prNumber > 0) return h.prNumber;
-  const idMatch = String(h?.id ?? '').match(/^(?:pr|auto-review-[a-z-]+-?)(\d+)(?:\b|-)/i);
-  const found = textPrNumbers(requestText(h), { includeBareHash: Boolean(idMatch) });
-  if (idMatch) found.add(Number(idMatch[1]));
-  return found.size === 1 ? [...found][0] : null;
+  const info = handoffPrInfo(h);
+  return info.kind === 'pr' ? info.pr : null;
 }
 
 /** Classify a handoff's PR scope using one rule: unambiguous PR number, no PR ref, or conflicting/multi-PR ref. */
-function handoffPrInfo(h, groupHasExplicitPr = false) {
+function handoffPrInfo(h, groupHasExplicitPr = false, repo = null) {
+  const text = requestText(h);
+  if (repo) {
+    const expectedRepo = repo.toLowerCase();
+    for (const [, urlRepo] of text.matchAll(/github\.com\/([^/\s]+\/[^/\s]+)\/pull\/\d+\b/gi)) {
+      if (urlRepo.toLowerCase() !== expectedRepo) return { kind: 'conflict' };
+    }
+  }
   const explicitPr = Number.isInteger(h?.prNumber) && h.prNumber > 0 ? h.prNumber : null;
   const idMatch = String(h?.id ?? '').match(/^(?:pr|auto-review-[a-z-]+-?)(\d+)(?:\b|-)/i);
   const idFromName = idMatch ? Number(idMatch[1]) : null;
   if (explicitPr !== null && idFromName !== null && explicitPr !== idFromName) return { kind: 'conflict' };
   const idPr = explicitPr ?? idFromName;
-  const textNums = textPrNumbers(requestText(h), { includeBareHash: idPr !== null || groupHasExplicitPr });
+  const textNums = textPrNumbers(text, { includeBareHash: idPr !== null || groupHasExplicitPr });
   if (idPr !== null) {
     for (const n of textNums) if (n !== idPr) return { kind: 'conflict' };
     return { kind: 'pr', pr: idPr };
@@ -85,7 +89,7 @@ function handoffPrInfo(h, groupHasExplicitPr = false) {
   return { kind: 'none' };
 }
 
-export function splitReviews(board, target, now, options, { consumed, confirmedDispatch, onlyVerdicts = false, openPrHeads, persistedSuperseded } = {}) {
+export function splitReviews(board, target, now, options, { consumed, confirmedDispatch, onlyVerdicts = false, openPrHeads, persistedSuperseded, repo } = {}) {
   const pool = target.reviewPool;
   const cutoff = Math.max(Date.parse(target.since) || 0, now - options.maxAgeHours * 3600000);
   const groups = new Map(), resolved = new Set(), confirmedThrough = new Map();
@@ -143,7 +147,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
       const groupHasExplicitPr = job.handoffs.some(h =>
         (Number.isInteger(h?.prNumber) && h.prNumber > 0)
         || /^(?:pr|auto-review-[a-z-]+-?)(\d+)(?:\b|-)/i.test(String(h?.id ?? '')));
-      const infos = job.handoffs.map(h => handoffPrInfo(h, groupHasExplicitPr));
+      const infos = job.handoffs.map(h => handoffPrInfo(h, groupHasExplicitPr, repo));
       const hasConflict = infos.some(i => i.kind === 'conflict');
       const idPrs = infos.filter(i => i.kind === 'pr').map(i => i.pr);
       const allPrs = new Set(infos.filter(i => i.kind === 'pr' || i.kind === 'text-pr').map(i => i.pr));

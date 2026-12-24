@@ -996,6 +996,8 @@ test('regression: extractPrNumber rejects conflicting PR-prefixed IDs and multi-
   assert.equal(extractPrNumber({ id: 'pr1151-old', goal: 'https://github.com/org/repo/pull/1152' }), null);
   assert.equal(extractPrNumber({ id: 'batch', goal: 'Review PR #1151 and #1152' }), null);
   assert.equal(extractPrNumber({ id: 'pr1151-old', goal: 'Review PR #1151' }), 1151);
+  assert.equal(extractPrNumber({ id: 'pr402-head', prNumber: 401, goal: 'Please review' }), null);
+  assert.equal(extractPrNumber({ id: 'pr1151-old', goal: 'Review PR#1152' }), null);
 
   const { dir, put, request, step } = fixture(t);
   const { cwd, commits } = repository(dir, 2);
@@ -1063,10 +1065,22 @@ test('regression: limit fallback persists stable timestamp and does not re-revie
   const [p4] = await step({ session, tasks }, { cwd });
   assert.equal(launches, 1);
   assert.equal(p4.mail.includes('second-followup'), true, 'newer request for same SHA must not be dropped');
-  // Even when maxParallel is full, an accepted fallback stays visible to decide() (never stuck as 'waiting').
-  const busyTasks = new Map([['fake-slot', Promise.resolve()]]);
-  request('slot-filler', { toAgent: 'claude', commitSha: commits[0], fromAgent: 'bob', createdAt: new Date(Date.now() + 3000).toISOString() });
+  // Even when maxParallel (2) is genuinely saturated with running ledger items + matching task keys,
+  // an accepted fallback stays visible to decide() (never masked as 'waiting').
+  const { createHash } = await import('node:crypto');
+  const poolFile = join(dir, 'wake/reviews/claude-pool.json');
+  const busyLedger = JSON.parse(readFileSync(poolFile, 'utf8'));
+  const busyTasks = new Map();
+  for (const [who, fSha] of [['bob', '5'.repeat(40)], ['dave', '3'.repeat(40)]]) {
+    const fKey = createHash('sha256').update(JSON.stringify([who, 'claude', fSha]).toLowerCase()).digest('hex');
+    busyLedger.items[fKey] = { state: 'running', at: Date.now() };
+    busyTasks.set(poolFile + ':' + fKey, new Promise(() => {}));
+  }
+  put('wake/reviews/claude-pool.json', busyLedger);
+  const queuedFillerSha = '6'.repeat(40);
+  request('slot-queued', { toAgent: 'claude', commitSha: queuedFillerSha, fromAgent: 'carol', createdAt: new Date(Date.now() - 500).toISOString() });
   const [pFull] = await step({ session: async () => new Promise(() => {}), tasks: busyTasks }, { cwd, 'dry-run': true });
+  assert.equal(pFull.reviews.find(r => r.sha === queuedFillerSha).state, 'waiting', 'pool must actually be saturated');
   const acceptedRow = pFull.reviews.find(r => r.sha === commits[1]);
   assert.equal(acceptedRow.state, 'primary', 'accepted fallback must not be masked by maxParallel');
   assert.equal(pFull.mail.includes('second-followup'), true);
@@ -1206,6 +1220,12 @@ test('regression: --review-only cap does not strand jobs across day rollover and
   request('followup-bare-hash', { toAgent: 'claude', commitSha: seqSha, goal: 'Review #204', createdAt: new Date(Date.now() - 10).toISOString() });
   const [bareFollowupConflict] = await step({ session, tasks, listPrs: async () => [{ number: 202, headRefOid: commits[1] }, { number: 204, headRefOid: seqSha }] }, { cwd, 'dry-run': true });
   assert.notEqual(bareFollowupConflict.reviews.find(r => r.sha === seqSha)?.state, 'superseded', 'bare-hash follow-up grouped with pr202-old must conflict');
+  rmSync(join(dir, 'handoffs/followup-bare-hash.json'));
+  // Regression: foreign-repo /pull/N URL must conflict with config.repo ('example/repo').
+  const foreignSha = '4'.repeat(40);
+  request('pr12-foreign', { toAgent: 'claude', commitSha: foreignSha, goal: 'See https://github.com/other/repo/pull/12', createdAt: new Date(Date.now() - 5).toISOString() });
+  const [foreignRes] = await step({ session, tasks, listPrs: async () => [{ number: 12, headRefOid: commits[0] }] }, { cwd, 'dry-run': true });
+  assert.notEqual(foreignRes.reviews.find(r => r.sha === foreignSha)?.state, 'superseded', 'foreign-repo pull URL must not be superseded against config.repo');
   // Regression: expired superseded entries are pruned while live active supersession is preserved.
   const pruneLedger = JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8'));
   const deadKey = 'a'.repeat(64);
