@@ -1461,6 +1461,9 @@ test('regression: extractPrNumber catches PR1152 and PRs 1151 and 1152, and cros
   assert.equal(extractPrNumber({ id: 'pr1151-old', goal: 'Review PR1152' }), null);
   assert.equal(extractPrNumber({ id: 'pr1151-old', goal: 'Review PRs 1151 and 1152' }), null);
   assert.equal(extractPrNumber({ id: 'pr12-old', goal: 'Review PRs 12 or 13' }), null);
+  assert.equal(extractPrNumber({ id: 'pr12-old', goal: 'Review PRs 12, and 13' }), null);
+  assert.equal(extractPrNumber({ id: 'pr12-old', goal: 'Review PRs 12 + 13' }), null);
+  assert.equal(extractPrNumber({ id: 'pr12-old', goal: 'Review PRs 12, 13, and 14' }), null);
   assert.equal(extractPrNumber({ id: 'pr12-old', goal: 'Review PR #12 and pull request 13' }), null);
   assert.equal(extractPrNumber({ id: 'pr12-old', goal: 'Review #12/#13' }), null);
   assert.equal(extractPrNumber({ id: 'pr12-old', goal: 'Review #12,#13' }), null);
