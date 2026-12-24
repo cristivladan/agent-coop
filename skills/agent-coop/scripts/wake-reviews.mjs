@@ -79,6 +79,14 @@ function reliablePrNumber(h) {
   return idPr;
 }
 
+/** Classify a handoff's PR scope: unambiguous PR number, no PR reference (plain follow-up), or conflicting/foreign PR reference. */
+function handoffPrInfo(h) {
+  const pr = reliablePrNumber(h);
+  if (pr !== null) return { kind: 'pr', pr };
+  const textNums = textPrNumbers(requestText(h), { includeBareHash: false });
+  return textNums.size > 0 ? { kind: 'conflict' } : { kind: 'none' };
+}
+
 export function splitReviews(board, target, now, options, { consumed, confirmedDispatch, onlyVerdicts = false, openPrHeads, persistedSuperseded } = {}) {
   const pool = target.reviewPool;
   const cutoff = Math.max(Date.parse(target.since) || 0, now - options.maxAgeHours * 3600000);
@@ -131,10 +139,12 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     if (!job.handoffs.length) continue;
     job.created = Date.parse(job.handoffs[0].createdAt);
     if (pool) {
-      // Filter out null so a plain follow-up ("please look again") for the same PR does not break PR scoping.
-      const prNumbers = new Set(job.handoffs.map(reliablePrNumber).filter(n => n != null));
+      // Allow plain follow-ups with no PR reference, but reject groups containing conflicting/foreign PR refs.
+      const infos = job.handoffs.map(handoffPrInfo);
+      const hasConflict = infos.some(i => i.kind === 'conflict');
+      const prNumbers = new Set(infos.filter(i => i.kind === 'pr').map(i => i.pr));
       const [pr] = prNumbers;
-      if (prNumbers.size === 1 && pr) {
+      if (!hasConflict && prNumbers.size === 1 && pr) {
         job.pr = pr;
         if (openPrHeads?.has(pr)) {
           const currentSha = openPrHeads.get(pr);
@@ -320,12 +330,23 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
       changed = true;
     }
   }
+  const liveSupersededIds = new Set((board.superseded ?? []).map(s => s.jobId).filter(Boolean));
   for (const mapName of ['limitFallbackAt', 'limitFallbackAccepted']) {
     if (!state[mapName]) continue;
     for (const [id, at] of Object.entries(state[mapName])) {
       if (!requested.has(id) && at < cutoff) { delete state[mapName][id]; changed = true; }
     }
     if (Object.keys(state[mapName]).length === 0) delete state[mapName];
+  }
+  if (state.superseded) {
+    for (const [id, info] of Object.entries(state.superseded)) {
+      const seenAt = Number.isFinite(info?.at) ? info.at : 0;
+      if (!requested.has(id) && !liveSupersededIds.has(id) && seenAt < cutoff) {
+        delete state.superseded[id];
+        changed = true;
+      }
+    }
+    if (Object.keys(state.superseded).length === 0) delete state.superseded;
   }
   const maxPerDay = target.reviewPool.maxPerDay ?? options.maxPerDay;
   const pushFallback = (job, at, row) => {
@@ -357,9 +378,9 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     if (dry) return;
     state.superseded ??= {};
     const prev = state.superseded[id];
-    if (!prev || prev.pr !== info.pr || prev.currentSha !== info.currentSha) {
+    if (!prev || prev.pr !== info.pr || prev.currentSha !== info.currentSha || !Number.isFinite(prev.at)) {
       mkdirSync(home, { recursive: true });
-      state.superseded[id] = info;
+      state.superseded[id] = { pr: info.pr, currentSha: info.currentSha, at: now };
       changed = true;
     }
   };
@@ -424,7 +445,8 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
       row.state = 'primary';
       // Keep the fallback visible to decide() until consumed or reviewed, while blocking a pool re-run.
       // Check before maxParallel so a full pool never hides an already-accepted fallback or newer same-SHA handoff.
-      if (!reviewOnly) pushFallback(job, state.limitFallbackAccepted[id], row);
+      // Prefer the original cap-fallback timestamp so delayed acceptance never shifts createdAt forward.
+      if (!reviewOnly) pushFallback(job, state.limitFallbackAt?.[id] ?? state.limitFallbackAccepted[id], row);
       continue;
     }
     if (running >= target.reviewPool.maxParallel) { row.state = 'waiting'; continue; }

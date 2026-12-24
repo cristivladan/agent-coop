@@ -1179,6 +1179,19 @@ test('regression: --review-only cap does not strand jobs across day rollover and
   const seqSaved = JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8')).superseded[seqKey];
   assert.equal(seqSaved.pr, 202);
   assert.equal(seqSaved.currentSha, commits[1]);
+  // Regression: a plain 'batch' handoff naming a different PR #203 conflicts with pr202-old and must NOT be superseded.
+  request('batch', { toAgent: 'claude', commitSha: seqSha, goal: 'Review PR #203', createdAt: new Date(Date.now() - 50).toISOString() });
+  const [conflictBatch] = await step({ session, tasks, listPrs: async () => [{ number: 202, headRefOid: commits[1] }, { number: 203, headRefOid: seqSha }] }, { cwd, 'dry-run': true });
+  assert.notEqual(conflictBatch.reviews.find(r => r.sha === seqSha)?.state, 'superseded', 'conflicting non-PR-id handoff must not inherit supersession');
+  // Regression: expired superseded entries are pruned while live active supersession is preserved.
+  const pruneLedger = JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8'));
+  const deadKey = 'a'.repeat(64);
+  pruneLedger.superseded[deadKey] = { pr: 999, currentSha: commits[0], at: 0 };
+  put('wake/reviews/claude-pool.json', pruneLedger);
+  await step({ session, tasks, listPrs: async () => [{ number: 202, headRefOid: commits[1] }] }, { cwd });
+  const afterPrune = JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8')).superseded;
+  assert.equal(afterPrune[deadKey], undefined, 'expired superseded entry must be pruned');
+  assert.equal(afterPrune[seqKey]?.pr, 202, 'active superseded entry must be preserved');
   await Promise.all(tasks.values());
 });
 
