@@ -160,10 +160,11 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
             // Only supersede when there is evidence job.sha is obsolete: either a strictly newer handoff for the
             // same PR already targets currentSha, or git proves job.sha is an ancestor of currentSha.
             // A stale PR listing returning old A after a request for new B must never suppress B.
+            const latestJobCreated = Math.max(...job.handoffs.map(h => Date.parse(h.createdAt) || 0));
             const hasNewerHeadHandoff = board.handoffs.some(h => {
               if (!reviewable(h) || !target.agents.includes(h.toAgent)) return false;
               if (h.commitSha.toLowerCase() !== currentSha) return false;
-              if (!(Date.parse(h.createdAt) > job.created)) return false;
+              if (!(Date.parse(h.createdAt) > latestJobCreated)) return false;
               const hi = handoffPrInfo(h, false, repo);
               return (hi.kind === 'pr' || hi.kind === 'text-pr') && hi.pr === pr;
             });

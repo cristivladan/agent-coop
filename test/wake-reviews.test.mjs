@@ -1253,6 +1253,16 @@ test('regression: --review-only cap does not strand jobs across day rollover and
   staleListDir.request('pr500-note-old', { toAgent: 'claude', mode: 'handoff', commitSha: staleCommits[0], goal: 'Note PR #500', createdAt: new Date(Date.now() - 25).toISOString() });
   const [staleListPass] = await staleListDir.step({ session: async () => ({ sha: staleCommits[1], verdict: 'approve', summary: 'ok' }), listPrs: async () => [{ number: 500, headRefOid: staleCommits[0] }] }, { cwd: staleCwd, 'dry-run': true });
   assert.notEqual(staleListPass.reviews.find(r => r.sha === staleCommits[1])?.state, 'superseded', 'stale PR listing returning older commit A must never supersede newer B');
+  // B -> A -> B sequence on the same PR: latest request targets B, so stale listing A must NOT supersede B.
+  const babDir = fixture(t);
+  const { cwd: babCwd, commits: babCommits } = repository(babDir.dir, 2);
+  babDir.put('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, maxPerDay: 5 } }], options: { quietSec: 0, retryMin: 10 } });
+  const bt0 = Date.now();
+  babDir.request('pr600-b1', { toAgent: 'claude', commitSha: babCommits[1], goal: 'Review PR #600', createdAt: new Date(bt0 - 300).toISOString() });
+  babDir.request('pr600-a', { toAgent: 'claude', commitSha: babCommits[0], goal: 'Review PR #600', createdAt: new Date(bt0 - 200).toISOString() });
+  babDir.request('pr600-b2', { toAgent: 'claude', commitSha: babCommits[1], goal: 'Review PR #600', createdAt: new Date(bt0 - 100).toISOString() });
+  const [babRes] = await babDir.step({ session: async () => ({ sha: babCommits[1], verdict: 'approve', summary: 'ok' }), listPrs: async () => [{ number: 600, headRefOid: babCommits[0] }] }, { cwd: babCwd, 'dry-run': true });
+  assert.notEqual(babRes.reviews.find(r => r.sha === babCommits[1])?.state, 'superseded', 'B->A->B must compare against latest B request');
   const [staleAfterErr] = await staleListDir.step({ session: async () => ({ sha: staleCommits[1], verdict: 'approve', summary: 'ok' }), listPrs: async () => { throw new Error('gh down'); } }, { cwd: staleCwd, 'dry-run': true });
   assert.notEqual(staleAfterErr.reviews.find(r => r.sha === staleCommits[1])?.state, 'superseded');
   await Promise.all(tasks.values());
