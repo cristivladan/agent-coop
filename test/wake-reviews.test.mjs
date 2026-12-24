@@ -1556,3 +1556,31 @@ test('regression: daily cap check runs before maxParallel when both are exhauste
     }
   }
 });
+
+test('regression: malformed persisted supersession entry without valid currentSha is ignored without suppressing or crashing', async t => {
+  const { createHash } = await import('node:crypto');
+  for (const mode of ['pooled', 'pre-pool']) {
+    const { dir, put, request, step } = fixture(t);
+    const { cwd, commits } = repository(dir, 1);
+    const sha = commits[0];
+    const base = Date.now();
+    const since = mode === 'pooled' ? new Date(base - 10_000).toISOString() : new Date(base + 1000).toISOString();
+    put('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, since, maxPerDay: 5 } }], options: { quietSec: 0, retryMin: 10 } });
+    request('pr33-malformed', { fromAgent: 'antigravity', toAgent: 'claude', commitSha: sha, goal: 'Review PR #33', createdAt: new Date(base - 2000).toISOString() });
+    const jid = createHash('sha256').update(JSON.stringify(['antigravity', 'claude', sha]).toLowerCase()).digest('hex');
+    mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+    put('wake/reviews/claude-pool.json', { items: {}, superseded: { [jid]: { pr: 33, currentSha: null, at: base - 1000, supersededByAt: base - 500 } } });
+    const sent = [];
+    const tasks = new Map();
+    let launches = 0;
+    const session = async () => { launches++; return { sha, verdict: 'approve', summary: 'ok' }; };
+    const [res] = await step({ session, tasks, send: async (_, m) => { sent.push(m); }, listPrs: async () => { throw new Error('gh down'); } }, { cwd });
+    await Promise.all(tasks.values());
+    if (mode === 'pooled') {
+      assert.notEqual(res.reviews.find(r => r.sha === sha)?.state, 'superseded');
+      assert.equal(launches, 1);
+    } else {
+      assert.equal(sent.length, 1, 'pre-pool request with malformed saved supersession must still be delivered');
+    }
+  }
+});
