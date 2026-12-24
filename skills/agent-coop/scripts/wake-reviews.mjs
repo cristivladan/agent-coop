@@ -51,7 +51,7 @@ function textPrNumbers(text, { includeBareHash = false } = {}) {
     if (Number.isInteger(n) && n > 0) found.add(n);
   }
   if (includeBareHash) {
-    for (const [, num] of text.matchAll(/(?:^|[\s(])#(\d+)\b/g)) {
+    for (const [, num] of text.matchAll(/(?<![A-Za-z0-9_])#(\d+)\b/g)) {
       const n = Number(num);
       if (Number.isInteger(n) && n > 0) found.add(n);
     }

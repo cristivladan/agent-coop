@@ -1427,9 +1427,11 @@ test('regression: newly established supersession A -> B -> A -> C takes preceden
 
 test('regression: extractPrNumber catches PR1152 and PRs 1151 and 1152, and cross-author request cannot supersede another author', async t => {
   const { extractPrNumber } = await import('../skills/agent-coop/scripts/wake-reviews.mjs');
-  // Compact and plural PR spellings must trigger conflict detection (never silently classified as PR 1151).
+  // Compact and plural PR spellings (including bare-hash lists like `#12/#13` and `#12,#13`) must trigger conflict detection.
   assert.equal(extractPrNumber({ id: 'pr1151-old', goal: 'Review PR1152' }), null);
   assert.equal(extractPrNumber({ id: 'pr1151-old', goal: 'Review PRs 1151 and 1152' }), null);
+  assert.equal(extractPrNumber({ id: 'pr12-old', goal: 'Review #12/#13' }), null);
+  assert.equal(extractPrNumber({ id: 'pr12-old', goal: 'Review #12,#13' }), null);
   assert.equal(extractPrNumber({ id: 'pr1152-single', goal: 'Review PR1152' }), 1152);
 
   // Isolate cross-author, foreign-repo shorthand, and same-repo multi-PR shorthand onto separate SHAs.
