@@ -203,21 +203,25 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     }
     job.latestCreated ??= Math.max(...job.handoffs.map(h => Date.parse(h.createdAt) || 0));
     job.latestExplicitPrCreated ??= 0;
+    const jid = pool ? createHash('sha256').update(job.id).digest('hex') : null;
+    const savedEntry = jid ? persistedSuperseded?.[jid] : null;
+    const validSaved = Number.isInteger(savedEntry?.pr) && savedEntry.pr > 0
+      && typeof savedEntry?.currentSha === 'string' && fullSha.test(savedEntry.currentSha);
+    const matchesSaved = !job.hasPrConflict && validSaved
+      && (job.pr != null ? savedEntry.pr === job.pr : (!job.mentionedPrs?.size || (job.mentionedPrs.size === 1 && job.mentionedPrs.has(savedEntry.pr))));
+    if (matchesSaved && openPrHeads?.get(savedEntry.pr) === job.sha) {
+      // Authoritative PR lookup confirms a saved PR reverted back to this SHA even after the original PR-prefixed handoff expired.
+      job.isCurrentHead = true;
+    }
     const prePool = !pool || job.created <= Date.parse(pool.since);
     if (prePool && pool) {
-      const jid = createHash('sha256').update(job.id).digest('hex');
-      const savedEntry = persistedSuperseded?.[jid];
-      const validSaved = Number.isInteger(savedEntry?.pr) && savedEntry.pr > 0
-        && typeof savedEntry?.currentSha === 'string' && fullSha.test(savedEntry.currentSha);
-      const matchesPr = !job.hasPrConflict && validSaved
-        && (job.pr != null ? savedEntry.pr === job.pr : (!job.mentionedPrs?.size || (job.mentionedPrs.size === 1 && job.mentionedPrs.has(savedEntry.pr))));
       const newerThanSaved = Number.isFinite(savedEntry?.supersededByAt) && job.latestExplicitPrCreated >= savedEntry.supersededByAt;
-      if (!job.superseded && (job.isCurrentHead || newerThanSaved) && matchesPr) {
+      if (!job.superseded && (job.isCurrentHead || newerThanSaved) && matchesSaved) {
         superseded.push({ jobId: jid, ids: job.handoffs.map(h => h.id), sha: job.sha, state: 'clear-superseded' });
         handoffs.push(job.handoffs[0]);
         continue;
       }
-      const saved = !job.isCurrentHead && !newerThanSaved && matchesPr ? savedEntry : null;
+      const saved = !job.isCurrentHead && !newerThanSaved && matchesSaved ? savedEntry : null;
       const effective = job.superseded ?? saved ?? null;
       if (effective) {
         superseded.push({ jobId: jid, ids: job.handoffs.map(h => h.id), sha: job.sha, ...effective, state: 'superseded' });

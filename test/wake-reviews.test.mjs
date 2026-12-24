@@ -1617,6 +1617,23 @@ test('regression: persisted supersession holds when original PR-prefixed handoff
     } else {
       assert.equal(sent.filter(m => JSON.stringify(m).includes(staleSha)).length, 0, 'pre-pool plain follow-up after original expiry must stay suppressed');
     }
+    // Now PR #42 reverts back to staleSha while only plain-after-expiry remains; authoritative lookup MUST clear stale marker.
+    const [afterRevert] = await step({ session, tasks, send: async (_, m) => { sent.push(m); }, listPrs: async () => [{ number: 42, headRefOid: staleSha }] }, { cwd });
+    await Promise.all(tasks.values());
+    const ledgerAfterRevert = JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8'));
+    assert.equal(Object.keys(ledgerAfterRevert.superseded ?? {}).length, 0, `${mode} stale supersession must clear on authoritative HEAD revert even after original handoff expired`);
+    if (mode === 'pooled') {
+      assert.notEqual(afterRevert.reviews.find(r => r.sha === staleSha)?.state, 'superseded');
+    }
+    // Subsequent lookup failure must NOT re-suppress staleSha.
+    const [afterErr] = await step({ session, tasks, send: async (_, m) => { sent.push(m); }, listPrs: async () => { throw new Error('gh still down'); } }, { cwd });
+    await Promise.all(tasks.values());
+    if (mode === 'pooled') {
+      assert.notEqual(afterErr.reviews?.find(r => r.sha === staleSha)?.state, 'superseded');
+    } else {
+      const ledgerAfterErr = JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8'));
+      assert.equal(Object.keys(ledgerAfterErr.superseded ?? {}).length, 0);
+    }
   }
 
   // 2) Failed review under --review-only must surface in reviewAttention.
