@@ -391,7 +391,8 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
       const board = splitForDelivery(dir, snapshot, routing, now, options, openPrHeads);
       const reviews = routing.reviewPool && !(architectConflict && target.architect)
         ? scheduleReviews({ dir, cwd: resolve(flags.cwd ?? process.cwd()), target, board,
-          config, options, now, dry, tasks, session }) : [];
+          config, options, now, dry, tasks, session,
+          reviewOnly: Boolean(flags['review-only']), primaryReachable: canDeliver(target) }) : [];
       let row, attempted = false;
       if (architectConflict && target.architect) {
         row = { action: 'needs_human', why: 'multiple targets claim architect; human must decide', mail: [], prs: [] };

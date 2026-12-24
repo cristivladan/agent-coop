@@ -37,19 +37,34 @@ function reviewable(h) {
 
 const handoffKey = h => deliveryKey({ id: h.id, from: h.fromAgent, to: h.toAgent, created: Date.parse(h.createdAt) });
 
-/** Return an unambiguous PR number from explicit metadata or ID/text references, or null if unclear/conflicting. */
-export function extractPrNumber(h) {
-  if (Number.isInteger(h?.prNumber) && h.prNumber > 0) return h.prNumber;
+/** Collect PR numbers mentioned in text (`PR #1151`, `PR #1151 and #1152`, `/pull/1151`). */
+function textPrNumbers(text, { includeBareHash = false } = {}) {
   const found = new Set();
-  const idMatch = String(h?.id ?? '').match(/^(?:pr|auto-review-[a-z-]+-?)(\d+)(?:\b|-)/i);
-  if (idMatch) found.add(Number(idMatch[1]));
-  const text = requestText(h);
   for (const [span] of text.matchAll(/\bPR\s+#?\d+(?:\s*(?:,|\/|&|\band\b)\s*#?\d+)*/gi)) {
     for (const [, num] of span.matchAll(/#?(\d+)\b/g)) {
       const n = Number(num);
       if (Number.isInteger(n) && n > 0) found.add(n);
     }
   }
+  for (const [, num] of text.matchAll(/\/pull\/(\d+)\b/gi)) {
+    const n = Number(num);
+    if (Number.isInteger(n) && n > 0) found.add(n);
+  }
+  if (includeBareHash) {
+    for (const [, num] of text.matchAll(/(?:^|[\s(])#(\d+)\b/g)) {
+      const n = Number(num);
+      if (Number.isInteger(n) && n > 0) found.add(n);
+    }
+  }
+  return found;
+}
+
+/** Return an unambiguous PR number from explicit metadata or ID/text references, or null if unclear/conflicting. */
+export function extractPrNumber(h) {
+  if (Number.isInteger(h?.prNumber) && h.prNumber > 0) return h.prNumber;
+  const idMatch = String(h?.id ?? '').match(/^(?:pr|auto-review-[a-z-]+-?)(\d+)(?:\b|-)/i);
+  const found = textPrNumbers(requestText(h), { includeBareHash: Boolean(idMatch) });
+  if (idMatch) found.add(Number(idMatch[1]));
   return found.size === 1 ? [...found][0] : null;
 }
 
@@ -59,13 +74,8 @@ function reliablePrNumber(h) {
   const idMatch = String(h?.id ?? '').match(/^(?:pr|auto-review-[a-z-]+-?)(\d+)(?:\b|-)/i);
   if (!idMatch) return null;
   const idPr = Number(idMatch[1]);
-  const text = requestText(h);
-  for (const [span] of text.matchAll(/\bPR\s+#?\d+(?:\s*(?:,|\/|&|\band\b)\s*#?\d+)*/gi)) {
-    for (const [, num] of span.matchAll(/#?(\d+)\b/g)) {
-      const n = Number(num);
-      if (Number.isInteger(n) && n > 0 && n !== idPr) return null;
-    }
-  }
+  const textNums = textPrNumbers(requestText(h), { includeBareHash: true });
+  for (const n of textNums) if (n !== idPr) return null;
   return idPr;
 }
 
@@ -266,7 +276,7 @@ export function scheduleReviews(args) {
   }
 }
 
-function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, tasks, session = reviewSession, waitingFor }) {
+function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, tasks, session = reviewSession, waitingFor, reviewOnly = false, primaryReachable = true }) {
   const home = join(dir, 'wake', 'reviews');
   const file = join(home, target.name + '.json');
   const state = loadJobs(file);
@@ -325,7 +335,12 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     }
     if (entry) {
       row.state = entry.state;
-      // When a session cannot produce a verdict (or hit the daily cap), hand it back to the
+      if (job.superseded) {
+        // Preserve ledger evidence and interrupted-job warnings, but never deliver a stale SHA to the primary.
+        row.currentSha = job.superseded.currentSha;
+        continue;
+      }
+      // When a session cannot produce a verdict (or previously fell back due to cap), hand it back to the
       // ordinary route using the stable recorded timestamp so activity delivery won't re-wake every pass.
       if (['failed', 'needs-review', 'diff-unavailable', 'limit'].includes(entry.state)) {
         if (entry.state === 'limit' && new Date(entry.at).toISOString().slice(0, 10) === day) {
@@ -343,12 +358,16 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     if (state.sent >= maxPerDay) {
       row.state = 'limit';
       limitShas.push(job.sha.slice(0, 8));
-      if (!dry) {
-        mkdirSync(home, { recursive: true });
-        state.items[id] = { state: 'limit', at: now };
-        changed = true;
+      // Only persist limit fallback when the primary route will actually receive it; under --review-only
+      // or an unreachable primary, keep the job eligible for the pool on next-day reset or cap increase.
+      if (!reviewOnly && primaryReachable) {
+        if (!dry) {
+          mkdirSync(home, { recursive: true });
+          state.items[id] = { state: 'limit', at: now };
+          changed = true;
+        }
+        pushFallback(job, now, row);
       }
-      pushFallback(job, now, row);
       continue;
     }
     running++;

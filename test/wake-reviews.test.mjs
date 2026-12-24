@@ -992,6 +992,8 @@ test('regression: extractPrNumber rejects conflicting PR-prefixed IDs and multi-
   const { extractPrNumber } = await import('../skills/agent-coop/scripts/wake-reviews.mjs');
   assert.equal(extractPrNumber({ id: 'pr1151-old', goal: 'Review PR #1151 and PR #1152' }), null);
   assert.equal(extractPrNumber({ id: 'pr1151-old', goal: 'Review PR #1152' }), null);
+  assert.equal(extractPrNumber({ id: 'pr1151-old', goal: 'See #1152 too' }), null);
+  assert.equal(extractPrNumber({ id: 'pr1151-old', goal: 'https://github.com/org/repo/pull/1152' }), null);
   assert.equal(extractPrNumber({ id: 'batch', goal: 'Review PR #1151 and #1152' }), null);
   assert.equal(extractPrNumber({ id: 'pr1151-old', goal: 'Review PR #1151' }), 1151);
 
@@ -1036,7 +1038,7 @@ test('regression: limit fallback persists stable timestamp and does not re-revie
 
   const ledger1 = JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8'));
   const limitEntry = Object.values(ledger1.items).find(i => i.state === 'limit');
-  assert.ok(limitEntry, 'limit fallback must be persisted in the review ledger');
+  assert.ok(limitEntry, 'limit fallback must be persisted in the review ledger when primary is reachable');
   const stableAt = limitEntry.at;
 
   // Second pass on same day keeps the exact same fallback timestamp and does not re-send.
@@ -1052,4 +1054,49 @@ test('regression: limit fallback persists stable timestamp and does not re-revie
   put('wake/reviews/claude-pool.json', ledger2);
   await step({ session, tasks }, { cwd });
   assert.equal(launches, 1, 'job that fell back due to cap must not re-run after daily reset');
+});
+
+test('regression: --review-only cap does not strand jobs across day rollover and superseded failed/limit entries do not fall back', async t => {
+  const { dir, put, request, step, sent } = fixture(t);
+  const { cwd, commits } = repository(dir, 3);
+  put('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, maxPerDay: 1 } }], options: { quietSec: 0, retryMin: 10 } });
+  request('first', { toAgent: 'claude', commitSha: commits[0] });
+  request('second', { toAgent: 'claude', commitSha: commits[1] });
+  const tasks = new Map();
+  let launches = 0;
+  const session = async (_, __, prompt) => {
+    launches++;
+    const match = prompt.match(/"sha":"([a-f0-9]{40})"/);
+    return { sha: match ? match[1] : commits[0], verdict: 'approve', summary: 'ok' };
+  };
+  const [p1] = await step({ session, tasks }, { cwd, 'review-only': true });
+  await Promise.all(tasks.values());
+  assert.equal(p1.reviews.find(r => r.sha === commits[1]).state, 'limit');
+  assert.equal(sent.length, 0);
+  const ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8'));
+  assert.equal(Object.values(ledger.items).some(i => i.state === 'limit'), false, '--review-only must not permanently strand capped jobs');
+
+  // Day rollover: capped job MUST run in the pool now!
+  ledger.day = '2020-01-01';
+  put('wake/reviews/claude-pool.json', ledger);
+  const [p2] = await step({ session, tasks }, { cwd, 'review-only': true });
+  await Promise.all(tasks.values());
+  assert.equal(p2.reviews.find(r => r.sha === commits[1]).state, 'reviewed');
+  assert.equal(launches, 2);
+
+  // Seed a failed entry for a stale PR SHA and verify it stays in ledger without falling back to primary.
+  const { createHash } = await import('node:crypto');
+  const staleSha = commits[2];
+  request('pr77-stale', { toAgent: 'claude', commitSha: staleSha, goal: 'Review PR #77' });
+  const staleKey = createHash('sha256').update(JSON.stringify(['alice', 'claude', staleSha]).toLowerCase()).digest('hex');
+  const curLedger = JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8'));
+  curLedger.items[staleKey] = { state: 'failed', at: Date.now() - 1000 };
+  put('wake/reviews/claude-pool.json', curLedger);
+  const listPrs = async () => [{ number: 77, headRefOid: commits[0] }];
+  const [p3] = await step({ session, tasks, listPrs }, { cwd });
+  const staleRow = p3.reviews.find(r => r.sha === staleSha);
+  assert.equal(staleRow.state, 'failed');
+  assert.equal(staleRow.fallback, undefined, 'superseded failed entry must not fall back to primary');
+  assert.equal(staleRow.currentSha, commits[0]);
+  assert.equal(sent.length, 0);
 });
