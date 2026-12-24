@@ -1710,4 +1710,12 @@ test('regression: persisted supersession holds when original PR-prefixed handoff
   assert.match(uRes.reviewAttention ?? '', /Interrupted review needs manual inspection/i);
   const uLedger = JSON.parse(readFileSync(join(d4, 'wake/reviews/claude-pool.json'), 'utf8'));
   assert.equal(uLedger.items[uId]?.state, 'unknown', 'interruption evidence must be retained for pre-pool superseded handoff');
+  // Force-push revert to uOld while entry is unknown: clears supersession, preserves unknown warning/evidence, and blocks redelivery.
+  const sentRevert = [];
+  const [uRevert] = await step4({ session: okSess, tasks: tasks4, send: async (_, m) => { sentRevert.push(m); }, listPrs: async () => [{ number: 60, headRefOid: uOld }] }, { cwd: cwd4 });
+  await Promise.all(tasks4.values());
+  assert.match(uRevert.reviewAttention ?? '', /Interrupted review needs manual inspection/i);
+  assert.equal(sentRevert.some(m => JSON.stringify(m).includes('pr60-old')), false, 'interrupted unknown handoff must not be redelivered after HEAD revert');
+  const uLedgerAfter = JSON.parse(readFileSync(join(d4, 'wake/reviews/claude-pool.json'), 'utf8'));
+  assert.equal(uLedgerAfter.items[uId]?.state, 'unknown', 'unknown entry must survive clear-superseded revert');
 });

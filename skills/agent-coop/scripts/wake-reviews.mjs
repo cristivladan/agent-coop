@@ -373,7 +373,8 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
   const jobs = [];
   const jobId = job => createHash('sha256').update(job.id).digest('hex');
   const liveSupersededIds = new Set((board.superseded ?? []).filter(s => s.state !== 'clear-superseded' && s.jobId).map(s => s.jobId));
-  const requested = new Set([...board.requests.map(jobId), ...liveSupersededIds]);
+  const allSupersededIds = new Set((board.superseded ?? []).map(s => s.jobId).filter(Boolean));
+  const requested = new Set([...board.requests.map(jobId), ...allSupersededIds]);
   let running = 0;
   let changed = false;
   const cutoff = now - options.maxAgeHours * 3600000;
@@ -423,6 +424,11 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
         delete state.superseded[s.jobId];
         if (Object.keys(state.superseded).length === 0) delete state.superseded;
         changed = true;
+      }
+      if (s.jobId && state.items[s.jobId]?.state === 'unknown') {
+        const dropIds = new Set(s.ids ?? []);
+        board.handoffs = board.handoffs.filter(h => !dropIds.has(h.id));
+        jobs.push({ ...s, state: 'unknown' });
       }
       continue;
     }
