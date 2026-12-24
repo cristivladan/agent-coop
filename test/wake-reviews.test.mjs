@@ -1342,3 +1342,64 @@ test('regression: superseded state survives PR close and listPrs failure, failed
   await Promise.all(tasks.values());
   assert.notEqual(afterReaskErr.reviews.find(r => r.sha === staleSha)?.state, 'superseded', 'fresh explicit re-review request after revert must override saved supersession even when listPrs fails');
 });
+
+test('regression: newly established supersession A -> B -> A -> C takes precedence over clearing saved record in pooled and pre-pool paths', async t => {
+  const { dir, put, request, step } = fixture(t);
+  const { cwd, commits } = repository(dir, 3);
+  const shaA = commits[0];
+  const shaB = commits[1];
+  const shaC = commits[2];
+  const base = Date.now();
+  const poolSince = new Date(base - 10_000).toISOString();
+  put('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, since: poolSince, maxPerDay: 5 } }], options: { quietSec: 0, retryMin: 10 } });
+  const tasks = new Map();
+  const session = async (_, __, prompt) => {
+    const match = prompt.match(/"sha":"([a-f0-9]{40})"/);
+    return { sha: match ? match[1] : shaC, verdict: 'approve', summary: 'ok' };
+  };
+
+  // 1) Pooled path: A -> B saved, then fresh A -> C (C is HEAD), then listPrs fails.
+  request('pr77-a1', { toAgent: 'claude', commitSha: shaA, goal: 'Review PR #77', createdAt: new Date(base - 5000).toISOString() });
+  request('pr77-b', { toAgent: 'claude', commitSha: shaB, goal: 'Review PR #77', createdAt: new Date(base - 4000).toISOString() });
+  const [p1] = await step({ session, tasks, listPrs: async () => [{ number: 77, headRefOid: shaB }] }, { cwd });
+  await Promise.all(tasks.values());
+  assert.equal(p1.reviews.find(r => r.sha === shaA)?.state, 'superseded');
+
+  request('pr77-a2', { toAgent: 'claude', commitSha: shaA, goal: 'Review PR #77', createdAt: new Date(base - 2000).toISOString() });
+  request('pr77-c', { toAgent: 'claude', commitSha: shaC, goal: 'Review PR #77', createdAt: new Date(base - 1000).toISOString() });
+  const [p2] = await step({ session, tasks, listPrs: async () => [{ number: 77, headRefOid: shaC }] }, { cwd });
+  await Promise.all(tasks.values());
+  assert.equal(p2.reviews.find(r => r.sha === shaA)?.state, 'superseded');
+  assert.equal(p2.reviews.find(r => r.sha === shaA)?.currentSha, shaC);
+
+  const [p3] = await step({ session, tasks, listPrs: async () => { throw new Error('gh down'); } }, { cwd });
+  assert.equal(p3.reviews.find(r => r.sha === shaA)?.state, 'superseded', 'pooled A -> C must remain persisted when next listPrs fails');
+  assert.equal(p3.reviews.find(r => r.sha === shaA)?.currentSha, shaC);
+
+  // 2) Pre-pool path: A (created <= pool.since) -> B saved, then fresh A -> C (C is HEAD), then listPrs fails.
+  const preSince = new Date(base + 1000).toISOString();
+  const { dir: d2, put: put2, request: req2, step: step2 } = fixture(t);
+  const { cwd: cwd2, commits: c2 } = repository(d2, 3);
+  const [pa, pb, pc] = c2;
+  put2('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, since: preSince, maxPerDay: 5 } }], options: { quietSec: 0, retryMin: 10 } });
+  const primarySent = [];
+  const send = async (_, msg) => { primarySent.push(typeof msg === 'string' ? msg : JSON.stringify(msg)); };
+  req2('pr88-a1', { toAgent: 'claude', commitSha: pa, goal: 'Review PR #88', createdAt: new Date(base - 5000).toISOString() });
+  req2('pr88-b', { toAgent: 'claude', commitSha: pb, goal: 'Review PR #88', createdAt: new Date(base - 4000).toISOString() });
+  const tasks2 = new Map();
+  await step2({ session, tasks: tasks2, send, listPrs: async () => [{ number: 88, headRefOid: pb }] }, { cwd: cwd2 });
+  await Promise.all(tasks2.values());
+  assert.equal(primarySent.some(m => m.includes('pr88-a1') || m.includes(pa)), false, 'pre-pool stale A must be suppressed by B');
+
+  req2('pr88-a2', { toAgent: 'claude', commitSha: pa, goal: 'Review PR #88', createdAt: new Date(base - 2000).toISOString() });
+  req2('pr88-c', { toAgent: 'claude', commitSha: pc, goal: 'Review PR #88', createdAt: new Date(base - 1000).toISOString() });
+  await step2({ session, tasks: tasks2, send, listPrs: async () => [{ number: 88, headRefOid: pc }] }, { cwd: cwd2 });
+  await Promise.all(tasks2.values());
+  assert.equal(primarySent.some(m => m.includes('pr88-a2') || m.includes(pa)), false, 'pre-pool A -> B -> A -> C must NOT forward stale A to primary');
+
+  await step2({ session, tasks: tasks2, send, listPrs: async () => { throw new Error('gh down'); } }, { cwd: cwd2 });
+  await Promise.all(tasks2.values());
+  assert.equal(primarySent.some(m => m.includes('pr88-a2') || m.includes(pa)), false, 'pre-pool A -> C must remain persisted when next listPrs fails');
+  const preLedger = JSON.parse(readFileSync(join(d2, 'wake/reviews/claude-pool.json'), 'utf8'));
+  assert.ok(Object.values(preLedger.superseded ?? {}).some(s => s.pr === 88 && s.currentSha === pc), 'pre-pool ledger must persist A -> C supersession');
+});

@@ -194,7 +194,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
       const savedEntry = persistedSuperseded?.[jid];
       const matchesPr = job.pr != null && savedEntry?.pr === job.pr;
       const newerThanSaved = Number.isFinite(savedEntry?.supersededByAt) && job.latestExplicitPrCreated > savedEntry.supersededByAt;
-      if ((job.isCurrentHead || newerThanSaved) && matchesPr) {
+      if (!job.superseded && (job.isCurrentHead || newerThanSaved) && matchesPr) {
         superseded.push({ jobId: jid, ids: job.handoffs.map(h => h.id), sha: job.sha, state: 'clear-superseded' });
         handoffs.push(job.handoffs[0]);
         continue;
@@ -428,7 +428,12 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     const matchesSavedPr = job.pr != null && savedSuperseded?.pr === job.pr;
     const newerThanSaved = Number.isFinite(savedSuperseded?.supersededByAt) && (job.latestExplicitPrCreated ?? 0) > savedSuperseded.supersededByAt;
     let knownSuperseded = job.superseded ?? (matchesSavedPr && !newerThanSaved ? savedSuperseded : null);
-    if ((job.isCurrentHead || newerThanSaved) && matchesSavedPr) {
+    if (job.superseded) {
+      // Newly established supersession takes precedence over clearing a saved record (e.g. A -> B -> A -> C).
+      // Persist supersession independently of existing ledger entries so failed/needs-review/diff-unavailable
+      // entries never resume primary fallback after PR close or transient listPrs failure.
+      persistSuperseded(id, job.superseded);
+    } else if ((job.isCurrentHead || newerThanSaved) && matchesSavedPr) {
       // Clear stale supersession when an authoritative PR lookup shows this SHA is HEAD again
       // or a fresh explicit re-review request arrives after the superseding request.
       if (!dry) {
@@ -436,11 +441,7 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
         if (Object.keys(state.superseded).length === 0) delete state.superseded;
         changed = true;
       }
-      knownSuperseded = job.superseded ?? null;
-    } else if (job.superseded) {
-      // Persist supersession independently of existing ledger entries so failed/needs-review/diff-unavailable
-      // entries never resume primary fallback after PR close or transient listPrs failure.
-      persistSuperseded(id, job.superseded);
+      knownSuperseded = null;
     }
     // Never re-run an already accepted or ambiguous parent-thread delivery.
     if (job.handoffs.some(h => dispatched.has(handoffKey(h)))) {
