@@ -154,18 +154,24 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
       const [pr] = allPrs;
       if (!hasConflict && idPrs.length > 0 && allPrs.size === 1 && pr) {
         job.pr = pr;
+        job.latestExplicitPrCreated = Math.max(0, ...job.handoffs
+          .filter(h => {
+            const hi = handoffPrInfo(h, false, repo);
+            return hi.kind === 'pr' && hi.pr === pr;
+          })
+          .map(h => Date.parse(h.createdAt) || 0));
         if (openPrHeads?.has(pr)) {
           const currentSha = openPrHeads.get(pr);
           if (currentSha !== job.sha) {
             // Only supersede when a strictly newer eligible review request for the same PR already targets currentSha.
-            // Never rely on git ancestry alone: after a force-push revert (A -> B -> A), a stale listing of B would
-            // wrongly supersede a fresh request for A.
+            // Use the same explicit-PR timestamp basis as persisted supersession so plain follow-ups produce identical
+            // decisions on the first pass and after persistence.
             const latestJobCreated = Math.max(...job.handoffs.map(h => Date.parse(h.createdAt) || 0));
             const newerHeadTimes = board.handoffs
               .filter(h => {
                 if (!reviewable(h) || !job.handoffs.some(orig => orig.toAgent === h.toAgent)) return false;
                 if (h.commitSha.toLowerCase() !== currentSha) return false;
-                if (!(Date.parse(h.createdAt) > latestJobCreated)) return false;
+                if (!(Date.parse(h.createdAt) > job.latestExplicitPrCreated)) return false;
                 const hi = handoffPrInfo(h, false, repo);
                 return hi.kind === 'pr' && hi.pr === pr;
               })
@@ -182,12 +188,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
       }
     }
     job.latestCreated ??= Math.max(...job.handoffs.map(h => Date.parse(h.createdAt) || 0));
-    job.latestExplicitPrCreated = Math.max(0, ...job.handoffs
-      .filter(h => {
-        const hi = handoffPrInfo(h, false, repo);
-        return hi.kind === 'pr' && hi.pr === job.pr;
-      })
-      .map(h => Date.parse(h.createdAt) || 0));
+    job.latestExplicitPrCreated ??= 0;
     const prePool = !pool || job.created <= Date.parse(pool.since);
     if (prePool && pool) {
       const jid = createHash('sha256').update(job.id).digest('hex');

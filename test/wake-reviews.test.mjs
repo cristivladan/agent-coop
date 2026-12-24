@@ -1402,4 +1402,25 @@ test('regression: newly established supersession A -> B -> A -> C takes preceden
   assert.equal(primarySent.some(m => m.includes('pr88-a2') || m.includes(pa)), false, 'pre-pool A -> C must remain persisted when next listPrs fails');
   const preLedger = JSON.parse(readFileSync(join(d2, 'wake/reviews/claude-pool.json'), 'utf8'));
   assert.ok(Object.values(preLedger.superseded ?? {}).some(s => s.pr === 88 && s.currentSha === pc), 'pre-pool ledger must persist A -> C supersession');
+
+  // 3) First-pass consistency: explicit A, newer HEAD B, then plain follow-up for A all arrive before first pass.
+  const { dir: d3, put: put3, request: req3, step: step3 } = fixture(t);
+  const { cwd: cwd3, commits: c3 } = repository(d3, 2);
+  const [fa, fb] = c3;
+  put3('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, since: poolSince, maxPerDay: 5 } }], options: { quietSec: 0, retryMin: 10 } });
+  req3('pr66-a', { toAgent: 'claude', commitSha: fa, goal: 'Review PR #66', createdAt: new Date(base - 5000).toISOString() });
+  req3('pr66-b', { toAgent: 'claude', commitSha: fb, goal: 'Review PR #66', createdAt: new Date(base - 4000).toISOString() });
+  req3('plain-followup-66', { toAgent: 'claude', commitSha: fa, goal: 'please check again', createdAt: new Date(base - 3000).toISOString() });
+  const tasks3 = new Map();
+  let launches3 = 0;
+  const session3 = async (_, __, prompt) => {
+    launches3++;
+    const match = prompt.match(/"sha":"([a-f0-9]{40})"/);
+    return { sha: match ? match[1] : fb, verdict: 'approve', summary: 'ok' };
+  };
+  const [fp] = await step3({ session: session3, tasks: tasks3, listPrs: async () => [{ number: 66, headRefOid: fb }] }, { cwd: cwd3 });
+  await Promise.all(tasks3.values());
+  assert.equal(fp.reviews.find(r => r.sha === fa)?.state, 'superseded', 'first-pass supersession must ignore plain follow-up timestamp just like persisted supersession');
+  assert.equal(fp.reviews.find(r => r.sha === fb)?.state, 'reviewed');
+  assert.equal(launches3, 1);
 });
