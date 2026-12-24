@@ -1432,29 +1432,35 @@ test('regression: extractPrNumber catches PR1152 and PRs 1151 and 1152, and cros
   assert.equal(extractPrNumber({ id: 'pr1151-old', goal: 'Review PRs 1151 and 1152' }), null);
   assert.equal(extractPrNumber({ id: 'pr1152-single', goal: 'Review PR1152' }), 1152);
 
-  // Cross-author supersession guard: Bob's newer HEAD request must NOT suppress Alice's review.
+  // Isolate cross-author, foreign-repo shorthand, and same-repo multi-PR shorthand onto separate SHAs.
   const { dir, put, request, step } = fixture(t);
-  const { cwd, commits } = repository(dir, 2);
-  const [shaA, shaB] = commits;
+  const { cwd, commits } = repository(dir, 4);
+  const [shaCross, shaForeign, shaSameRepoMulti, shaHead] = commits;
   const base = Date.now();
-  put('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, since: new Date(base - 10_000).toISOString(), maxPerDay: 5 } }], options: { quietSec: 0, retryMin: 10 } });
-  request('pr55-alice-a', { fromAgent: 'alice', toAgent: 'claude', commitSha: shaA, goal: 'Review PR #55', createdAt: new Date(base - 3000).toISOString() });
-  request('pr55-bob-b', { fromAgent: 'bob', toAgent: 'claude', commitSha: shaB, goal: 'Review PR #55', createdAt: new Date(base - 1000).toISOString() });
-  // Foreign repo shorthand must never be classified as local PR #12 and suppressed by a newer local PR #12 request.
-  request('pr12-foreign', { fromAgent: 'alice', toAgent: 'claude', commitSha: shaA, goal: 'Review other/repo#12', createdAt: new Date(base - 2500).toISOString() });
-  request('pr12-local', { fromAgent: 'alice', toAgent: 'claude', commitSha: shaB, goal: 'Review example/repo#12', createdAt: new Date(base - 500).toISOString() });
+  put('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, since: new Date(base - 10_000).toISOString(), maxPerDay: 10 } }], options: { quietSec: 0, retryMin: 10 } });
+  request('pr55-alice-a', { fromAgent: 'alice', toAgent: 'claude', commitSha: shaCross, goal: 'Review PR #55', createdAt: new Date(base - 4000).toISOString() });
+  request('pr55-bob-b', { fromAgent: 'bob', toAgent: 'claude', commitSha: shaHead, goal: 'Review PR #55', createdAt: new Date(base - 1000).toISOString() });
+  request('pr12-foreign', { fromAgent: 'alice', toAgent: 'claude', commitSha: shaForeign, goal: 'Review other/repo#12', createdAt: new Date(base - 3500).toISOString() });
+  request('pr12-same-repo-multi', { fromAgent: 'alice', toAgent: 'claude', commitSha: shaSameRepoMulti, goal: 'Review PR #12 and example/repo#13', createdAt: new Date(base - 3000).toISOString() });
+  request('pr12-local', { fromAgent: 'alice', toAgent: 'claude', commitSha: shaHead, goal: 'Review example/repo#12', createdAt: new Date(base - 500).toISOString() });
   const tasks = new Map();
   const seen = [];
   const session = async (_, __, prompt) => {
     const match = prompt.match(/"sha":"([a-f0-9]{40})"/);
     if (match) seen.push(match[1]);
-    return { sha: match ? match[1] : shaB, verdict: 'approve', summary: 'ok' };
+    return { sha: match ? match[1] : shaHead, verdict: 'approve', summary: 'ok' };
   };
-  const [res] = await step({ session, tasks, listPrs: async () => [{ number: 55, headRefOid: shaB }, { number: 12, headRefOid: shaB }] }, { cwd });
+  const [res] = await step({ session, tasks, listPrs: async () => [{ number: 55, headRefOid: shaHead }, { number: 12, headRefOid: shaHead }] }, { cwd });
   await Promise.all(tasks.values());
-  assert.notEqual(res.reviews.find(r => r.sha === shaA)?.state, 'superseded', 'Bob request must not supersede Alice review');
-  assert.notEqual(res.reviews.find(r => r.ids?.includes('pr12-foreign'))?.state, 'superseded', 'foreign repo shorthand other/repo#12 must not be superseded by local PR #12');
-  assert.ok(seen.includes(shaA) && seen.includes(shaB));
+  // Run additional passes to drain jobs queued behind pool.maxParallel (2).
+  for (let passIdx = 0; passIdx < 3; passIdx++) {
+    await step({ session, tasks, listPrs: async () => [{ number: 55, headRefOid: shaHead }, { number: 12, headRefOid: shaHead }] }, { cwd });
+    await Promise.all(tasks.values());
+  }
+  assert.notEqual(res.reviews.find(r => r.sha === shaCross)?.state, 'superseded', 'Bob request must not supersede Alice review');
+  assert.notEqual(res.reviews.find(r => r.sha === shaForeign)?.state, 'superseded', 'foreign repo shorthand other/repo#12 must not be superseded by local PR #12');
+  assert.notEqual(res.reviews.find(r => r.sha === shaSameRepoMulti)?.state, 'superseded', 'same-repo multi-PR shorthand PR #12 and example/repo#13 must be a conflict, not superseded');
+  assert.ok(seen.includes(shaCross) && seen.includes(shaForeign) && seen.includes(shaSameRepoMulti) && seen.includes(shaHead));
 });
 
 test('regression: pendingLimitAccepted in target memory recovers and prevents duplicate review across rollover', async t => {

@@ -68,14 +68,18 @@ export function extractPrNumber(h) {
 /** Classify a handoff's PR scope using one rule: unambiguous PR number, no PR ref, or conflicting/multi-PR ref. */
 function handoffPrInfo(h, groupHasExplicitPr = false, repo = null) {
   const text = requestText(h);
+  const sameRepoPrs = [];
   if (repo) {
     const expectedRepo = repo.toLowerCase();
     for (const [, urlRepo] of text.matchAll(/github\.com\/([^/\s]+\/[^/\s]+)\/pull\/\d+\b/gi)) {
       if (urlRepo.toLowerCase() !== expectedRepo) return { kind: 'conflict' };
     }
-    // Catch repository-qualified shorthand such as `other/repo#12` (ignoring URLs/paths already matched).
-    for (const [, shortRepo] of text.matchAll(/(?<![\w/.-])([a-z0-9_.-]+\/[a-z0-9_.-]+)#\d+\b/gi)) {
+    // Catch repository-qualified shorthand such as `other/repo#12`, and record matching same-repo `#N`
+    // numbers so multi-PR requests like `Review PR #12 and example/repo#13` are always treated as conflicts.
+    for (const [, shortRepo, num] of text.matchAll(/(?<![\w/.-])([a-z0-9_.-]+\/[a-z0-9_.-]+)#(\d+)\b/gi)) {
       if (shortRepo.toLowerCase() !== expectedRepo) return { kind: 'conflict' };
+      const n = Number(num);
+      if (Number.isInteger(n) && n > 0) sameRepoPrs.push(n);
     }
   }
   const explicitPr = Number.isInteger(h?.prNumber) && h.prNumber > 0 ? h.prNumber : null;
@@ -84,6 +88,7 @@ function handoffPrInfo(h, groupHasExplicitPr = false, repo = null) {
   if (explicitPr !== null && idFromName !== null && explicitPr !== idFromName) return { kind: 'conflict' };
   const idPr = explicitPr ?? idFromName;
   const textNums = textPrNumbers(text, { includeBareHash: idPr !== null || groupHasExplicitPr });
+  for (const n of sameRepoPrs) textNums.add(n);
   if (idPr !== null) {
     for (const n of textNums) if (n !== idPr) return { kind: 'conflict' };
     return { kind: 'pr', pr: idPr };

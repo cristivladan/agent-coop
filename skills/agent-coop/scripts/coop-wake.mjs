@@ -446,12 +446,11 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
           let sentOk = false;
           try {
             const outcome = await send(target, message(target, result), config);
-            // Persist pendingLimitAccepted in the very first memory write after send() resolves so a crash
-            // between the memory write and the review-ledger write never loses the recovery marker.
+            // Persist pendingLimitAccepted (including any previously unflushed markers) in the very first memory write
+            // after send() resolves so a crash between writes never loses the recovery marker.
             sentOk = true;
-            if (accepted.length) {
-              result.memory.pendingLimitAccepted = [...new Set([...(result.memory.pendingLimitAccepted ?? []), ...accepted])];
-            }
+            const carry = [...new Set([...(memory?.pendingLimitAccepted ?? []), ...(result.memory.pendingLimitAccepted ?? []), ...accepted])];
+            if (carry.length) result.memory.pendingLimitAccepted = carry;
             write(path, result.memory);
             if (outcome?.resume === 'failed') action = 'resume_failed';
           } catch { action = 'failed'; }
