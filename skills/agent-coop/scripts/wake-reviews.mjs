@@ -161,7 +161,8 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
             // same PR already targets currentSha, or git proves job.sha is an ancestor of currentSha.
             // A stale PR listing returning old A after a request for new B must never suppress B.
             const hasNewerHeadHandoff = board.handoffs.some(h => {
-              if (typeof h?.commitSha !== 'string' || h.commitSha.toLowerCase() !== currentSha) return false;
+              if (!reviewable(h) || !target.agents.includes(h.toAgent)) return false;
+              if (h.commitSha.toLowerCase() !== currentSha) return false;
               if (!(Date.parse(h.createdAt) > job.created)) return false;
               const hi = handoffPrInfo(h, false, repo);
               return (hi.kind === 'pr' || hi.kind === 'text-pr') && hi.pr === pr;
