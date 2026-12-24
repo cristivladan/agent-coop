@@ -214,24 +214,7 @@ async function openPrs(config) {
   return JSON.parse(stdout).filter((p) => !(config.skipPrs ?? []).includes(p.number));
 }
 
-function makeIsAncestor(cwd) {
-  const cache = new Map();
-  return (older, newer) => {
-    if (!fullShaCheck(older) || !fullShaCheck(newer)) return false;
-    const k = older + ':' + newer;
-    if (cache.has(k)) return cache.get(k);
-    let ok = false;
-    try {
-      execFileSync('git', ['merge-base', '--is-ancestor', older, newer], { cwd, stdio: 'ignore', windowsHide: true, timeout: 5000 });
-      ok = true;
-    } catch { ok = false; }
-    cache.set(k, ok);
-    return ok;
-  };
-}
-const fullShaCheck = (s) => typeof s === 'string' && /^[a-f0-9]{40}$/i.test(s);
-
-function splitForDelivery(dir, board, target, now, options, openPrHeads, repo, isAncestor) {
+function splitForDelivery(dir, board, target, now, options, openPrHeads, repo) {
   let persistedSuperseded;
   if (target.reviewPool) {
     try {
@@ -245,7 +228,7 @@ function splitForDelivery(dir, board, target, now, options, openPrHeads, repo, i
       const created = Date.parse(h.createdAt);
       return (!target.reviewPool || created <= Date.parse(target.reviewPool.since)) && created <= active.get(h.toAgent);
     };
-    return splitReviews(board, target, now, options, { consumed, openPrHeads, persistedSuperseded, repo, isAncestor });
+    return splitReviews(board, target, now, options, { consumed, openPrHeads, persistedSuperseded, repo });
   }
   const items = readJson(join(dir, 'wake', target.name + '.json'), {}).items ?? {};
   const acks = new Map(board.handoffs.filter(h => h.mode === 'ack').map(h => [h.id, h]));
@@ -256,7 +239,7 @@ function splitForDelivery(dir, board, target, now, options, openPrHeads, repo, i
     if (items[id]?.state === 'confirmed' || (reply?.fromAgent === h.toAgent && reply.toAgent === h.fromAgent
         && Date.parse(reply.createdAt) >= sentAt)) return sentAt;
   };
-  return splitReviews(board, target, now, options, { confirmedDispatch, openPrHeads, persistedSuperseded, repo, isAncestor });
+  return splitReviews(board, target, now, options, { confirmedDispatch, openPrHeads, persistedSuperseded, repo });
 }
 
 // A queue acceptance is durable. Never enqueue it again to recover a missing receipt.
@@ -416,8 +399,7 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
       const receipts = target.via === 'codex' && !target.architect;
       const memory = receipts ? null : readJson(path, null);
       const routing = snapshot.reviewError ? { ...target, reviewPool: undefined } : target;
-      const isAncestor = routing.reviewPool ? makeIsAncestor(resolve(flags.cwd ?? process.cwd())) : undefined;
-      const board = splitForDelivery(dir, snapshot, routing, now, options, openPrHeads, config.repo, isAncestor);
+      const board = splitForDelivery(dir, snapshot, routing, now, options, openPrHeads, config.repo);
       const reviews = routing.reviewPool && !(architectConflict && target.architect)
         ? scheduleReviews({ dir, cwd: resolve(flags.cwd ?? process.cwd()), target, board,
           config, options, now, dry, tasks, session,

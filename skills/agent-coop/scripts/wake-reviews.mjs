@@ -89,7 +89,7 @@ function handoffPrInfo(h, groupHasExplicitPr = false, repo = null) {
   return { kind: 'none' };
 }
 
-export function splitReviews(board, target, now, options, { consumed, confirmedDispatch, onlyVerdicts = false, openPrHeads, persistedSuperseded, repo, isAncestor } = {}) {
+export function splitReviews(board, target, now, options, { consumed, confirmedDispatch, onlyVerdicts = false, openPrHeads, persistedSuperseded, repo } = {}) {
   const pool = target.reviewPool;
   const cutoff = Math.max(Date.parse(target.since) || 0, now - options.maxAgeHours * 3600000);
   const groups = new Map(), resolved = new Set(), confirmedThrough = new Map();
@@ -157,21 +157,23 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
         if (openPrHeads?.has(pr)) {
           const currentSha = openPrHeads.get(pr);
           if (currentSha !== job.sha) {
-            // Only supersede when there is evidence job.sha is obsolete: either a strictly newer handoff for the
-            // same PR already targets currentSha, or git proves job.sha is an ancestor of currentSha.
-            // A stale PR listing returning old A after a request for new B must never suppress B.
+            // Only supersede when a strictly newer eligible review request for the same PR already targets currentSha.
+            // Never rely on git ancestry alone: after a force-push revert (A -> B -> A), a stale listing of B would
+            // wrongly supersede a fresh request for A.
             const latestJobCreated = Math.max(...job.handoffs.map(h => Date.parse(h.createdAt) || 0));
-            const hasNewerHeadHandoff = board.handoffs.some(h => {
-              if (!reviewable(h) || !target.agents.includes(h.toAgent)) return false;
-              if (h.commitSha.toLowerCase() !== currentSha) return false;
-              if (!(Date.parse(h.createdAt) > latestJobCreated)) return false;
-              const hi = handoffPrInfo(h, false, repo);
-              return hi.kind === 'pr' && hi.pr === pr;
-            });
-            const ancestorProven = typeof isAncestor === 'function' && Boolean(isAncestor(job.sha, currentSha));
-            if (hasNewerHeadHandoff || ancestorProven) {
-              job.superseded = { pr, currentSha };
+            const newerHeadTimes = board.handoffs
+              .filter(h => {
+                if (!reviewable(h) || !target.agents.includes(h.toAgent)) return false;
+                if (h.commitSha.toLowerCase() !== currentSha) return false;
+                if (!(Date.parse(h.createdAt) > latestJobCreated)) return false;
+                const hi = handoffPrInfo(h, false, repo);
+                return hi.kind === 'pr' && hi.pr === pr;
+              })
+              .map(h => Date.parse(h.createdAt) || 0);
+            if (newerHeadTimes.length > 0) {
+              job.superseded = { pr, currentSha, supersededByAt: Math.max(...newerHeadTimes) };
             }
+            job.latestCreated = latestJobCreated;
           } else {
             // Authoritative PR lookup confirms this SHA is HEAD again (e.g. force-push revert A -> B -> A).
             job.isCurrentHead = true;
@@ -179,17 +181,19 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
         }
       }
     }
+    job.latestCreated ??= Math.max(...job.handoffs.map(h => Date.parse(h.createdAt) || 0));
     const prePool = !pool || job.created <= Date.parse(pool.since);
     if (prePool && pool) {
       const jid = createHash('sha256').update(job.id).digest('hex');
       const savedEntry = persistedSuperseded?.[jid];
       const matchesPr = job.pr != null && savedEntry?.pr === job.pr;
-      if (job.isCurrentHead && matchesPr) {
+      const newerThanSaved = Number.isFinite(savedEntry?.supersededByAt) && job.latestCreated > savedEntry.supersededByAt;
+      if ((job.isCurrentHead || newerThanSaved) && matchesPr) {
         superseded.push({ jobId: jid, ids: job.handoffs.map(h => h.id), sha: job.sha, state: 'clear-superseded' });
         handoffs.push(job.handoffs[0]);
         continue;
       }
-      const saved = !job.isCurrentHead && matchesPr ? savedEntry : null;
+      const saved = !job.isCurrentHead && !newerThanSaved && matchesPr ? savedEntry : null;
       const effective = job.superseded ?? saved ?? null;
       if (effective) {
         superseded.push({ jobId: jid, ids: job.handoffs.map(h => h.id), sha: job.sha, ...effective, state: 'superseded' });
@@ -399,14 +403,15 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     if (dry) return;
     state.superseded ??= {};
     const prev = state.superseded[id];
-    if (!prev || prev.pr !== info.pr || prev.currentSha !== info.currentSha || !Number.isFinite(prev.at)) {
+    const nextByAt = Number.isFinite(info.supersededByAt) ? info.supersededByAt : now;
+    if (!prev || prev.pr !== info.pr || prev.currentSha !== info.currentSha || !Number.isFinite(prev.at) || prev.supersededByAt !== nextByAt) {
       mkdirSync(home, { recursive: true });
-      state.superseded[id] = { pr: info.pr, currentSha: info.currentSha, at: now };
+      state.superseded[id] = { pr: info.pr, currentSha: info.currentSha, at: now, supersededByAt: nextByAt };
       changed = true;
     }
   };
   for (const s of supersededJobs) {
-    if (s.jobId) persistSuperseded(s.jobId, { pr: s.pr, currentSha: s.currentSha });
+    if (s.jobId) persistSuperseded(s.jobId, s);
   }
   for (const job of board.requests) {
     const id = jobId(job);
@@ -415,15 +420,17 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     jobs.push(row);
     const savedSuperseded = state.superseded?.[id];
     const matchesSavedPr = job.pr != null && savedSuperseded?.pr === job.pr;
-    let knownSuperseded = job.superseded ?? (matchesSavedPr ? savedSuperseded : null);
-    if (job.isCurrentHead && matchesSavedPr) {
-      // Clear stale supersession when an authoritative PR lookup shows this SHA is HEAD again.
+    const newerThanSaved = Number.isFinite(savedSuperseded?.supersededByAt) && (job.latestCreated ?? 0) > savedSuperseded.supersededByAt;
+    let knownSuperseded = job.superseded ?? (matchesSavedPr && !newerThanSaved ? savedSuperseded : null);
+    if ((job.isCurrentHead || newerThanSaved) && matchesSavedPr) {
+      // Clear stale supersession when an authoritative PR lookup shows this SHA is HEAD again
+      // or a fresh explicit re-review request arrives after the superseding request.
       if (!dry) {
         delete state.superseded[id];
         if (Object.keys(state.superseded).length === 0) delete state.superseded;
         changed = true;
       }
-      knownSuperseded = null;
+      knownSuperseded = job.superseded ?? null;
     } else if (job.superseded) {
       // Persist supersession independently of existing ledger entries so failed/needs-review/diff-unavailable
       // entries never resume primary fallback after PR close or transient listPrs failure.

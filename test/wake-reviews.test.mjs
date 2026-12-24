@@ -1009,7 +1009,8 @@ test('regression: extractPrNumber rejects conflicting PR-prefixed IDs and multi-
   const t0 = Date.now();
   request('pr1151-conflict', { commitSha: conflictSha, goal: 'Review PR #1151 and PR #1152', createdAt: new Date(t0 - 3000).toISOString() });
   request('other-fix', { commitSha: incidentalSha, goal: 'Fix regression from PR #1151', createdAt: new Date(t0 - 2000).toISOString() });
-  request('pr1151-stale', { commitSha: staleSha, goal: 'Review PR #1151', createdAt: new Date(t0 - 1000).toISOString() });
+  request('pr1151-stale', { commitSha: staleSha, goal: 'Review PR #1151', createdAt: new Date(t0 - 1500).toISOString() });
+  request('pr1151-current', { commitSha: headSha, goal: 'Review PR #1151', createdAt: new Date(t0 - 1000).toISOString() });
   // Seed an interrupted ledger entry for staleSha so superseding must NOT hide its manual-inspection attention.
   const { createHash } = await import('node:crypto');
   const staleKey = createHash('sha256').update(JSON.stringify(['alice', 'codex', staleSha]).toLowerCase()).digest('hex');
@@ -1181,32 +1182,33 @@ test('regression: --review-only cap does not strand jobs across day rollover and
 
   // Regression: sequential non-overlapping supersede updates persisted PR number/head, and plain follow-up keeps PR scoping.
   const seqSha = '9'.repeat(40);
-  request('pr201-old', { toAgent: 'claude', commitSha: seqSha, goal: 'Review PR #201', createdAt: new Date(Date.now() - 400).toISOString() });
-  request('pr201-head', { toAgent: 'claude', commitSha: commits[0], goal: 'Review PR #201', createdAt: new Date(Date.now() - 350).toISOString() });
+  const seqT0 = Date.now();
+  request('pr201-old', { toAgent: 'claude', commitSha: seqSha, goal: 'Review PR #201', createdAt: new Date(seqT0 - 400).toISOString() });
+  request('pr201-head', { toAgent: 'claude', commitSha: commits[0], goal: 'Review PR #201', createdAt: new Date(seqT0 - 300).toISOString() });
   await step({ session, tasks, listPrs: async () => [{ number: 201, headRefOid: commits[0] }] }, { cwd });
   const seqKey = createHash('sha256').update(JSON.stringify(['alice', 'claude', seqSha]).toLowerCase()).digest('hex');
   assert.equal(JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8')).superseded[seqKey].pr, 201);
-  // Plain follow-up without PR number must NOT break PR #201 supersession.
-  request('plain-followup', { toAgent: 'claude', commitSha: seqSha, goal: 'please look again', createdAt: new Date(Date.now() - 300).toISOString() });
+  // Plain follow-up without PR number (before pr201-head) must NOT break PR #201 supersession.
+  request('plain-followup', { toAgent: 'claude', commitSha: seqSha, goal: 'please look again', createdAt: new Date(seqT0 - 350).toISOString() });
   const [plainSup] = await step({ session, tasks, listPrs: async () => [{ number: 201, headRefOid: commits[0] }] }, { cwd });
   assert.equal(plainSup.reviews.find(r => r.sha === seqSha).state, 'superseded', 'null PR follow-up must not revive superseded SHA');
   // Expire PR #201 handoffs and supersede same SHA on PR #202: saved entry MUST update to PR #202.
   rmSync(join(dir, 'handoffs/pr201-old.json'));
   rmSync(join(dir, 'handoffs/pr201-head.json'));
   rmSync(join(dir, 'handoffs/plain-followup.json'));
-  request('pr202-old', { toAgent: 'claude', commitSha: seqSha, goal: 'Review PR #202', createdAt: new Date(Date.now() - 100).toISOString() });
-  request('pr202-head', { toAgent: 'claude', commitSha: commits[1], goal: 'Review PR #202', createdAt: new Date(Date.now() - 80).toISOString() });
+  request('pr202-old', { toAgent: 'claude', commitSha: seqSha, goal: 'Review PR #202', createdAt: new Date(seqT0 - 200).toISOString() });
+  request('pr202-head', { toAgent: 'claude', commitSha: commits[1], goal: 'Review PR #202', createdAt: new Date(seqT0 - 100).toISOString() });
   await step({ session, tasks, listPrs: async () => [{ number: 202, headRefOid: commits[1] }] }, { cwd });
   const seqSaved = JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8')).superseded[seqKey];
   assert.equal(seqSaved.pr, 202);
   assert.equal(seqSaved.currentSha, commits[1]);
   // Regression: a plain 'batch' handoff naming a different PR #203 conflicts with pr202-old and must NOT be superseded.
-  request('batch', { toAgent: 'claude', commitSha: seqSha, goal: 'Review PR #203', createdAt: new Date(Date.now() - 50).toISOString() });
+  request('batch', { toAgent: 'claude', commitSha: seqSha, goal: 'Review PR #203', createdAt: new Date(seqT0 - 150).toISOString() });
   const [conflictBatch] = await step({ session, tasks, listPrs: async () => [{ number: 202, headRefOid: commits[1] }, { number: 203, headRefOid: seqSha }] }, { cwd, 'dry-run': true });
   assert.notEqual(conflictBatch.reviews.find(r => r.sha === seqSha)?.state, 'superseded', 'conflicting non-PR-id handoff must not inherit supersession');
   rmSync(join(dir, 'handoffs/batch.json'));
-  // Regression: a follow-up with no PR-prefix ID naming the SAME PR #202 keeps PR #202 supersession.
-  request('same-pr-followup', { toAgent: 'claude', commitSha: seqSha, goal: 'Ping on PR #202', createdAt: new Date(Date.now() - 40).toISOString() });
+  // Regression: a follow-up with no PR-prefix ID naming the SAME PR #202 (before pr202-head) keeps PR #202 supersession.
+  request('same-pr-followup', { toAgent: 'claude', commitSha: seqSha, goal: 'Ping on PR #202', createdAt: new Date(seqT0 - 140).toISOString() });
   const [samePrSup] = await step({ session, tasks, listPrs: async () => [{ number: 202, headRefOid: commits[1] }] }, { cwd, 'dry-run': true });
   assert.equal(samePrSup.reviews.find(r => r.sha === seqSha)?.state, 'superseded', 'same-PR follow-up without PR-prefixed ID must keep supersession');
   rmSync(join(dir, 'handoffs/same-pr-followup.json'));
@@ -1319,4 +1321,10 @@ test('regression: superseded state survives PR close and listPrs failure, failed
   await Promise.all(tasks.values());
   assert.equal(recovered.reviews.find(r => r.sha === capSha).state, 'reviewed');
   assert.equal(launches, 2);
+
+  // After A -> B -> A revert with a fresh explicit request for A, even a failing listPrs MUST clear saved supersession.
+  request('pr99-reask-a', { toAgent: 'claude', commitSha: staleSha, goal: 'Review PR #99', createdAt: new Date(t0 + 5000).toISOString() });
+  const [afterReaskErr] = await step({ session, tasks, listPrs: async () => { throw new Error('gh still down'); } }, { cwd });
+  await Promise.all(tasks.values());
+  assert.notEqual(afterReaskErr.reviews.find(r => r.sha === staleSha)?.state, 'superseded', 'fresh explicit re-review request after revert must override saved supersession even when listPrs fails');
 });
