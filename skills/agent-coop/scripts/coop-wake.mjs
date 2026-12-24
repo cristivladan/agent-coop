@@ -215,6 +215,12 @@ async function openPrs(config) {
 }
 
 function splitForDelivery(dir, board, target, now, options, openPrHeads) {
+  let persistedSuperseded;
+  if (target.reviewPool) {
+    try {
+      persistedSuperseded = readJson(join(dir, 'wake', 'reviews', target.name + '.json'), {}).superseded;
+    } catch { /* Handled by scheduleReviews. */ }
+  }
   if (target.via !== 'codex' || target.architect) {
     const active = new Map(target.agents.map(a => [a, lastActive(board, [a])]));
     const consumed = h => {
@@ -222,7 +228,7 @@ function splitForDelivery(dir, board, target, now, options, openPrHeads) {
       const created = Date.parse(h.createdAt);
       return (!target.reviewPool || created <= Date.parse(target.reviewPool.since)) && created <= active.get(h.toAgent);
     };
-    return splitReviews(board, target, now, options, { consumed, openPrHeads });
+    return splitReviews(board, target, now, options, { consumed, openPrHeads, persistedSuperseded });
   }
   const items = readJson(join(dir, 'wake', target.name + '.json'), {}).items ?? {};
   const acks = new Map(board.handoffs.filter(h => h.mode === 'ack').map(h => [h.id, h]));
@@ -233,7 +239,7 @@ function splitForDelivery(dir, board, target, now, options, openPrHeads) {
     if (items[id]?.state === 'confirmed' || (reply?.fromAgent === h.toAgent && reply.toAgent === h.fromAgent
         && Date.parse(reply.createdAt) >= sentAt)) return sentAt;
   };
-  return splitReviews(board, target, now, options, { confirmedDispatch, openPrHeads });
+  return splitReviews(board, target, now, options, { confirmedDispatch, openPrHeads, persistedSuperseded });
 }
 
 // A queue acceptance is durable. Never enqueue it again to recover a missing receipt.
@@ -332,10 +338,13 @@ function reviewAttention(board, jobs) {
   if (board.reviewLimit) {
     messages.push(`Review daily cap reached (${board.reviewLimit.sent}/${board.reviewLimit.maxPerDay}) · ${board.reviewLimit.shas.join(', ')}`);
   }
-  const superseded = jobs.filter(j => j.state === 'superseded').map(j => `${j.sha.slice(0, 8)}→${j.currentSha.slice(0, 8)}`);
-  if (superseded.length) messages.push('Superseded stale review skipped · ' + superseded.join(', '));
   if (board.selfReviews.size) messages.push('Self-review skipped, select an independent reviewer · ' + [...board.selfReviews].join(', '));
   return messages.join(' / ');
+}
+
+function supersededNotice(jobs) {
+  const superseded = jobs.filter(j => j.state === 'superseded').map(j => `${j.sha.slice(0, 8)}→${j.currentSha.slice(0, 8)}`);
+  return superseded.length ? 'Superseded stale review skipped · ' + superseded.join(', ') : '';
 }
 
 export async function pass(dir, flags, { workers, send = deliver, tasks, session, listPrs = openPrs } = {}) {
@@ -421,35 +430,42 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
         }
         if (action === 'send' && !dry) {
           attempted = true;
+          let sentOk = false;
           try {
             const outcome = await send(target, message(target, result), config);
             write(path, result.memory);
             if (outcome?.resume === 'failed') action = 'resume_failed';
-            else {
-              const accepted = reviews
-                .filter(r => r.state === 'limit' && r.fallback === 'primary' && r.limitFallbackId
-                  && r.ids?.some(id => (result.mail ?? []).some(m => m.id === id)))
-                .map(r => r.limitFallbackId);
-              if (accepted.length) recordLimitFallbackAccepted(dir, target.name, accepted, now);
-            }
+            else sentOk = true;
           } catch { action = 'failed'; }
+          if (sentOk) {
+            const accepted = reviews
+              .filter(r => r.state === 'limit' && r.fallback === 'primary' && r.limitFallbackId
+                && r.ids?.some(id => (result.mail ?? []).some(m => m.id === id)))
+              .map(r => r.limitFallbackId);
+            if (accepted.length) {
+              try { recordLimitFallbackAccepted(dir, target.name, accepted, now); }
+              catch { board.reviewError ??= 'Review state update failed for ' + target.name; }
+            }
+          }
         }
         row = { action, ...(why ? { why } : {}), mail: (result.mail ?? []).map(m => m.id), prs: (result.untested ?? []).map(p => p.number) };
       }
       if (reviews.length) row.reviews = reviews;
       if (board.reviewError) row.reviewError = board.reviewError;
-      const attention = reviewAttention(board, reviews);
+      const attention = [reviewAttention(board, reviews), supersededNotice(reviews)].filter(Boolean).join(' / ');
       if (attention) row.reviewAttention = attention;
       const reported = { target: target.name, ...row, ...(dry ? wakeHealth(dir, target.name, now) : {}) };
       report.push(reported);
       if (!dry) {
         const heartbeat = () => {
-          const warning = reviewAttention(board, reviews);
+          const critical = reviewAttention(board, reviews);
+          const skipped = supersededNotice(reviews);
+          const warning = [critical, skipped].filter(Boolean).join(' / ');
           if (warning) reported.reviewAttention = warning;
           const activeReviews = reviews.filter(r => r.state !== 'superseded');
-          const shownReviews = activeReviews.length ? activeReviews : reviews;
-          const summary = row.reviewError ?? (warning
-            || shownReviews.map(r => r.sha.slice(0, 8) + ' ' + r.state).join(', '));
+          const statusPart = activeReviews.map(r => r.sha.slice(0, 8) + ' ' + r.state).join(', ');
+          // Keep active running/reviewed states visible even when a stale superseded SHA is present.
+          const summary = row.reviewError ?? ([critical || statusPart, skipped].filter(Boolean).join(' / '));
           write(join(home, target.name + '.service.json'), { at: Date.now(), pid: process.pid, intervalSec, action: row.action,
             ...(row.why ? { why: row.why } : {}),
             ...(row.suppressedMail ? { suppressedMail: row.suppressedMail } : {}),

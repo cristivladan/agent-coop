@@ -79,7 +79,7 @@ function reliablePrNumber(h) {
   return idPr;
 }
 
-export function splitReviews(board, target, now, options, { consumed, confirmedDispatch, onlyVerdicts = false, openPrHeads } = {}) {
+export function splitReviews(board, target, now, options, { consumed, confirmedDispatch, onlyVerdicts = false, openPrHeads, persistedSuperseded } = {}) {
   const pool = target.reviewPool;
   const cutoff = Math.max(Date.parse(target.since) || 0, now - options.maxAgeHours * 3600000);
   const groups = new Map(), resolved = new Set(), confirmedThrough = new Map();
@@ -138,15 +138,23 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
         if (currentSha !== job.sha) {
           // Attach superseding metadata so scheduleJobs preserves existing ledger entries (running/unknown/failed).
           job.superseded = { pr, currentSha };
+        } else {
+          // Authoritative PR lookup confirms this SHA is HEAD again (e.g. force-push revert A -> B -> A).
+          job.isCurrentHead = true;
         }
       }
     }
-    if (job.superseded && (!pool || job.created <= Date.parse(pool.since))) {
+    const prePool = !pool || job.created <= Date.parse(pool.since);
+    if (prePool && pool) {
       const jid = createHash('sha256').update(job.id).digest('hex');
-      superseded.push({ jobId: jid, ids: job.handoffs.map(h => h.id), sha: job.sha, ...job.superseded, state: 'superseded' });
-      continue;
+      const saved = !job.isCurrentHead ? persistedSuperseded?.[jid] : null;
+      const effective = job.superseded ?? saved ?? null;
+      if (effective) {
+        superseded.push({ jobId: jid, ids: job.handoffs.map(h => h.id), sha: job.sha, ...effective, state: 'superseded' });
+        continue;
+      }
     }
-    if (!pool || job.created <= Date.parse(pool.since)) handoffs.push(job.handoffs[0]);
+    if (prePool) handoffs.push(job.handoffs[0]);
     else requests.push(job);
   }
   return { ...board, handoffs, resolved, selfReviews, superseded, requests: requests.sort((a, b) => a.created - b.created) };
@@ -335,8 +343,18 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     const entry = state.items[id];
     const row = { ids: job.handoffs.map(h => h.id), sha: job.sha };
     jobs.push(row);
-    const knownSuperseded = job.superseded ?? state.superseded?.[id] ?? null;
-    if (job.superseded && !entry) {
+    let knownSuperseded = job.superseded ?? state.superseded?.[id] ?? null;
+    if (job.isCurrentHead && state.superseded?.[id]) {
+      // Clear stale supersession when an authoritative PR lookup shows this SHA is HEAD again.
+      if (!dry) {
+        delete state.superseded[id];
+        if (Object.keys(state.superseded).length === 0) delete state.superseded;
+        changed = true;
+      }
+      knownSuperseded = null;
+    } else if (job.superseded) {
+      // Persist supersession independently of existing ledger entries so failed/needs-review/diff-unavailable
+      // entries never resume primary fallback after PR close or transient listPrs failure.
       persistSuperseded(id, job.superseded);
     }
     // Never re-run an already accepted or ambiguous parent-thread delivery.

@@ -1101,6 +1101,32 @@ test('regression: --review-only cap does not strand jobs across day rollover and
   assert.equal(staleRow.fallback, undefined, 'superseded failed entry must not fall back to primary');
   assert.equal(staleRow.currentSha, commits[0]);
   assert.equal(sent.length, 0);
+
+  // Persisted supersession on the existing failed entry must hold across PR close and listPrs failure.
+  const [p3Close] = await step({ session, tasks, listPrs: async () => [] }, { cwd });
+  assert.equal(p3Close.reviews.find(r => r.sha === staleSha).fallback, undefined);
+  assert.equal(sent.length, 0);
+  const [p3Err] = await step({ session, tasks, listPrs: async () => { throw new Error('gh down'); } }, { cwd });
+  assert.equal(p3Err.reviews.find(r => r.sha === staleSha).fallback, undefined);
+  assert.equal(sent.length, 0);
+
+  // Force-push revert A -> B -> A: authoritative HEAD evidence clears persisted supersession.
+  const [p3Reverted] = await step({ session, tasks, listPrs: async () => [{ number: 77, headRefOid: staleSha }] }, { cwd });
+  assert.equal(p3Reverted.reviews.find(r => r.sha === staleSha).fallback, 'primary');
+  assert.equal(p3Reverted.reviews.find(r => r.sha === staleSha).currentSha, undefined);
+
+  // Pre-pool.since superseded request must also stay suppressed after PR close and listPrs failure.
+  const since = new Date(Date.now() + 60000).toISOString();
+  const preSha = 'f'.repeat(40);
+  put('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, since, maxPerDay: 5 } }], options: { quietSec: 0, retryMin: 10 } });
+  request('pr88-pre', { toAgent: 'claude', commitSha: preSha, goal: 'Review PR #88', createdAt: new Date(Date.now() - 1000).toISOString() });
+  const [pre1] = await step({ session, tasks, listPrs: async () => [{ number: 88, headRefOid: commits[0] }] }, { cwd });
+  assert.equal(pre1.reviews.find(r => r.sha === preSha).state, 'superseded');
+  assert.equal(pre1.mail.includes('pr88-pre'), false);
+  const [preClosed] = await step({ session, tasks, listPrs: async () => [] }, { cwd });
+  assert.equal(preClosed.mail.includes('pr88-pre'), false);
+  const [preErr] = await step({ session, tasks, listPrs: async () => { throw new Error('gh timeout'); } }, { cwd });
+  assert.equal(preErr.mail.includes('pr88-pre'), false);
 });
 
 test('regression: superseded state survives PR close and listPrs failure, failed primary send recovers on rollover, and suppressedMail is in heartbeat', async t => {
