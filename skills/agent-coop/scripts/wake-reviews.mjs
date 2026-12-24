@@ -406,6 +406,9 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     if (running >= target.reviewPool.maxParallel) { row.state = 'waiting'; continue; }
     if (state.limitFallbackAccepted?.[id]) {
       row.state = 'primary';
+      // Keep the fallback visible to decide() until consumed or reviewed, while blocking a pool re-run.
+      // Using Math.max(acceptedAt, fallback.createdAt) ensures a newer handoff for the same SHA still delivers.
+      if (!reviewOnly) pushFallback(job, state.limitFallbackAccepted[id], row);
       continue;
     }
     if (state.sent >= maxPerDay) {

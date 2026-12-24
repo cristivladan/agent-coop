@@ -1051,11 +1051,18 @@ test('regression: limit fallback persists stable timestamp and does not re-revie
   const ledger2 = JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8'));
   assert.equal(ledger2.limitFallbackAt[capId], stableAt);
 
-  // Simulate day rollover: daily sent resets to 0, yet the already-delivered job must NOT re-launch in the pool.
+  // Simulate day rollover: daily sent resets to 0, yet the already-delivered job must NOT re-launch in the pool,
+  // and must remain visible to decide() until consumed/reviewed.
   ledger2.day = '2020-01-01';
   put('wake/reviews/claude-pool.json', ledger2);
-  await step({ session, tasks }, { cwd });
+  const [p3] = await step({ session, tasks }, { cwd });
   assert.equal(launches, 1, 'job that fell back and was accepted by primary must not re-run after daily reset');
+  assert.equal(p3.mail.includes('second'), true, 'accepted cap fallback must stay visible to decide() until consumed');
+  // A newer handoff for the same accepted SHA must also remain deliverable.
+  request('second-followup', { toAgent: 'claude', commitSha: commits[1], createdAt: new Date(Date.now() + 2000).toISOString() });
+  const [p4] = await step({ session, tasks }, { cwd });
+  assert.equal(launches, 1);
+  assert.equal(p4.mail.includes('second-followup'), true, 'newer request for same SHA must not be dropped');
 });
 
 test('regression: --review-only cap does not strand jobs across day rollover and superseded failed/limit entries do not fall back', async t => {
