@@ -494,7 +494,6 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
       if (!reviewOnly) pushFallback(job, state.limitFallbackAt?.[id] ?? state.limitFallbackAccepted?.[id] ?? now, row);
       continue;
     }
-    if (running >= target.reviewPool.maxParallel) { row.state = 'waiting'; continue; }
     if (state.sent >= maxPerDay) {
       row.state = 'limit';
       limitShas.push(job.sha.slice(0, 8));
@@ -516,6 +515,7 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
       }
       continue;
     }
+    if (running >= target.reviewPool.maxParallel) { row.state = 'waiting'; continue; }
     if (state.limitFallbackAt?.[id] && !dry) {
       delete state.limitFallbackAt[id];
       changed = true;

@@ -1521,3 +1521,37 @@ test('regression: pendingLimitAccepted in target memory recovers and prevents du
   const mem = JSON.parse(readFileSync(join(dir, 'wake/claude-pool.json'), 'utf8'));
   assert.equal(mem.pendingLimitAccepted, undefined, 'flushed pendingLimitAccepted must be cleared from target memory');
 });
+
+test('regression: daily cap check runs before maxParallel when both are exhausted', async t => {
+  for (const reviewOnly of [false, true]) {
+    const { dir, put, request, step } = fixture(t);
+    const { cwd, commits } = repository(dir, 2);
+    const [s1, s2] = commits;
+    const base = Date.now();
+    put('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, since: new Date(base - 10_000).toISOString(), maxPerDay: 1, maxParallel: 1 } }], options: { quietSec: 0, retryMin: 10 } });
+    request('cap-par-1', { fromAgent: 'antigravity', toAgent: 'claude', commitSha: s1, createdAt: new Date(base - 2000).toISOString() });
+    request('cap-par-2', { fromAgent: 'antigravity', toAgent: 'claude', commitSha: s2, createdAt: new Date(base - 1000).toISOString() });
+    let released = false;
+    let releaseFirst;
+    const tasks = new Map();
+    const session = async (_, __, prompt) => {
+      void prompt;
+      if (released) return { sha: s1, verdict: 'approve', summary: 'ok' };
+      return new Promise(resolve => {
+        releaseFirst = () => resolve({ sha: s1, verdict: 'approve', summary: 'ok' });
+      });
+    };
+    const send = async () => {};
+    try {
+      const [res] = await step({ session, tasks, send, listPrs: async () => [] }, { cwd, ...(reviewOnly ? { 'review-only': true } : {}) });
+      assert.equal(res.reviews.find(r => r.sha === s1)?.state, 'running');
+      assert.equal(res.reviews.find(r => r.sha === s2)?.state, 'limit', `second job must immediately report limit (not waiting) with reviewOnly=${reviewOnly}`);
+      if (!reviewOnly) assert.equal(res.reviews.find(r => r.sha === s2)?.fallback, 'primary');
+      else assert.equal(res.action, 'limit');
+    } finally {
+      released = true;
+      releaseFirst?.();
+      await Promise.all(tasks.values());
+    }
+  }
+});
