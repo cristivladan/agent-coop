@@ -142,7 +142,8 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
       }
     }
     if (job.superseded && (!pool || job.created <= Date.parse(pool.since))) {
-      superseded.push({ ids: job.handoffs.map(h => h.id), sha: job.sha, ...job.superseded, state: 'superseded' });
+      const jid = createHash('sha256').update(job.id).digest('hex');
+      superseded.push({ jobId: jid, ids: job.handoffs.map(h => h.id), sha: job.sha, ...job.superseded, state: 'superseded' });
       continue;
     }
     if (!pool || job.created <= Date.parse(pool.since)) handoffs.push(job.handoffs[0]);
@@ -258,7 +259,7 @@ async function runReview({ dir, cwd, job, target, config, session }) {
 
 // An unreadable job ledger may contain an outstanding launch. Preserve
 // the evidence and hold only this pool. Never reset it or replay the jobs.
-const jobStates = new Set(['running', 'unknown', 'reviewed', 'failed', 'diff-unavailable', 'needs-review', 'limit']);
+const jobStates = new Set(['running', 'unknown', 'reviewed', 'failed', 'diff-unavailable', 'needs-review']);
 function loadJobs(file) {
   const state = readJson(file, { items: {} });
   if (!state?.items || typeof state.items !== 'object' || Array.isArray(state.items)
@@ -312,12 +313,32 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     row.fallback = 'primary';
   };
   const limitShas = [];
-  for (const s of board.superseded ?? []) jobs.push(s);
+  const supersededJobs = [];
+  for (const s of board.superseded ?? []) {
+    jobs.push(s);
+    supersededJobs.push(s);
+  }
+  const persistSuperseded = (id, info) => {
+    if (dry) return;
+    state.superseded ??= {};
+    if (!state.superseded[id]) {
+      mkdirSync(home, { recursive: true });
+      state.superseded[id] = info;
+      changed = true;
+    }
+  };
+  for (const s of supersededJobs) {
+    if (s.jobId) persistSuperseded(s.jobId, { pr: s.pr, currentSha: s.currentSha });
+  }
   for (const job of board.requests) {
     const id = jobId(job);
     const entry = state.items[id];
     const row = { ids: job.handoffs.map(h => h.id), sha: job.sha };
     jobs.push(row);
+    const knownSuperseded = job.superseded ?? state.superseded?.[id] ?? null;
+    if (job.superseded && !entry) {
+      persistSuperseded(id, job.superseded);
+    }
     // Never re-run an already accepted or ambiguous parent-thread delivery.
     if (job.handoffs.some(h => dispatched.has(handoffKey(h)))) {
       row.state = 'primary';
@@ -335,40 +356,51 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     }
     if (entry) {
       row.state = entry.state;
-      if (job.superseded) {
+      if (knownSuperseded) {
         // Preserve ledger evidence and interrupted-job warnings, but never deliver a stale SHA to the primary.
-        row.currentSha = job.superseded.currentSha;
+        row.currentSha = knownSuperseded.currentSha;
         continue;
       }
-      // When a session cannot produce a verdict (or previously fell back due to cap), hand it back to the
+      // When a session cannot produce a verdict, hand it back to the
       // ordinary route using the stable recorded timestamp so activity delivery won't re-wake every pass.
-      if (['failed', 'needs-review', 'diff-unavailable', 'limit'].includes(entry.state)) {
-        if (entry.state === 'limit' && new Date(entry.at).toISOString().slice(0, 10) === day) {
-          limitShas.push(job.sha.slice(0, 8));
-        }
-        pushFallback(job, entry.at, row);
+      if (['failed', 'needs-review', 'diff-unavailable'].includes(entry.state)) {
+        if (!reviewOnly) pushFallback(job, entry.at, row);
       }
       continue;
     }
-    if (job.superseded) {
-      Object.assign(row, job.superseded, { state: 'superseded' });
+    if (knownSuperseded) {
+      Object.assign(row, knownSuperseded, { state: 'superseded' });
       continue;
     }
     if (running >= target.reviewPool.maxParallel) { row.state = 'waiting'; continue; }
+    if (state.limitFallbackAccepted?.[id]) {
+      row.state = 'primary';
+      continue;
+    }
     if (state.sent >= maxPerDay) {
       row.state = 'limit';
       limitShas.push(job.sha.slice(0, 8));
-      // Only persist limit fallback when the primary route will actually receive it; under --review-only
-      // or an unreachable primary, keep the job eligible for the pool on next-day reset or cap increase.
+      // Keep jobStates rollback-safe (no new terminal 'limit' item in state.items).
+      // Under --review-only or an unreachable primary, do not push a fallback; the job stays
+      // eligible in the pool after day rollover or a cap increase. Otherwise push with a stable
+      // fallback timestamp while capped; coop-wake records limitFallbackAccepted ONLY after
+      // send() succeeds so a failed send recovers on day rollover or cap raise.
       if (!reviewOnly && primaryReachable) {
-        if (!dry) {
+        const stableAt = state.limitFallbackAt?.[id] ?? now;
+        if (!dry && !state.limitFallbackAt?.[id]) {
           mkdirSync(home, { recursive: true });
-          state.items[id] = { state: 'limit', at: now };
+          state.limitFallbackAt ??= {};
+          state.limitFallbackAt[id] = stableAt;
           changed = true;
         }
-        pushFallback(job, now, row);
+        pushFallback(job, stableAt, row);
+        row.limitFallbackId = id;
       }
       continue;
+    }
+    if (state.limitFallbackAt?.[id] && !dry) {
+      delete state.limitFallbackAt[id];
+      changed = true;
     }
     running++;
     state.sent++;
@@ -395,4 +427,16 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
   if (limitShas.length) board.reviewLimit = { sent: state.sent, maxPerDay, shas: limitShas };
   if (changed && !dry) save(file, state);
   return jobs;
+}
+
+/** Record durable primary acceptance for cap-limited fallback jobs without adding non-legacy entries to state.items. */
+export function recordLimitFallbackAccepted(dir, targetName, ids, at = Date.now()) {
+  if (!ids?.length) return;
+  const home = join(dir, 'wake', 'reviews');
+  const file = join(home, targetName + '.json');
+  const state = loadJobs(file);
+  mkdirSync(home, { recursive: true });
+  state.limitFallbackAccepted ??= {};
+  for (const id of ids) state.limitFallbackAccepted[id] = at;
+  save(file, state);
 }

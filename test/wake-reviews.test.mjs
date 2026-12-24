@@ -1037,23 +1037,25 @@ test('regression: limit fallback persists stable timestamp and does not re-revie
   assert.equal(launches, 1);
 
   const ledger1 = JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8'));
-  const limitEntry = Object.values(ledger1.items).find(i => i.state === 'limit');
-  assert.ok(limitEntry, 'limit fallback must be persisted in the review ledger when primary is reachable');
-  const stableAt = limitEntry.at;
+  const capId = Object.keys(ledger1.limitFallbackAt ?? {})[0];
+  assert.ok(capId, 'limit fallback timestamp must be persisted in limitFallbackAt (rollback-safe, outside state.items)');
+  assert.equal(Object.values(ledger1.items).some(i => i.state === 'limit'), false, 'limit must not be stored in state.items');
+  const stableAt = ledger1.limitFallbackAt[capId];
+  assert.ok(ledger1.limitFallbackAccepted?.[capId], 'successful primary delivery must record limitFallbackAccepted');
 
   // Second pass on same day keeps the exact same fallback timestamp and does not re-send.
   const [p2] = await step({ session, tasks }, { cwd });
-  assert.equal(p2.reviews.find(r => r.sha === commits[1]).state, 'limit');
+  assert.equal(p2.reviews.find(r => r.sha === commits[1]).state, 'primary');
   assert.equal(sent.length, 1);
   assert.equal(launches, 1);
   const ledger2 = JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8'));
-  assert.equal(Object.values(ledger2.items).find(i => i.state === 'limit').at, stableAt);
+  assert.equal(ledger2.limitFallbackAt[capId], stableAt);
 
-  // Simulate day rollover: daily sent resets to 0, yet the already-limited job must NOT re-launch in the pool.
+  // Simulate day rollover: daily sent resets to 0, yet the already-delivered job must NOT re-launch in the pool.
   ledger2.day = '2020-01-01';
   put('wake/reviews/claude-pool.json', ledger2);
   await step({ session, tasks }, { cwd });
-  assert.equal(launches, 1, 'job that fell back due to cap must not re-run after daily reset');
+  assert.equal(launches, 1, 'job that fell back and was accepted by primary must not re-run after daily reset');
 });
 
 test('regression: --review-only cap does not strand jobs across day rollover and superseded failed/limit entries do not fall back', async t => {
@@ -1099,4 +1101,55 @@ test('regression: --review-only cap does not strand jobs across day rollover and
   assert.equal(staleRow.fallback, undefined, 'superseded failed entry must not fall back to primary');
   assert.equal(staleRow.currentSha, commits[0]);
   assert.equal(sent.length, 0);
+});
+
+test('regression: superseded state survives PR close and listPrs failure, failed primary send recovers on rollover, and suppressedMail is in heartbeat', async t => {
+  const { dir, put, request, step } = fixture(t);
+  const { cwd, commits } = repository(dir, 3);
+  const staleSha = commits[0];
+  const headSha = commits[1];
+  const capSha = commits[2];
+  put('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, maxPerDay: 1 } }], options: { quietSec: 0, retryMin: 10 } });
+  const t0 = Date.now();
+  request('pr99-old', { toAgent: 'claude', commitSha: staleSha, goal: 'Review PR #99', createdAt: new Date(t0 - 3000).toISOString() });
+  request('pr99-head', { toAgent: 'claude', commitSha: headSha, goal: 'Review PR #99', createdAt: new Date(t0 - 2000).toISOString() });
+  request('ordinary', { toAgent: 'claude', mode: 'handoff', goal: 'plain msg', createdAt: new Date(t0 - 1500).toISOString() });
+  const tasks = new Map();
+  let launches = 0;
+  const session = async (_, __, prompt) => {
+    launches++;
+    const match = prompt.match(/"sha":"([a-f0-9]{40})"/);
+    return { sha: match ? match[1] : headSha, verdict: 'approve', summary: 'ok' };
+  };
+  const [p1] = await step({ session, tasks, listPrs: async () => [{ number: 99, headRefOid: headSha }] }, { cwd, 'review-only': true });
+  await Promise.all(tasks.values());
+  assert.equal(p1.reviews.find(r => r.sha === staleSha).state, 'superseded');
+  assert.match(p1.reviewAttention, /Superseded stale review skipped/);
+  const beat = JSON.parse(readFileSync(join(dir, 'wake/claude-pool.service.json'), 'utf8'));
+  assert.equal(beat.suppressedMail, 1);
+
+  // Now simulate PR #99 closing (empty listPrs) and transient listPrs failure: staleSha MUST NOT revive.
+  const [afterClose] = await step({ session, tasks, listPrs: async () => [] }, { cwd });
+  assert.equal(afterClose.reviews.find(r => r.sha === staleSha).state, 'superseded');
+  const [afterFail] = await step({ session, tasks, listPrs: async () => { throw new Error('gh timeout'); } }, { cwd });
+  assert.equal(afterFail.reviews.find(r => r.sha === staleSha).state, 'superseded');
+  assert.equal(launches, 1);
+
+  // Reachable primary whose send() fails during cap MUST recover on day rollover.
+  request('cap-retry', { toAgent: 'claude', commitSha: capSha, createdAt: new Date(t0 - 500).toISOString() });
+  const [capFail] = await step({
+    session, tasks,
+    send: async () => { throw new Error('channel down'); },
+    listPrs: async () => [],
+  }, { cwd });
+  assert.equal(capFail.action, 'failed');
+  assert.equal(capFail.reviews.find(r => r.sha === capSha).state, 'limit');
+  const ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8'));
+  assert.equal(ledger.limitFallbackAccepted, undefined);
+  ledger.day = '2020-01-01';
+  put('wake/reviews/claude-pool.json', ledger);
+  const [recovered] = await step({ session, tasks, listPrs: async () => [] }, { cwd });
+  await Promise.all(tasks.values());
+  assert.equal(recovered.reviews.find(r => r.sha === capSha).state, 'reviewed');
+  assert.equal(launches, 2);
 });

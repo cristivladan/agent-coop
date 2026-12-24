@@ -18,7 +18,7 @@ import { claimWorker, loadWakeConfig, readJson, wakeHealth } from './wake-state.
 import { syncState } from './coop-sync.mjs';
 import { atomicWriteJson as write } from './coop.mjs';
 import { canDeliver, codexActivity, deliver, unreachableReason } from './wake-adapters.mjs';
-import { deliveryKey, reviewKeys, scheduleReviews, splitReviews } from './wake-reviews.mjs';
+import { deliveryKey, recordLimitFallbackAccepted, reviewKeys, scheduleReviews, splitReviews } from './wake-reviews.mjs';
 
 export { canDeliver, deliver };
 
@@ -332,6 +332,8 @@ function reviewAttention(board, jobs) {
   if (board.reviewLimit) {
     messages.push(`Review daily cap reached (${board.reviewLimit.sent}/${board.reviewLimit.maxPerDay}) · ${board.reviewLimit.shas.join(', ')}`);
   }
+  const superseded = jobs.filter(j => j.state === 'superseded').map(j => `${j.sha.slice(0, 8)}→${j.currentSha.slice(0, 8)}`);
+  if (superseded.length) messages.push('Superseded stale review skipped · ' + superseded.join(', '));
   if (board.selfReviews.size) messages.push('Self-review skipped, select an independent reviewer · ' + [...board.selfReviews].join(', '));
   return messages.join(' / ');
 }
@@ -423,6 +425,13 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
             const outcome = await send(target, message(target, result), config);
             write(path, result.memory);
             if (outcome?.resume === 'failed') action = 'resume_failed';
+            else {
+              const accepted = reviews
+                .filter(r => r.state === 'limit' && r.fallback === 'primary' && r.limitFallbackId
+                  && r.ids?.some(id => (result.mail ?? []).some(m => m.id === id)))
+                .map(r => r.limitFallbackId);
+              if (accepted.length) recordLimitFallbackAccepted(dir, target.name, accepted, now);
+            }
           } catch { action = 'failed'; }
         }
         row = { action, ...(why ? { why } : {}), mail: (result.mail ?? []).map(m => m.id), prs: (result.untested ?? []).map(p => p.number) };
@@ -443,6 +452,7 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
             || shownReviews.map(r => r.sha.slice(0, 8) + ' ' + r.state).join(', '));
           write(join(home, target.name + '.service.json'), { at: Date.now(), pid: process.pid, intervalSec, action: row.action,
             ...(row.why ? { why: row.why } : {}),
+            ...(row.suppressedMail ? { suppressedMail: row.suppressedMail } : {}),
             ...(summary ? { reviews: 'Reviews · ' + summary.slice(0, 240) } : {}) });
         };
         heartbeat();
