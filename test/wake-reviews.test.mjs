@@ -958,5 +958,98 @@ test('review-only mode avoids false unreachable for external Antigravity reviewP
   await Promise.all(tasks.values());
   assert.equal(reviewOnly.action, 'review-only');
   assert.equal(reviewOnly.why, undefined);
+  assert.equal(reviewOnly.suppressedMail, 1);
   assert.equal(reviewOnly.reviews[0].state, 'reviewed');
+});
+
+test('regression: --review-only suppresses ordinary delivery for non-pool targets and reviewError fallbacks', async t => {
+  const { dir, configure, put, request, step, sent } = fixture(t);
+  const { cwd } = repository(dir, 1);
+  configure([
+    { name: 'plain', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event' },
+    { name: 'pooled', via: 'codex', thread: 't-pool', agents: ['codex'], reviewPool: pool },
+  ]);
+  request('plain-msg', { toAgent: 'claude', mode: 'handoff', goal: 'ordinary work' });
+  request('pool-msg', { toAgent: 'codex', mode: 'handoff', goal: 'ordinary codex work' });
+  const [plainRow, poolRow] = await step({}, { cwd, 'review-only': true });
+  assert.equal(plainRow.action, 'review-only');
+  assert.equal(plainRow.suppressedMail, 1);
+  assert.deepEqual(plainRow.mail, []);
+  assert.equal(poolRow.action, 'review-only');
+  assert.equal(poolRow.suppressedMail, 1);
+  assert.equal(sent.length, 0);
+
+  // Trigger snapshot.reviewError so routing.reviewPool becomes undefined.
+  put('reviews.jsonl', '{not json\n');
+  const [plainErr, poolErr] = await step({}, { cwd, 'review-only': true });
+  assert.equal(plainErr.action, 'review-only');
+  assert.equal(poolErr.action, 'review-only');
+  assert.match(poolErr.reviewError, /invalid|unreadable|review/i);
+  assert.equal(sent.length, 0, 'review-only must never deliver ordinary messages even when reviewError disables the pool');
+});
+
+test('regression: extractPrNumber rejects conflicting PR-prefixed IDs and multi-PR lists, and superseding preserves existing ledger entries', async t => {
+  const { extractPrNumber } = await import('../skills/agent-coop/scripts/wake-reviews.mjs');
+  assert.equal(extractPrNumber({ id: 'pr1151-old', goal: 'Review PR #1151 and PR #1152' }), null);
+  assert.equal(extractPrNumber({ id: 'pr1151-old', goal: 'Review PR #1152' }), null);
+  assert.equal(extractPrNumber({ id: 'batch', goal: 'Review PR #1151 and #1152' }), null);
+  assert.equal(extractPrNumber({ id: 'pr1151-old', goal: 'Review PR #1151' }), 1151);
+
+  const { dir, put, request, step } = fixture(t);
+  const { cwd, commits } = repository(dir, 2);
+  const staleSha = commits[0];
+  const headSha = commits[1];
+  const conflictSha = 'd'.repeat(40);
+  const incidentalSha = 'e'.repeat(40);
+  put('wake.json', { repo: 'example/repo', targets: [{ ...route, reviewPool: { ...pool, maxPerDay: 5 } }], options: { quietSec: 0 } });
+  const t0 = Date.now();
+  request('pr1151-conflict', { commitSha: conflictSha, goal: 'Review PR #1151 and PR #1152', createdAt: new Date(t0 - 3000).toISOString() });
+  request('other-fix', { commitSha: incidentalSha, goal: 'Fix regression from PR #1151', createdAt: new Date(t0 - 2000).toISOString() });
+  request('pr1151-stale', { commitSha: staleSha, goal: 'Review PR #1151', createdAt: new Date(t0 - 1000).toISOString() });
+  // Seed an interrupted ledger entry for staleSha so superseding must NOT hide its manual-inspection attention.
+  const { createHash } = await import('node:crypto');
+  const staleKey = createHash('sha256').update(JSON.stringify(['alice', 'codex', staleSha]).toLowerCase()).digest('hex');
+  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+  put('wake/reviews/audit.json', { day: new Date(t0).toISOString().slice(0, 10), sent: 1, items: { [staleKey]: { state: 'unknown', at: t0 - 5000 } } });
+  const listPrs = async () => [{ number: 1151, headRefOid: headSha }];
+  const [row] = await step({ session: async () => ({ sha: 'x', verdict: 'needs-context', summary: 'skip' }), listPrs }, { cwd });
+  const bySha = new Map(row.reviews.map(r => [r.sha, r]));
+  assert.notEqual(bySha.get(conflictSha)?.state, 'superseded');
+  assert.notEqual(bySha.get(incidentalSha)?.state, 'superseded');
+  assert.equal(bySha.get(staleSha).state, 'unknown');
+  assert.match(row.reviewAttention, new RegExp(staleSha.slice(0, 8)));
+});
+
+test('regression: limit fallback persists stable timestamp and does not re-review after day rollover on non-Codex route', async t => {
+  const { dir, configure, put, request, step, sent } = fixture(t);
+  const { cwd, commits } = repository(dir, 2);
+  configure([{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, maxPerDay: 1 } }], { quietSec: 0, retryMin: 10 });
+  request('first', { toAgent: 'claude', commitSha: commits[0] });
+  request('second', { toAgent: 'claude', commitSha: commits[1] });
+  const tasks = new Map();
+  let launches = 0;
+  const session = async () => { launches++; return { sha: commits[0], verdict: 'approve', summary: 'ok' }; };
+  const [p1] = await step({ session, tasks }, { cwd });
+  await Promise.all(tasks.values());
+  assert.equal(p1.reviews.find(r => r.sha === commits[1]).state, 'limit');
+  assert.equal(launches, 1);
+
+  const ledger1 = JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8'));
+  const limitEntry = Object.values(ledger1.items).find(i => i.state === 'limit');
+  assert.ok(limitEntry, 'limit fallback must be persisted in the review ledger');
+  const stableAt = limitEntry.at;
+
+  // Second pass on same day keeps the exact same fallback timestamp and does not re-send.
+  const [p2] = await step({ session, tasks }, { cwd });
+  assert.equal(p2.reviews.find(r => r.sha === commits[1]).state, 'limit');
+  assert.equal(sent.length, 1);
+  assert.equal(launches, 1);
+  const ledger2 = JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8'));
+  assert.equal(Object.values(ledger2.items).find(i => i.state === 'limit').at, stableAt);
+
+  // Simulate day rollover: daily sent resets to 0, yet the already-limited job must NOT re-launch in the pool.
+  ledger2.day = '2020-01-01';
+  put('wake/reviews/claude-pool.json', ledger2);
+  await step({ session, tasks }, { cwd });
+  assert.equal(launches, 1, 'job that fell back due to cap must not re-run after daily reset');
 });

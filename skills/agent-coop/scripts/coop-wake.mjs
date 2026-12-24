@@ -395,8 +395,14 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
       let row, attempted = false;
       if (architectConflict && target.architect) {
         row = { action: 'needs_human', why: 'multiple targets claim architect; human must decide', mail: [], prs: [] };
-      } else if (flags['review-only'] && routing.reviewPool) {
-        row = { action: board.reviewLimit ? 'limit' : 'review-only', mail: [], prs: [] };
+      } else if (flags['review-only']) {
+        const suppressed = pending(board, target.agents, now, options).length;
+        row = {
+          action: board.reviewLimit ? 'limit' : 'review-only',
+          ...(suppressed ? { suppressedMail: suppressed } : {}),
+          mail: [],
+          prs: [],
+        };
       } else if (receipts) {
         const delivery = await codexPass({ dir, path, target, board, options, now, config, dry, send });
         attempted = delivery.attempted;
@@ -430,8 +436,10 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
         const heartbeat = () => {
           const warning = reviewAttention(board, reviews);
           if (warning) reported.reviewAttention = warning;
+          const activeReviews = reviews.filter(r => r.state !== 'superseded');
+          const shownReviews = activeReviews.length ? activeReviews : reviews;
           const summary = row.reviewError ?? (warning
-            || reviews.map(r => r.sha.slice(0, 8) + ' ' + r.state).join(', '));
+            || shownReviews.map(r => r.sha.slice(0, 8) + ' ' + r.state).join(', '));
           write(join(home, target.name + '.service.json'), { at: Date.now(), pid: process.pid, intervalSec, action: row.action,
             ...(row.why ? { why: row.why } : {}),
             ...(summary ? { reviews: 'Reviews · ' + summary.slice(0, 240) } : {}) });

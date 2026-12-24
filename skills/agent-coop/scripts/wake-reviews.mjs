@@ -37,13 +37,36 @@ function reviewable(h) {
 
 const handoffKey = h => deliveryKey({ id: h.id, from: h.fromAgent, to: h.toAgent, created: Date.parse(h.createdAt) });
 
-/** Return an unambiguous PR number for a review handoff, or null if unclear. */
+/** Return an unambiguous PR number from explicit metadata or ID/text references, or null if unclear/conflicting. */
 export function extractPrNumber(h) {
   if (Number.isInteger(h?.prNumber) && h.prNumber > 0) return h.prNumber;
+  const found = new Set();
   const idMatch = String(h?.id ?? '').match(/^(?:pr|auto-review-[a-z-]+-?)(\d+)(?:\b|-)/i);
-  if (idMatch) return Number(idMatch[1]);
-  const found = new Set([...requestText(h).matchAll(/\bPR\s+#?(\d+)\b/gi)].map(m => Number(m[1])).filter(n => n > 0));
+  if (idMatch) found.add(Number(idMatch[1]));
+  const text = requestText(h);
+  for (const [span] of text.matchAll(/\bPR\s+#?\d+(?:\s*(?:,|\/|&|\band\b)\s*#?\d+)*/gi)) {
+    for (const [, num] of span.matchAll(/#?(\d+)\b/g)) {
+      const n = Number(num);
+      if (Number.isInteger(n) && n > 0) found.add(n);
+    }
+  }
   return found.size === 1 ? [...found][0] : null;
+}
+
+/** Return a reliable PR number suitable for superseding stale SHAs (explicit prNumber or ID prefix with no conflicting text PRs). */
+function reliablePrNumber(h) {
+  if (Number.isInteger(h?.prNumber) && h.prNumber > 0) return h.prNumber;
+  const idMatch = String(h?.id ?? '').match(/^(?:pr|auto-review-[a-z-]+-?)(\d+)(?:\b|-)/i);
+  if (!idMatch) return null;
+  const idPr = Number(idMatch[1]);
+  const text = requestText(h);
+  for (const [span] of text.matchAll(/\bPR\s+#?\d+(?:\s*(?:,|\/|&|\band\b)\s*#?\d+)*/gi)) {
+    for (const [, num] of span.matchAll(/#?(\d+)\b/g)) {
+      const n = Number(num);
+      if (Number.isInteger(n) && n > 0 && n !== idPr) return null;
+    }
+  }
+  return idPr;
 }
 
 export function splitReviews(board, target, now, options, { consumed, confirmedDispatch, onlyVerdicts = false, openPrHeads } = {}) {
@@ -98,15 +121,19 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     if (!job.handoffs.length) continue;
     job.created = Date.parse(job.handoffs[0].createdAt);
     if (pool && openPrHeads?.size) {
-      const prNumbers = new Set(job.handoffs.map(extractPrNumber));
+      const prNumbers = new Set(job.handoffs.map(reliablePrNumber));
       const [pr] = prNumbers;
       if (prNumbers.size === 1 && pr && openPrHeads.has(pr)) {
         const currentSha = openPrHeads.get(pr);
         if (currentSha !== job.sha) {
-          superseded.push({ ids: job.handoffs.map(h => h.id), sha: job.sha, pr, currentSha, state: 'superseded' });
-          continue;
+          // Attach superseding metadata so scheduleJobs preserves existing ledger entries (running/unknown/failed).
+          job.superseded = { pr, currentSha };
         }
       }
+    }
+    if (job.superseded && (!pool || job.created <= Date.parse(pool.since))) {
+      superseded.push({ ids: job.handoffs.map(h => h.id), sha: job.sha, ...job.superseded, state: 'superseded' });
+      continue;
     }
     if (!pool || job.created <= Date.parse(pool.since)) handoffs.push(job.handoffs[0]);
     else requests.push(job);
@@ -221,7 +248,7 @@ async function runReview({ dir, cwd, job, target, config, session }) {
 
 // An unreadable job ledger may contain an outstanding launch. Preserve
 // the evidence and hold only this pool. Never reset it or replay the jobs.
-const jobStates = new Set(['running', 'unknown', 'reviewed', 'failed', 'diff-unavailable', 'needs-review']);
+const jobStates = new Set(['running', 'unknown', 'reviewed', 'failed', 'diff-unavailable', 'needs-review', 'limit']);
 function loadJobs(file) {
   const state = readJson(file, { items: {} });
   if (!state?.items || typeof state.items !== 'object' || Array.isArray(state.items)
@@ -298,17 +325,29 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     }
     if (entry) {
       row.state = entry.state;
-      // When a session cannot produce a verdict, hand it back to the
-      // ordinary route on the next pass. Never replay a crashed session.
-      if (['failed', 'needs-review', 'diff-unavailable'].includes(entry.state)) {
+      // When a session cannot produce a verdict (or hit the daily cap), hand it back to the
+      // ordinary route using the stable recorded timestamp so activity delivery won't re-wake every pass.
+      if (['failed', 'needs-review', 'diff-unavailable', 'limit'].includes(entry.state)) {
+        if (entry.state === 'limit' && new Date(entry.at).toISOString().slice(0, 10) === day) {
+          limitShas.push(job.sha.slice(0, 8));
+        }
         pushFallback(job, entry.at, row);
       }
+      continue;
+    }
+    if (job.superseded) {
+      Object.assign(row, job.superseded, { state: 'superseded' });
       continue;
     }
     if (running >= target.reviewPool.maxParallel) { row.state = 'waiting'; continue; }
     if (state.sent >= maxPerDay) {
       row.state = 'limit';
       limitShas.push(job.sha.slice(0, 8));
+      if (!dry) {
+        mkdirSync(home, { recursive: true });
+        state.items[id] = { state: 'limit', at: now };
+        changed = true;
+      }
       pushFallback(job, now, row);
       continue;
     }
