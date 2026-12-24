@@ -40,7 +40,7 @@ const handoffKey = h => deliveryKey({ id: h.id, from: h.fromAgent, to: h.toAgent
 /** Collect PR numbers mentioned in text (`PR #1151`, `PR#1151`, `PR-1151`, `PR #1151 and #1152`, `/pull/1151`). */
 function textPrNumbers(text, { includeBareHash = false } = {}) {
   const found = new Set();
-  for (const [span] of text.matchAll(/\bPR(?:[-\s#]+)\d+(?:\s*(?:,|\/|&|\band\b)\s*#?\d+)*/gi)) {
+  for (const [span] of text.matchAll(/\bPRs?[-\s#]*\d+(?:\s*(?:,|\/|&|\band\b)\s*#?\d+)*/gi)) {
     for (const [, num] of span.matchAll(/#?(\d+)\b/g)) {
       const n = Number(num);
       if (Number.isInteger(n) && n > 0) found.add(n);
@@ -169,7 +169,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
             const latestJobCreated = Math.max(...job.handoffs.map(h => Date.parse(h.createdAt) || 0));
             const newerHeadTimes = board.handoffs
               .filter(h => {
-                if (!reviewable(h) || !job.handoffs.some(orig => orig.toAgent === h.toAgent)) return false;
+                if (!reviewable(h) || !job.handoffs.some(orig => orig.fromAgent.toLowerCase() === h.fromAgent.toLowerCase() && orig.toAgent === h.toAgent)) return false;
                 if (h.commitSha.toLowerCase() !== currentSha) return false;
                 if (!(Date.parse(h.createdAt) > job.latestExplicitPrCreated)) return false;
                 const hi = handoffPrInfo(h, false, repo);
@@ -338,7 +338,7 @@ export function scheduleReviews(args) {
   }
 }
 
-function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, tasks, session = reviewSession, waitingFor, reviewOnly = false, primaryReachable = true }) {
+function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, tasks, session = reviewSession, waitingFor, reviewOnly = false, primaryReachable = true, confirmedLimitIds = null }) {
   const home = join(dir, 'wake', 'reviews');
   const file = join(home, target.name + '.json');
   const state = loadJobs(file);
@@ -477,12 +477,12 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
       Object.assign(row, knownSuperseded, { state: 'superseded' });
       continue;
     }
-    if (state.limitFallbackAccepted?.[id]) {
+    if (state.limitFallbackAccepted?.[id] || confirmedLimitIds?.has(id)) {
       row.state = 'primary';
       // Keep the fallback visible to decide() until consumed or reviewed (retries are bounded by decide()'s maxTries),
       // while blocking any pool re-run after rollover or cap raise. Check before maxParallel so a full pool never hides it.
       // Prefer the original cap-fallback timestamp so delayed acceptance never shifts createdAt forward.
-      if (!reviewOnly) pushFallback(job, state.limitFallbackAt?.[id] ?? state.limitFallbackAccepted[id], row);
+      if (!reviewOnly) pushFallback(job, state.limitFallbackAt?.[id] ?? state.limitFallbackAccepted?.[id] ?? now, row);
       continue;
     }
     if (running >= target.reviewPool.maxParallel) { row.state = 'waiting'; continue; }

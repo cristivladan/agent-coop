@@ -398,12 +398,21 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
       const now = Date.now();
       const receipts = target.via === 'codex' && !target.architect;
       const memory = receipts ? null : readJson(path, null);
+      // Flush any limit-fallback acceptances recovered from memory after a prior review-ledger write failure.
+      if (!dry && memory?.pendingLimitAccepted?.length) {
+        try {
+          recordLimitFallbackAccepted(dir, target.name, memory.pendingLimitAccepted, now);
+          delete memory.pendingLimitAccepted;
+          write(path, memory);
+        } catch { /* Keep pendingLimitAccepted in memory and pass it to scheduleReviews below. */ }
+      }
+      const confirmedLimitIds = memory?.pendingLimitAccepted?.length ? new Set(memory.pendingLimitAccepted) : null;
       const routing = snapshot.reviewError ? { ...target, reviewPool: undefined } : target;
       const board = splitForDelivery(dir, snapshot, routing, now, options, openPrHeads, config.repo);
       const reviews = routing.reviewPool && !(architectConflict && target.architect)
         ? scheduleReviews({ dir, cwd: resolve(flags.cwd ?? process.cwd()), target, board,
           config, options, now, dry, tasks, session,
-          reviewOnly: Boolean(flags['review-only']), primaryReachable: canDeliver(target) }) : [];
+          reviewOnly: Boolean(flags['review-only']), primaryReachable: canDeliver(target), confirmedLimitIds }) : [];
       let row, attempted = false;
       if (architectConflict && target.architect) {
         row = { action: 'needs_human', why: 'multiple targets claim architect; human must decide', mail: [], prs: [] };
@@ -446,7 +455,15 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
               .map(r => r.limitFallbackId);
             if (accepted.length) {
               try { recordLimitFallbackAccepted(dir, target.name, accepted, now); }
-              catch { board.reviewError ??= 'Review state update failed for ' + target.name; }
+              catch {
+                board.reviewError ??= 'Review state update failed for ' + target.name;
+                // Persist recovery marker in target memory so a subsequent rollover/cap raise never re-runs the review.
+                try {
+                  const merged = [...new Set([...(result.memory.pendingLimitAccepted ?? []), ...accepted])];
+                  result.memory.pendingLimitAccepted = merged;
+                  write(path, result.memory);
+                } catch { /* Review error already surfaced; nothing else durable available. */ }
+              }
             }
           }
         }

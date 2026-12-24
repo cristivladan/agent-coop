@@ -1424,3 +1424,57 @@ test('regression: newly established supersession A -> B -> A -> C takes preceden
   assert.equal(fp.reviews.find(r => r.sha === fb)?.state, 'reviewed');
   assert.equal(launches3, 1);
 });
+
+test('regression: extractPrNumber catches PR1152 and PRs 1151 and 1152, and cross-author request cannot supersede another author', async t => {
+  const { extractPrNumber } = await import('../skills/agent-coop/scripts/wake-reviews.mjs');
+  // Compact and plural PR spellings must trigger conflict detection (never silently classified as PR 1151).
+  assert.equal(extractPrNumber({ id: 'pr1151-old', goal: 'Review PR1152' }), null);
+  assert.equal(extractPrNumber({ id: 'pr1151-old', goal: 'Review PRs 1151 and 1152' }), null);
+  assert.equal(extractPrNumber({ id: 'pr1152-single', goal: 'Review PR1152' }), 1152);
+
+  // Cross-author supersession guard: Bob's newer HEAD request must NOT suppress Alice's review.
+  const { dir, put, request, step } = fixture(t);
+  const { cwd, commits } = repository(dir, 2);
+  const [shaA, shaB] = commits;
+  const base = Date.now();
+  put('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, since: new Date(base - 10_000).toISOString(), maxPerDay: 5 } }], options: { quietSec: 0, retryMin: 10 } });
+  request('pr55-alice-a', { fromAgent: 'alice', toAgent: 'claude', commitSha: shaA, goal: 'Review PR #55', createdAt: new Date(base - 3000).toISOString() });
+  request('pr55-bob-b', { fromAgent: 'bob', toAgent: 'claude', commitSha: shaB, goal: 'Review PR #55', createdAt: new Date(base - 1000).toISOString() });
+  const tasks = new Map();
+  const seen = [];
+  const session = async (_, __, prompt) => {
+    const match = prompt.match(/"sha":"([a-f0-9]{40})"/);
+    if (match) seen.push(match[1]);
+    return { sha: match ? match[1] : shaB, verdict: 'approve', summary: 'ok' };
+  };
+  const [res] = await step({ session, tasks, listPrs: async () => [{ number: 55, headRefOid: shaB }] }, { cwd });
+  await Promise.all(tasks.values());
+  assert.notEqual(res.reviews.find(r => r.sha === shaA)?.state, 'superseded', 'Bob request must not supersede Alice review');
+  assert.ok(seen.includes(shaA) && seen.includes(shaB));
+});
+
+test('regression: pendingLimitAccepted in target memory recovers and prevents duplicate review across rollover', async t => {
+  const { dir, put, request, step } = fixture(t);
+  const { cwd, commits } = repository(dir, 1);
+  const sha = commits[0];
+  const base = Date.now();
+  put('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, since: new Date(base - 10_000).toISOString(), maxPerDay: 1 } }], options: { quietSec: 0, retryMin: 10 } });
+  request('pr44-limit', { fromAgent: 'antigravity', toAgent: 'claude', commitSha: sha, goal: 'Review PR #44', createdAt: new Date(base - 2000).toISOString() });
+  const { createHash } = await import('node:crypto');
+  const id = createHash('sha256').update(JSON.stringify(['antigravity', 'claude', sha]).toLowerCase()).digest('hex');
+  // Simulate a prior pass where send() resolved and memory persisted pendingLimitAccepted because ledger write failed.
+  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+  put('wake/claude-pool.json', { items: {}, pendingLimitAccepted: [id] });
+  put('wake/reviews/claude-pool.json', { day: '2020-01-01', sent: 0, items: {} });
+  const tasks = new Map();
+  let launches = 0;
+  const session = async () => { launches++; return { sha, verdict: 'approve', summary: 'ok' }; };
+  const [res] = await step({ session, tasks, send: async () => {}, listPrs: async () => [] }, { cwd });
+  await Promise.all(tasks.values());
+  assert.equal(launches, 0, 'recovered pendingLimitAccepted must block duplicate pool review after rollover');
+  assert.equal(res.reviews.find(r => r.sha === sha)?.state, 'primary');
+  const ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8'));
+  assert.ok(ledger.limitFallbackAccepted?.[id], 'pendingLimitAccepted must be flushed into review ledger');
+  const mem = JSON.parse(readFileSync(join(dir, 'wake/claude-pool.json'), 'utf8'));
+  assert.equal(mem.pendingLimitAccepted, undefined, 'flushed pendingLimitAccepted must be cleared from target memory');
+});
