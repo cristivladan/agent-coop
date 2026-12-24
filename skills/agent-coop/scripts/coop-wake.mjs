@@ -433,9 +433,10 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
           let sentOk = false;
           try {
             const outcome = await send(target, message(target, result), config);
-            write(path, result.memory);
-            // A queued delivery (including resume_failed) must record fallback acceptance so rollover won't re-run the pool.
+            // Mark delivery accepted immediately after send() resolves so a ledger/memory write error
+            // never causes a duplicate pool review after day rollover.
             sentOk = true;
+            write(path, result.memory);
             if (outcome?.resume === 'failed') action = 'resume_failed';
           } catch { action = 'failed'; }
           if (sentOk) {

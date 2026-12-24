@@ -307,6 +307,18 @@ test('wakeHealth surfaces unreachable reason and hides review-only as a normal s
     const ro = wakeHealth(dir, 'ag', Date.now());
     assert.doesNotMatch(ro.delivery, /review-only/);
     assert.match(ro.delivery, /e21a703a running/);
+
+    writeFileSync(join(dir, 'wake', 'ag.service.json'), JSON.stringify({
+      at: Date.now(),
+      pid: process.pid,
+      intervalSec: 30,
+      action: 'review-only',
+      suppressedMail: 3,
+      reviews: 'Reviews · e21a703a running',
+    }));
+    const roHeld = wakeHealth(dir, 'ag', Date.now());
+    assert.match(roHeld.delivery, /review-only · 3 held/);
+    assert.match(roHeld.delivery, /e21a703a running/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

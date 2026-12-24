@@ -130,29 +130,34 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     job.handoffs = job.handoffs.filter(h => Date.parse(h.createdAt) >= through);
     if (!job.handoffs.length) continue;
     job.created = Date.parse(job.handoffs[0].createdAt);
-    if (pool && openPrHeads?.size) {
+    if (pool) {
       const prNumbers = new Set(job.handoffs.map(reliablePrNumber));
       const [pr] = prNumbers;
-      if (prNumbers.size === 1 && pr && openPrHeads.has(pr)) {
-        const currentSha = openPrHeads.get(pr);
-        if (currentSha !== job.sha) {
-          // Attach superseding metadata so scheduleJobs preserves existing ledger entries (running/unknown/failed).
-          job.superseded = { pr, currentSha };
-        } else {
-          // Authoritative PR lookup confirms this SHA is HEAD again (e.g. force-push revert A -> B -> A).
-          job.isCurrentHead = true;
+      if (prNumbers.size === 1 && pr) {
+        job.pr = pr;
+        if (openPrHeads?.has(pr)) {
+          const currentSha = openPrHeads.get(pr);
+          if (currentSha !== job.sha) {
+            // Attach superseding metadata so scheduleJobs preserves existing ledger entries (running/unknown/failed).
+            job.superseded = { pr, currentSha };
+          } else {
+            // Authoritative PR lookup confirms this SHA is HEAD again (e.g. force-push revert A -> B -> A).
+            job.isCurrentHead = true;
+          }
         }
       }
     }
     const prePool = !pool || job.created <= Date.parse(pool.since);
     if (prePool && pool) {
       const jid = createHash('sha256').update(job.id).digest('hex');
-      if (job.isCurrentHead && persistedSuperseded?.[jid]) {
+      const savedEntry = persistedSuperseded?.[jid];
+      const matchesPr = job.pr != null && savedEntry?.pr === job.pr;
+      if (job.isCurrentHead && matchesPr) {
         superseded.push({ jobId: jid, ids: job.handoffs.map(h => h.id), sha: job.sha, state: 'clear-superseded' });
         handoffs.push(job.handoffs[0]);
         continue;
       }
-      const saved = !job.isCurrentHead ? persistedSuperseded?.[jid] : null;
+      const saved = !job.isCurrentHead && matchesPr ? savedEntry : null;
       const effective = job.superseded ?? saved ?? null;
       if (effective) {
         superseded.push({ jobId: jid, ids: job.handoffs.map(h => h.id), sha: job.sha, ...effective, state: 'superseded' });
@@ -356,8 +361,10 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     const entry = state.items[id];
     const row = { ids: job.handoffs.map(h => h.id), sha: job.sha };
     jobs.push(row);
-    let knownSuperseded = job.superseded ?? state.superseded?.[id] ?? null;
-    if (job.isCurrentHead && state.superseded?.[id]) {
+    const savedSuperseded = state.superseded?.[id];
+    const matchesSavedPr = job.pr != null && savedSuperseded?.pr === job.pr;
+    let knownSuperseded = job.superseded ?? (matchesSavedPr ? savedSuperseded : null);
+    if (job.isCurrentHead && matchesSavedPr) {
       // Clear stale supersession when an authoritative PR lookup shows this SHA is HEAD again.
       if (!dry) {
         delete state.superseded[id];
@@ -403,14 +410,14 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
       Object.assign(row, knownSuperseded, { state: 'superseded' });
       continue;
     }
-    if (running >= target.reviewPool.maxParallel) { row.state = 'waiting'; continue; }
     if (state.limitFallbackAccepted?.[id]) {
       row.state = 'primary';
       // Keep the fallback visible to decide() until consumed or reviewed, while blocking a pool re-run.
-      // Using Math.max(acceptedAt, fallback.createdAt) ensures a newer handoff for the same SHA still delivers.
+      // Check before maxParallel so a full pool never hides an already-accepted fallback or newer same-SHA handoff.
       if (!reviewOnly) pushFallback(job, state.limitFallbackAccepted[id], row);
       continue;
     }
+    if (running >= target.reviewPool.maxParallel) { row.state = 'waiting'; continue; }
     if (state.sent >= maxPerDay) {
       row.state = 'limit';
       limitShas.push(job.sha.slice(0, 8));

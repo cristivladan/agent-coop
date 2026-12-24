@@ -1063,6 +1063,13 @@ test('regression: limit fallback persists stable timestamp and does not re-revie
   const [p4] = await step({ session, tasks }, { cwd });
   assert.equal(launches, 1);
   assert.equal(p4.mail.includes('second-followup'), true, 'newer request for same SHA must not be dropped');
+  // Even when maxParallel is full, an accepted fallback stays visible to decide() (never stuck as 'waiting').
+  const busyTasks = new Map([['fake-slot', Promise.resolve()]]);
+  request('slot-filler', { toAgent: 'claude', commitSha: commits[0], fromAgent: 'bob', createdAt: new Date(Date.now() + 3000).toISOString() });
+  const [pFull] = await step({ session: async () => new Promise(() => {}), tasks: busyTasks }, { cwd, 'dry-run': true });
+  const acceptedRow = pFull.reviews.find(r => r.sha === commits[1]);
+  assert.equal(acceptedRow.state, 'primary', 'accepted fallback must not be masked by maxParallel');
+  assert.equal(pFull.mail.includes('second-followup'), true);
 });
 
 test('regression: --review-only cap does not strand jobs across day rollover and superseded failed/limit entries do not fall back', async t => {
@@ -1142,6 +1149,18 @@ test('regression: --review-only cap does not strand jobs across day rollover and
   assert.equal(preLedger.superseded?.[preKey], undefined, 'pre-pool supersession must be cleared on authoritative HEAD revert');
   const [preAfterErr] = await step({ session, tasks, listPrs: async () => { throw new Error('gh down again'); } }, { cwd });
   assert.equal(preAfterErr.mail.includes('pr88-pre'), true, 'restored pre-pool request must remain deliverable after subsequent listPrs failure');
+
+  // Regression: persisted supersession from PR #1 must NOT suppress a later request for the same SHA on PR #2.
+  const crossPrSha = 'e'.repeat(40);
+  put('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, maxPerDay: 5 } }], options: { quietSec: 0, retryMin: 10 } });
+  request('pr101-old', { toAgent: 'claude', commitSha: crossPrSha, goal: 'Review PR #101', createdAt: new Date(Date.now() - 500).toISOString() });
+  const [sup101] = await step({ session, tasks, listPrs: async () => [{ number: 101, headRefOid: commits[0] }] }, { cwd });
+  assert.equal(sup101.reviews.find(r => r.sha === crossPrSha).state, 'superseded');
+  // Now request the exact same SHA on PR #102 (grouped handoffs have conflicting PR #101 and #102).
+  request('pr102-head', { toAgent: 'claude', commitSha: crossPrSha, goal: 'Review PR #102', createdAt: new Date(Date.now() - 200).toISOString() });
+  const [cross102] = await step({ session, tasks, listPrs: async () => [{ number: 102, headRefOid: crossPrSha }] }, { cwd, 'dry-run': true });
+  assert.notEqual(cross102.reviews.find(r => r.sha === crossPrSha)?.state, 'superseded', 'PR #101 supersession must not suppress PR #102 request for same SHA');
+  await Promise.all(tasks.values());
 });
 
 test('regression: superseded state survives PR close and listPrs failure, failed primary send recovers on rollover, and suppressedMail is in heartbeat', async t => {
