@@ -878,3 +878,135 @@ test('native review commands restrict tool access and parse spaced Antigravity e
     assert.deepEqual(await reviewSession({via,reviewPool:pool},{},'diff',run),verdict);
   }
 });
+
+function remoteFixture(dir) {
+  const origin = join(dir, 'origin.git');
+  const author = join(dir, 'author');
+  const worker = join(dir, 'worker');
+  mkdirSync(origin);
+  mkdirSync(author);
+  const runGit = (cwd, ...args) => execFileSync('git', ['-c', 'user.name=Tests', '-c', 'user.email=a@example.invalid',
+    '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', ...args], { cwd, encoding: 'utf8', windowsHide: true }).trim();
+  runGit(origin, 'init', '-q', '--bare', '-b', 'main');
+  runGit(author, 'init', '-q', '-b', 'main');
+  runGit(author, 'remote', 'add', 'origin', origin);
+  runGit(author, 'commit', '-q', '--allow-empty', '-m', 'base');
+  runGit(author, 'push', '-q', '-u', 'origin', 'main');
+  runGit(dir, 'clone', '-q', origin, worker);
+  const pushCommit = (branch, content, msg) => {
+    runGit(author, 'switch', '-qC', branch, 'main');
+    writeFileSync(join(author, 'app.js'), content);
+    runGit(author, 'add', 'app.js');
+    runGit(author, 'commit', '-qm', msg);
+    runGit(author, 'push', '-q', 'origin', branch);
+    return runGit(author, 'rev-parse', 'HEAD');
+  };
+  return { origin, author, worker, runGit, pushCommit };
+}
+
+test('missing commit is fetched directly from configured remote without falling back or spending quota', async t => {
+  const { dir, configure, request, step, sent } = fixture(t);
+  const { worker, pushCommit } = remoteFixture(dir);
+  const commitSha = pushCommit('feature-remote', 'export const ok = true;\n', 'remote feature');
+  configure([{ ...route, reviewPool: { maxParallel: 2, base: 'origin/main' } }], { maxPerDay: 1 });
+  request('remote-review', { commitSha });
+  const [row] = await step({
+    session: async (_, __, prompt) => {
+      assert.match(prompt, /app\.js/);
+      return { sha: commitSha, verdict: 'approve', summary: 'fetched and reviewed' };
+    },
+  }, { cwd: worker });
+  assert.equal(row.reviews[0].state, 'reviewed');
+  assert.equal(sent.length, 0);
+  const ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/audit.json'), 'utf8'));
+  assert.equal(ledger.sent, 1);
+  assert.deepEqual(records(dir).map(r => [r.commitSha, r.verdict]), [[commitSha, 'approve']]);
+});
+
+test('missing commit retries with backoff without premature fallback or burning maxPerDay, then reviews once pushed', async t => {
+  const { dir, configure, put, request, step, sent } = fixture(t);
+  const { worker, author, runGit } = remoteFixture(dir);
+  runGit(author, 'switch', '-qC', 'pending', 'main');
+  writeFileSync(join(author, 'pending.js'), 'export const later = 1;\n');
+  runGit(author, 'add', 'pending.js');
+  runGit(author, 'commit', '-qm', 'unpushed commit');
+  const commitSha = runGit(author, 'rev-parse', 'HEAD');
+  configure([{ ...route, reviewPool: { maxParallel: 2, base: 'origin/main' } }], { maxPerDay: 1 });
+  request('delayed', { commitSha });
+  const ledgerPath = join(dir, 'wake/reviews/audit.json');
+  const [first] = await step({ session: async () => { throw new Error('must not invoke'); } }, { cwd: worker });
+  assert.equal(first.reviews[0].state, 'diff-unavailable');
+  assert.equal(first.reviews[0].fallback, undefined);
+  assert.ok(Number.isFinite(first.reviews[0].retryAt));
+  let ledger = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+  const [jobKey] = Object.keys(ledger.items);
+  assert.equal(ledger.sent, 0, 'diff-unavailable must refund daily cap');
+  assert.equal(ledger.items[jobKey].reason, 'missing-commit');
+  assert.equal(ledger.items[jobKey].attempts, 1);
+
+  // Before nextRetryAt elapses, stays withheld without fallback or re-running.
+  const [waiting] = await step({ session: async () => { throw new Error('must not invoke'); } }, { cwd: worker });
+  assert.equal(waiting.reviews[0].state, 'diff-unavailable');
+  assert.equal(waiting.reviews[0].fallback, undefined);
+  assert.deepEqual(waiting.mail, []);
+  assert.equal(sent.length, 0);
+
+  // Push the commit and advance nextRetryAt into the past: retry fetches and reviews cleanly.
+  runGit(author, 'push', '-q', 'origin', 'pending');
+  ledger.items[jobKey].nextRetryAt = Date.now() - 1000;
+  put('wake/reviews/audit.json', ledger);
+  const [preview] = await step({}, { cwd: worker, 'dry-run': true });
+  assert.equal(preview.reviews[0].state, 'ready');
+  const [recovered] = await step({
+    session: async (_, __, prompt) => {
+      assert.match(prompt, /pending\.js/);
+      return { sha: commitSha, verdict: 'request-changes', summary: 'reviewed after retry' };
+    },
+  }, { cwd: worker });
+  assert.equal(recovered.reviews[0].state, 'reviewed');
+  ledger = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+  assert.equal(ledger.sent, 1);
+  assert.deepEqual(records(dir).map(r => [r.commitSha, r.verdict]), [[commitSha, 'request-changes']]);
+
+  // Verify permanent exhaustion stops retrying after 5 attempts and falls back to primary with sent still refunded.
+  const neverPushed = 'd'.repeat(40);
+  configure([{ ...route, reviewPool: { maxParallel: 2, base: 'origin/main' } }], { maxPerDay: 2 });
+  request('never', { commitSha: neverPushed });
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    const cur = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+    const entry = Object.values(cur.items).find(v => v.reason === 'missing-commit' && v.nextRetryAt);
+    if (entry) { entry.nextRetryAt = Date.now() - 1000; put('wake/reviews/audit.json', cur); }
+    const [r] = await step({ session: async () => { throw new Error('must not invoke'); } }, { cwd: worker });
+    const row = r.reviews.find(j => j.ids.includes('never'));
+    assert.equal(row.state, 'diff-unavailable');
+    assert.equal(row.fallback, undefined);
+    const after = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+    assert.equal(after.sent, 1, 'missing commits must never consume daily cap');
+    const neverEntry = Object.values(after.items).find(v => v.reason === 'missing-commit');
+    assert.equal(neverEntry.attempts, attempt);
+    if (attempt < 5) assert.ok(Number.isFinite(neverEntry.nextRetryAt));
+    else assert.equal(neverEntry.nextRetryAt, undefined);
+  }
+  const [exhausted] = await step({ session: async () => { throw new Error('must not invoke'); } }, { cwd: worker });
+  const neverRow = exhausted.reviews.find(j => j.ids.includes('never'));
+  assert.equal(neverRow.fallback, 'primary');
+  assert.deepEqual(exhausted.mail, ['never']);
+});
+
+test('permanent diff-unavailable (binary/empty) refunds daily cap and falls back immediately without retry', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { worker, pushCommit } = remoteFixture(dir);
+  const binarySha = pushCommit('binary-branch', Buffer.from([0, 1, 2, 0]), 'binary change');
+  configure([{ ...route, reviewPool: { maxParallel: 2, base: 'origin/main' } }], { maxPerDay: 1 });
+  request('bin', { commitSha: binarySha });
+  let launches = 0;
+  const [first] = await step({ session: async () => { launches++; } }, { cwd: worker });
+  assert.equal(first.reviews[0].state, 'diff-unavailable');
+  assert.equal(first.reviews[0].retryAt, undefined);
+  const ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/audit.json'), 'utf8'));
+  assert.equal(ledger.sent, 0);
+  const [second] = await step({ session: async () => { launches++; } }, { cwd: worker });
+  assert.equal(second.reviews[0].fallback, 'primary');
+  assert.deepEqual(second.mail, ['bin']);
+  assert.equal(launches, 0);
+});

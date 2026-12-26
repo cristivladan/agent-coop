@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { atomicWriteJson as save, readReviewsStrict, recordReview } from './coop.mjs';
 import { spawnWithStdinTimeout } from './summon.mjs';
@@ -14,6 +14,44 @@ const run = promisify(execFile);
 const key = (author, reviewer, sha) => JSON.stringify([author, reviewer, sha]).toLowerCase();
 const fullSha = /^[a-f0-9]{40}$/i;
 const reviewerFor = target => target.reviewPool.reviewer ?? target.via;
+const DIFF_RETRY_DELAYS_MS = [30_000, 120_000, 300_000, 900_000];
+const MAX_DIFF_ATTEMPTS = DIFF_RETRY_DELAYS_MS.length + 1;
+const diffReasons = new Set(['missing-commit', 'incomplete-diff']);
+const fetchQueues = new Map();
+
+function remoteForBase(base) {
+  const slash = typeof base === 'string' ? base.indexOf('/') : -1;
+  if (slash <= 0) return null;
+  const remote = base.slice(0, slash);
+  return /^[\w][\w.-]*$/.test(remote) ? remote : null;
+}
+
+function serializeFetch(cwd, task) {
+  const bucket = resolve(cwd);
+  const previous = fetchQueues.get(bucket) ?? Promise.resolve();
+  const next = previous.catch(() => {}).then(task);
+  fetchQueues.set(bucket, next);
+  next.finally(() => { if (fetchQueues.get(bucket) === next) fetchQueues.delete(bucket); }).catch(() => {});
+  return next;
+}
+
+async function fetchMissingCommit(cwd, remote, sha) {
+  if (!remote || !fullSha.test(sha)) return false;
+  return serializeFetch(cwd, async () => {
+    const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
+    try {
+      await run('git', ['remote', 'get-url', '--', remote], { cwd, env, windowsHide: true, timeout: 10000 });
+    } catch {
+      return false;
+    }
+    try {
+      await run('git', ['fetch', '--no-tags', '--no-write-fetch-head', '--quiet', remote, sha], {
+        cwd, env, windowsHide: true, timeout: 30000, maxBuffer: 64 * 1024,
+      });
+    } catch { /* Remote may not have the commit yet or may be unreachable; caller re-checks locally. */ }
+    return true;
+  });
+}
 
 export function reviewKeys(dir) {
   return new Set(readReviewsStrict(join(dir, 'reviews.jsonl')).map(r => key(r.author, r.reviewer, r.commitSha)));
@@ -103,11 +141,28 @@ async function reviewPrompt(cwd, base, job) {
   const git = async args => (await run('git', args, {
     cwd, windowsHide: true, timeout: 30000, maxBuffer: 512 * 1024, encoding: 'buffer',
   })).stdout.toString('utf8');
-  const head = await git(['rev-parse', '--verify', job.sha + '^{commit}']);
-  if (head.trim() !== job.sha) throw new Error('unavailable head');
+  let head;
+  try {
+    head = await git(['rev-parse', '--verify', job.sha + '^{commit}']);
+  } catch {
+    const remote = remoteForBase(base);
+    if (!await fetchMissingCommit(cwd, remote, job.sha)) {
+      throw Object.assign(new Error('unavailable head'), { diffReason: 'incomplete-diff' });
+    }
+    try {
+      head = await git(['rev-parse', '--verify', job.sha + '^{commit}']);
+    } catch {
+      throw Object.assign(new Error('missing commit'), { diffReason: 'missing-commit' });
+    }
+  }
+  if (head.trim().toLowerCase() !== job.sha) {
+    throw Object.assign(new Error('unavailable head'), { diffReason: 'incomplete-diff' });
+  }
   const diff = await git(['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--binary', '--submodule=short',
     base + '...' + job.sha, '--']);
-  if (!diff.trim() || /^(?:GIT binary patch|Binary files .* differ)$/m.test(diff)) throw new Error('incomplete diff');
+  if (!diff.trim() || /^(?:GIT binary patch|Binary files .* differ)$/m.test(diff)) {
+    throw Object.assign(new Error('incomplete diff'), { diffReason: 'incomplete-diff' });
+  }
   const boundary = randomUUID();
   return [
     'Independently review this full PR diff for bugs, regressions, missing tests and safety issues.',
@@ -182,20 +237,22 @@ export async function reviewSession(target, config, prompt, execute = spawnWithS
 async function runReview({ dir, cwd, job, target, config, session }) {
   let prompt;
   try { prompt = await reviewPrompt(cwd, target.reviewPool.base, job); }
-  catch { return 'diff-unavailable'; }
+  catch (error) {
+    return { state: 'diff-unavailable', reason: error?.diffReason === 'missing-commit' ? 'missing-commit' : 'incomplete-diff' };
+  }
   const decided = reviewKeys(dir);
-  if (target.agents.some(alias => decided.has(key(job.author, alias, job.sha)))) return 'reviewed';
+  if (target.agents.some(alias => decided.has(key(job.author, alias, job.sha)))) return { state: 'reviewed' };
   const result = await session(target, config, prompt);
   if (!result || typeof result.sha !== 'string' || result.sha.toLowerCase() !== job.sha
       || !['approve', 'request-changes'].includes(result.verdict)
       || typeof result.summary !== 'string' || !result.summary.trim() || result.summary.length > 8000) {
-    return 'needs-review';
+    return { state: 'needs-review' };
   }
   recordReview(dir, cwd, {
     reviewer: job.reviewer, explicitAuthor: job.author, commitSha: job.sha,
     verdict: result.verdict, summary: result.summary.trim(), model: null,
   }, target.agents);
-  return 'reviewed';
+  return { state: 'reviewed' };
 }
 
 // An unreadable job ledger may contain an outstanding launch. Preserve
@@ -206,9 +263,16 @@ function loadJobs(file) {
   if (!state?.items || typeof state.items !== 'object' || Array.isArray(state.items)
       || (state.day !== undefined && (!Number.isSafeInteger(state.sent) || state.sent < 0))
       || Object.entries(state.items).some(([id, job]) => !/^[0-9a-f]{64}$/.test(id)
-        || !jobStates.has(job?.state) || !Number.isFinite(job.at))) throw new Error('invalid review state');
+        || !jobStates.has(job?.state) || !Number.isFinite(job.at)
+        || (job.reason !== undefined && !diffReasons.has(job.reason))
+        || (job.attempts !== undefined && (!Number.isSafeInteger(job.attempts) || job.attempts < 1 || job.attempts > MAX_DIFF_ATTEMPTS))
+        || (job.nextRetryAt !== undefined && !Number.isFinite(job.nextRetryAt)))) throw new Error('invalid review state');
   return state;
 }
+
+const isRetryableMissingCommit = entry => entry?.state === 'diff-unavailable'
+  && entry.reason === 'missing-commit'
+  && (entry.attempts ?? 1) < MAX_DIFF_ATTEMPTS;
 
 export function scheduleReviews(args) {
   try { return scheduleJobs(args); }
@@ -261,42 +325,79 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
       }
       continue;
     }
+    let previousAttempts = 0;
     if (entry) {
-      row.state = entry.state;
-      // When a session cannot produce a verdict, hand it back to the
-      // ordinary route on the next pass. Never replay a crashed session.
-      if (['failed', 'needs-review', 'diff-unavailable'].includes(entry.state)) {
-        // Receipt identity includes the original creation time. Activity-based
-        // delivery instead becomes actionable when the session hands work back.
-        const receipts = target.via === 'codex' && !target.architect && !waitingFor;
-        const fallback = receipts ? job.handoffs[0]
-          : job.handoffs.findLast(h => !waitingFor || waitingFor.includes(h.toAgent));
-        if (fallback) board.handoffs.push(receipts ? fallback : {
-          ...fallback, createdAt: new Date(Math.max(entry.at, Date.parse(fallback.createdAt))).toISOString(),
-        });
-        row.fallback = 'primary';
+      if (isRetryableMissingCommit(entry)) {
+        if (now < (entry.nextRetryAt ?? Infinity)) {
+          row.state = 'diff-unavailable';
+          row.retryAt = entry.nextRetryAt;
+          continue;
+        }
+        previousAttempts = entry.attempts ?? 1;
+      } else {
+        row.state = entry.state;
+        // When a session cannot produce a verdict, hand it back to the
+        // ordinary route on the next pass. Never replay a crashed session.
+        if (['failed', 'needs-review', 'diff-unavailable'].includes(entry.state)) {
+          // Receipt identity includes the original creation time. Activity-based
+          // delivery instead becomes actionable when the session hands work back.
+          const receipts = target.via === 'codex' && !target.architect && !waitingFor;
+          const fallback = receipts ? job.handoffs[0]
+            : job.handoffs.findLast(h => !waitingFor || waitingFor.includes(h.toAgent));
+          if (fallback) board.handoffs.push(receipts ? fallback : {
+            ...fallback, createdAt: new Date(Math.max(entry.at, Date.parse(fallback.createdAt))).toISOString(),
+          });
+          row.fallback = 'primary';
+        }
+        continue;
       }
-      continue;
     }
     if (running >= target.reviewPool.maxParallel) { row.state = 'waiting'; continue; }
     if (state.sent >= options.maxPerDay) { row.state = 'limit'; continue; }
     running++;
     state.sent++;
     if (dry) { row.state = 'ready'; continue; }
+    const launchedDay = day;
+    const nextAttempts = previousAttempts + 1;
     mkdirSync(home, { recursive: true });
     // The exclusive route worker persists intent before launching, then
     // reads again on completion since other jobs can finish first.
-    state.items[id] = { state: 'running', at: now };
+    state.items[id] = { state: 'running', at: now, ...(previousAttempts ? { attempts: previousAttempts } : {}) };
     save(file, state);
     row.state = 'running';
     const task = runReview({ dir, cwd, job, target, config, session })
-      .catch(() => 'failed')
-      .then(outcome => {
+      .catch(() => ({ state: 'failed' }))
+      .then(result => {
         const current = loadJobs(file);
         if (current.items[id]?.state !== 'running') throw new Error('lost review reservation');
-        current.items[id] = { state: outcome, at: Date.now() };
+        const finishedAt = Date.now();
+        if (result.state === 'diff-unavailable') {
+          if (current.day === launchedDay && current.sent > 0) current.sent--;
+          const reason = result.reason ?? 'incomplete-diff';
+          if (reason === 'missing-commit' && nextAttempts < MAX_DIFF_ATTEMPTS) {
+            const delay = DIFF_RETRY_DELAYS_MS[Math.min(nextAttempts - 1, DIFF_RETRY_DELAYS_MS.length - 1)];
+            const retryAt = finishedAt + delay;
+            current.items[id] = {
+              state: 'diff-unavailable',
+              at: finishedAt,
+              reason,
+              attempts: nextAttempts,
+              nextRetryAt: retryAt,
+            };
+            row.retryAt = retryAt;
+          } else {
+            current.items[id] = {
+              state: 'diff-unavailable',
+              at: finishedAt,
+              reason,
+              ...(reason === 'missing-commit' ? { attempts: nextAttempts } : {}),
+            };
+          }
+        } else {
+          current.items[id] = { state: result.state, at: finishedAt };
+        }
         save(file, current);
-        row.state = outcome;
+        row.state = result.state;
       })
       .catch(() => { row.state = 'unknown'; })
       .finally(() => tasks.delete(file + ':' + id));
