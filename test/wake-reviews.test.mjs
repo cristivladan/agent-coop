@@ -1201,16 +1201,19 @@ test('stale cached base with unreachable remote or deleted remote branch fails c
   assert.equal(launches, 0);
 });
 
-test('origin/HEAD and refs/remotes/origin/main resolve and refresh target branch cleanly', async t => {
+test('origin/HEAD follows remote default-branch change and refs/remotes/origin/main resolves cleanly', async t => {
   const { dir, configure, request, step } = fixture(t);
-  const { worker, author, runGit } = remoteFixture(dir);
+  const { worker, author, origin, runGit } = remoteFixture(dir);
   runGit(worker, 'remote', 'set-head', 'origin', 'main');
-  runGit(author, 'switch', '-q', 'main');
-  writeFileSync(join(author, 'upstream-sym.js'), 'export const sym = true;\n');
-  runGit(author, 'add', 'upstream-sym.js');
-  runGit(author, 'commit', '-qm', 'upstream advance');
-  runGit(author, 'push', '-q', 'origin', 'main');
-  runGit(author, 'switch', '-qc', 'feat-sym', 'main');
+  // Advance a new branch 'trunk' from main and switch origin's default HEAD from main -> trunk while main still exists.
+  runGit(author, 'switch', '-qc', 'trunk', 'main');
+  writeFileSync(join(author, 'upstream-trunk.js'), 'export const trunk = true;\n');
+  runGit(author, 'add', 'upstream-trunk.js');
+  runGit(author, 'commit', '-qm', 'trunk advance');
+  runGit(author, 'push', '-q', 'origin', 'trunk');
+  runGit(origin, 'symbolic-ref', 'HEAD', 'refs/heads/trunk');
+  // Branch feature from trunk: diff against old main would wrongly include upstream-trunk.js.
+  runGit(author, 'switch', '-qc', 'feat-sym', 'trunk');
   writeFileSync(join(author, 'feature-sym.js'), 'export const featureSym = true;\n');
   runGit(author, 'add', 'feature-sym.js');
   runGit(author, 'commit', '-qm', 'feature commit');
@@ -1221,20 +1224,38 @@ test('origin/HEAD and refs/remotes/origin/main resolve and refresh target branch
   const [symRow] = await step({
     session: async (_, __, prompt) => {
       assert.match(prompt, /feature-sym\.js/);
-      assert.doesNotMatch(prompt, /upstream-sym\.js/);
-      return { sha: commitSha, verdict: 'approve', summary: 'resolved origin/HEAD' };
+      assert.doesNotMatch(prompt, /upstream-trunk\.js/);
+      return { sha: commitSha, verdict: 'approve', summary: 'followed live origin/HEAD to trunk' };
     },
   }, { cwd: worker });
   assert.equal(symRow.reviews[0].state, 'reviewed');
 
-  configure([{ ...route, reviewPool: { maxParallel: 2, base: 'refs/remotes/origin/main' } }], { maxPerDay: 2 });
+  configure([{ ...route, reviewPool: { maxParallel: 2, base: 'refs/remotes/origin/trunk' } }], { maxPerDay: 2 });
   request('full-ref-base', { commitSha, fromAgent: 'bob' });
   const [fullRefRow] = await step({
     session: async (_, __, prompt) => {
       assert.match(prompt, /feature-sym\.js/);
-      assert.doesNotMatch(prompt, /upstream-sym\.js/);
-      return { sha: commitSha, verdict: 'approve', summary: 'refreshed refs/remotes/origin/main' };
+      assert.doesNotMatch(prompt, /upstream-trunk\.js/);
+      return { sha: commitSha, verdict: 'approve', summary: 'refreshed refs/remotes/origin/trunk' };
     },
   }, { cwd: worker });
   assert.equal(fullRefRow.reviews.find(r => r.ids.includes('full-ref-base')).state, 'reviewed');
+});
+
+test('qualified local refs (refs/heads, refs/tags) and slash local branches stay local without remote refresh', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { cwd, commits: [commitSha], git } = repository(dir, 1);
+  git('branch', 'release/1.0', 'main');
+  git('tag', 'v1', 'main');
+  for (const [id, base] of [['qual-branch', 'refs/heads/main'], ['qual-tag', 'refs/tags/v1'], ['slash-local', 'release/1.0']]) {
+    configure([{ ...route, reviewPool: { maxParallel: 2, base } }], { maxPerDay: 3 });
+    request(id, { commitSha, fromAgent: 'author-' + id });
+    const [res] = await step({
+      session: async (_, __, prompt) => {
+        assert.match(prompt, /example\.js/);
+        return { sha: commitSha, verdict: 'approve', summary: 'local base ' + base };
+      },
+    }, { cwd });
+    assert.equal(res.reviews.find(r => r.ids.includes(id)).state, 'reviewed', base);
+  }
 });

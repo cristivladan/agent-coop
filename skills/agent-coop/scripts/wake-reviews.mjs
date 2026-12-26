@@ -20,14 +20,18 @@ const diffReasons = new Set(['missing-commit', 'base-fetch-failed', 'incomplete-
 const isRetryableDiffReason = reason => reason === 'missing-commit' || reason === 'base-fetch-failed';
 const fetchQueues = new Map();
 
+const GIT_ENV = () => ({ ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', LC_ALL: 'C', LANGUAGE: 'C' });
+
 function remoteRefForBase(base) {
   if (typeof base !== 'string' || !base) return null;
-  const normalized = base.startsWith('refs/remotes/') ? base.slice('refs/remotes/'.length) : base;
+  if (base.startsWith('refs/heads/') || base.startsWith('refs/tags/')) return null;
+  const normalized = base.startsWith('refs/remotes/') ? base.slice('refs/remotes/'.length)
+    : base.startsWith('remotes/') ? base.slice('remotes/'.length) : base;
   const slash = normalized.indexOf('/');
   if (slash <= 0 || slash === normalized.length - 1) return null;
   const remote = normalized.slice(0, slash);
   const branch = normalized.slice(slash + 1);
-  if (!/^[\w][\w.-]*$/.test(remote) || !/^[\w][\w./-]*$/.test(branch) || branch.includes('..')) return null;
+  if (remote === 'refs' || !/^[\w][\w.-]*$/.test(remote) || !/^[\w][\w./-]*$/.test(branch) || branch.includes('..')) return null;
   return { remote, branch };
 }
 
@@ -50,7 +54,7 @@ async function refExists(cwd, ref, env) {
 }
 
 async function resolveLocalRef(cwd, base, env) {
-  for (const prefix of ['refs/heads/', 'refs/tags/']) {
+  for (const prefix of ['refs/heads/', 'refs/tags/', '']) {
     const resolved = await refExists(cwd, `${prefix}${base}^{commit}`, env);
     if (resolved) return resolved;
   }
@@ -60,11 +64,10 @@ async function resolveLocalRef(cwd, base, env) {
 async function resolveRemoteTargetBranch(cwd, baseRef, env) {
   if (baseRef.branch !== 'HEAD') return baseRef.branch;
   try {
-    const { stdout } = await run('git', ['symbolic-ref', '--quiet', `refs/remotes/${baseRef.remote}/HEAD`], { cwd, env, windowsHide: true, timeout: 10000 });
-    const prefix = `refs/remotes/${baseRef.remote}/`;
-    const target = stdout.trim();
-    if (!target.startsWith(prefix)) return null;
-    const branch = target.slice(prefix.length);
+    // Query the remote's advertised HEAD directly so a post-clone default-branch change is never missed.
+    const { stdout } = await run('git', ['ls-remote', '--symref', '--', baseRef.remote, 'HEAD'], { cwd, env, windowsHide: true, timeout: 10000, maxBuffer: 64 * 1024 });
+    const match = stdout.match(/^ref:\s+refs\/heads\/([^\s]+)\tHEAD$/m);
+    const branch = match?.[1] ?? '';
     return /^[\w][\w./-]*$/.test(branch) && !branch.includes('..') && branch !== 'HEAD' ? branch : null;
   } catch {
     return null;
@@ -104,7 +107,7 @@ async function fetchRemoteBase(cwd, remote, branch, env, fetchOpts) {
 async function syncRemoteForReview(cwd, baseRef, sha, { needHead }) {
   if (!baseRef || !fullSha.test(sha)) return { ok: false, reason: 'incomplete-diff' };
   return serializeFetch(cwd, async () => {
-    const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
+    const env = GIT_ENV();
     const fetchOpts = { cwd, env, windowsHide: true, timeout: 30000, maxBuffer: 64 * 1024 };
     const probe = await hasRemote(cwd, baseRef.remote, env);
     if (!probe.ok) {
@@ -125,9 +128,12 @@ async function syncRemoteForReview(cwd, baseRef, sha, { needHead }) {
         await run('git', ['fetch', '--no-tags', '--no-write-fetch-head', '--quiet', baseRef.remote, sha], fetchOpts);
       } catch (error) {
         if (isUnadvertisedShaError(error)) {
-          // Fallback for servers that reject unadvertised SHA wants or Git < 2.29.
+          // Keep --no-write-fetch-head when supported so FETCH_HEAD in the user's checkout is untouched.
+          const args = isUnsupportedFetchOption(error)
+            ? ['fetch', '--no-tags', '--quiet', baseRef.remote]
+            : ['fetch', '--no-tags', '--no-write-fetch-head', '--quiet', baseRef.remote];
           try {
-            await run('git', ['fetch', '--no-tags', '--quiet', baseRef.remote], fetchOpts);
+            await run('git', args, fetchOpts);
           } catch { /* Caller re-checks locally and retries with backoff if still absent. */ }
         }
       }
@@ -224,7 +230,7 @@ async function reviewPrompt(cwd, base, job) {
   const git = async args => (await run('git', args, {
     cwd, windowsHide: true, timeout: 30000, maxBuffer: 512 * 1024, encoding: 'buffer',
   })).stdout.toString('utf8');
-  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
+  const env = GIT_ENV();
   const baseRef = remoteRefForBase(base);
   let diffBase = base;
   let head = await refExists(cwd, job.sha + '^{commit}', env);
@@ -233,7 +239,7 @@ async function reviewPrompt(cwd, base, job) {
     // nor a cached remote-tracking ref matching it (so a local branch/tag named origin/main never wins).
     const probe = await hasRemote(cwd, baseRef.remote, env);
     const hasRemoteRef = Boolean(await refExists(cwd, `refs/remotes/${baseRef.remote}/${baseRef.branch}^{commit}`, env));
-    const localOnly = !base.startsWith('refs/remotes/') && probe.missing && !hasRemoteRef;
+    const localOnly = !base.startsWith('refs/remotes/') && !base.startsWith('remotes/') && probe.missing && !hasRemoteRef;
     const localRef = localOnly ? await resolveLocalRef(cwd, base, env) : null;
     if (localRef) {
       diffBase = localRef;
