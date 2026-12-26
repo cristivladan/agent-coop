@@ -16,7 +16,8 @@ const fullSha = /^[a-f0-9]{40}$/i;
 const reviewerFor = target => target.reviewPool.reviewer ?? target.via;
 const DIFF_RETRY_DELAYS_MS = [30_000, 120_000, 300_000, 900_000];
 const MAX_DIFF_ATTEMPTS = DIFF_RETRY_DELAYS_MS.length + 1;
-const diffReasons = new Set(['missing-commit', 'incomplete-diff']);
+const diffReasons = new Set(['missing-commit', 'base-fetch-failed', 'incomplete-diff']);
+const isRetryableDiffReason = reason => reason === 'missing-commit' || reason === 'base-fetch-failed';
 const fetchQueues = new Map();
 
 function remoteRefForBase(base) {
@@ -68,18 +69,17 @@ async function fetchRemoteBase(cwd, baseRef, env, fetchOpts) {
 }
 
 async function syncRemoteForReview(cwd, baseRef, sha, { needHead }) {
-  if (!baseRef || !fullSha.test(sha)) return { ok: false, reason: 'incomplete-diff', refreshedBase: false };
+  if (!baseRef || !fullSha.test(sha)) return { ok: false, reason: 'incomplete-diff' };
   return serializeFetch(cwd, async () => {
     const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
     const fetchOpts = { cwd, env, windowsHide: true, timeout: 30000, maxBuffer: 64 * 1024 };
     if (!await hasRemote(cwd, baseRef.remote, env)) {
-      return { ok: false, reason: 'incomplete-diff', refreshedBase: false };
+      return { ok: false, reason: 'incomplete-diff' };
     }
-    // Always refresh the configured remote base before diffing (even if HEAD is already local)
-    // so a stale or missing remote-tracking base never pollutes or fails the review diff.
-    const refreshedBase = await fetchRemoteBase(cwd, baseRef, env, fetchOpts);
-    if (!refreshedBase) {
-      return { ok: false, reason: 'missing-commit', refreshedBase: false };
+    // Always refresh the configured remote base before diffing (even if HEAD is already local).
+    // Fail closed with a distinct retryable reason if the intended base cannot be established.
+    if (!await fetchRemoteBase(cwd, baseRef, env, fetchOpts)) {
+      return { ok: false, reason: 'base-fetch-failed' };
     }
     if (needHead) {
       try {
@@ -93,7 +93,7 @@ async function syncRemoteForReview(cwd, baseRef, sha, { needHead }) {
         }
       }
     }
-    return { ok: true, reason: 'missing-commit', refreshedBase: true };
+    return { ok: true, reason: 'missing-commit' };
   });
 }
 
@@ -202,15 +202,8 @@ async function reviewPrompt(cwd, base, job) {
       } catch {
         throw Object.assign(new Error('missing commit'), { diffReason: 'missing-commit' });
       }
-    } else if (head === null) {
+    } else if (head === null || isRetryableDiffReason(synced.reason)) {
       throw Object.assign(new Error('unavailable remote ref'), { diffReason: synced.reason });
-    } else if (synced.reason === 'missing-commit') {
-      // Offline / unreachable remote with head already local: keep reviewing against cached remote-tracking ref if present.
-      try {
-        diffBase = (await git(['rev-parse', '--verify', fullRemoteRef])).trim();
-      } catch {
-        throw Object.assign(new Error('unavailable remote base'), { diffReason: 'missing-commit' });
-      }
     }
   }
   if (head === null || head.trim().toLowerCase() !== job.sha) {
@@ -296,7 +289,10 @@ async function runReview({ dir, cwd, job, target, config, session }) {
   let prompt;
   try { prompt = await reviewPrompt(cwd, target.reviewPool.base, job); }
   catch (error) {
-    return { state: 'diff-unavailable', reason: error?.diffReason === 'missing-commit' ? 'missing-commit' : 'incomplete-diff' };
+    return {
+      state: 'diff-unavailable',
+      reason: isRetryableDiffReason(error?.diffReason) ? error.diffReason : 'incomplete-diff',
+    };
   }
   const decided = reviewKeys(dir);
   if (target.agents.some(alias => decided.has(key(job.author, alias, job.sha)))) return { state: 'reviewed' };
@@ -329,7 +325,7 @@ function loadJobs(file) {
 }
 
 const isRetryableMissingCommit = entry => entry?.state === 'diff-unavailable'
-  && entry.reason === 'missing-commit'
+  && isRetryableDiffReason(entry.reason)
   && Number.isSafeInteger(entry.attempts)
   && entry.attempts >= 1
   && entry.attempts < MAX_DIFF_ATTEMPTS
@@ -435,7 +431,7 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
         if (result.state === 'diff-unavailable') {
           if (current.day === launchedDay && current.sent > 0) current.sent--;
           const reason = result.reason ?? 'incomplete-diff';
-          if (reason === 'missing-commit' && nextAttempts < MAX_DIFF_ATTEMPTS) {
+          if (isRetryableDiffReason(reason) && nextAttempts < MAX_DIFF_ATTEMPTS) {
             const delay = DIFF_RETRY_DELAYS_MS[Math.min(nextAttempts - 1, DIFF_RETRY_DELAYS_MS.length - 1)];
             const retryAt = finishedAt + delay;
             current.items[id] = {
@@ -451,7 +447,7 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
               state: 'diff-unavailable',
               at: finishedAt,
               reason,
-              ...(reason === 'missing-commit' ? { attempts: nextAttempts } : {}),
+              ...(isRetryableDiffReason(reason) ? { attempts: nextAttempts } : {}),
             };
           }
         } else {

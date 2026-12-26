@@ -1144,20 +1144,47 @@ test('conflicting local branch named origin/main cannot shadow refreshed refs/re
   assert.equal(row.reviews[0].state, 'reviewed');
 });
 
-test('offline remote still reviews a locally available head against cached refs/remotes/origin/main', async t => {
+test('stale cached base with unreachable remote or deleted remote branch fails closed as base-fetch-failed', async t => {
   const { dir, configure, request, step } = fixture(t);
-  const { worker, pushCommit, runGit } = remoteFixture(dir);
-  const commitSha = pushCommit('offline-feat', 'export const offline = true;\n', 'offline feature');
+  const { worker, author, origin, runGit } = remoteFixture(dir);
+  // Advance main on origin, branch feature from it, and fetch only the feature commit so worker's cached base is stale.
+  runGit(author, 'switch', '-q', 'main');
+  writeFileSync(join(author, 'upstream-stale.js'), 'export const stale = true;\n');
+  runGit(author, 'add', 'upstream-stale.js');
+  runGit(author, 'commit', '-qm', 'upstream advance');
+  runGit(author, 'push', '-q', 'origin', 'main');
+  runGit(author, 'switch', '-qc', 'feat-offline', 'main');
+  writeFileSync(join(author, 'feat-offline.js'), 'export const feat = true;\n');
+  runGit(author, 'add', 'feat-offline.js');
+  runGit(author, 'commit', '-qm', 'feature commit');
+  runGit(author, 'push', '-q', 'origin', 'feat-offline');
+  const commitSha = runGit(author, 'rev-parse', 'HEAD');
   runGit(worker, 'fetch', '--no-tags', '--no-write-fetch-head', 'origin', commitSha);
-  // Break the remote URL to simulate an unreachable remote while both head and cached base remain local.
+
+  // Case 1: remote unreachable while head and stale cached base are local.
   runGit(worker, 'remote', 'set-url', 'origin', join(dir, 'does-not-exist.git'));
   configure([{ ...route, reviewPool: { maxParallel: 2, base: 'origin/main' } }], { maxPerDay: 2 });
-  request('offline-ok', { commitSha });
-  const [row] = await step({
-    session: async (_, __, prompt) => {
-      assert.match(prompt, /offline\.js|offline = true/);
-      return { sha: commitSha, verdict: 'approve', summary: 'reviewed with cached remote base while offline' };
-    },
-  }, { cwd: worker });
-  assert.equal(row.reviews[0].state, 'reviewed');
+  request('offline-stale-base', { commitSha });
+  let launches = 0;
+  const [offlineRow] = await step({ session: async () => { launches++; } }, { cwd: worker });
+  assert.equal(offlineRow.reviews[0].state, 'diff-unavailable');
+  assert.equal(offlineRow.reviews[0].fallback, undefined);
+  assert.ok(Number.isFinite(offlineRow.reviews[0].retryAt));
+  let ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/audit.json'), 'utf8'));
+  assert.equal(ledger.sent, 0);
+  assert.equal(Object.values(ledger.items)[0].reason, 'base-fetch-failed');
+
+  // Case 2: remote branch main deleted while cached ref still exists locally.
+  runGit(worker, 'remote', 'set-url', 'origin', origin);
+  runGit(origin, 'branch', '-D', 'main');
+  request('deleted-base', { commitSha, fromAgent: 'bob' });
+  const [deletedRes] = await step({ session: async () => { launches++; } }, { cwd: worker });
+  const deletedRow = deletedRes.reviews.find(r => r.ids.includes('deleted-base'));
+  assert.equal(deletedRow.state, 'diff-unavailable');
+  assert.equal(deletedRow.fallback, undefined);
+  assert.ok(Number.isFinite(deletedRow.retryAt));
+  ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/audit.json'), 'utf8'));
+  assert.equal(ledger.sent, 0);
+  assert.ok(Object.values(ledger.items).every(e => e.reason === 'base-fetch-failed'));
+  assert.equal(launches, 0);
 });
