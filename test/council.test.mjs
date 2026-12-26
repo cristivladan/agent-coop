@@ -985,7 +985,7 @@ test("2-round debate supports --body-file and coexists cleanly with councils in 
         "--summary",
         "Launch Chrome extension as free PLG wedge",
         "--proposal",
-        "Ship free SPV+D406 extension with 1-click ContaDuo handoff",
+        "Ship a free browser extension with one-click export to the workspace",
         "--quorum",
         "1",
       ]).status,
@@ -1004,7 +1004,7 @@ test("2-round debate supports --body-file and coexists cleanly with councils in 
         "--stance",
         "support",
         "--body",
-        "Strongest zero-CAC channel for accountants.",
+        "Existing teams can share the extension with new members.",
       ]).status,
       0
     );
