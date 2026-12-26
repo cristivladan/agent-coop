@@ -1187,8 +1187,10 @@ test('stale cached base with unreachable remote or deleted remote branch fails c
   assert.equal(ledger.sent, 0);
   assert.ok(Object.values(ledger.items).every(e => e.reason === 'base-fetch-failed'));
 
-  // Case 3: remote configuration removed while stale tracking ref and local HEAD remain.
+  // Case 3: remote configuration removed while a stale tracking ref explicitly survives and HEAD is local.
+  const staleTrackingSha = runGit(worker, 'rev-parse', 'refs/remotes/origin/main');
   runGit(worker, 'remote', 'remove', 'origin');
+  runGit(worker, 'update-ref', 'refs/remotes/origin/main', staleTrackingSha);
   request('removed-remote', { commitSha, fromAgent: 'carol' });
   const [removedRes] = await step({ session: async () => { launches++; } }, { cwd: worker });
   const removedRow = removedRes.reviews.find(r => r.ids.includes('removed-remote'));
@@ -1303,4 +1305,79 @@ test('remote branch containing + refreshes properly and fails closed when unreac
   assert.equal(launches, 0);
   const ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/audit.json'), 'utf8'));
   assert.ok(Object.values(ledger.items).some(e => e.reason === 'base-fetch-failed'));
+  assert.equal(Object.values(ledger.items).filter(e => e.state === 'diff-unavailable').every(e => e.reason === 'base-fetch-failed'), true);
+});
+
+test('bare remote base (origin) refreshes origin/HEAD, fails closed offline, and respects higher-priority local ref', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { worker, author, runGit } = remoteFixture(dir);
+  runGit(worker, 'remote', 'set-head', 'origin', 'main');
+  runGit(author, 'switch', '-q', 'main');
+  writeFileSync(join(author, 'upstream-bare.js'), 'export const up = true;\n');
+  runGit(author, 'add', 'upstream-bare.js');
+  runGit(author, 'commit', '-qm', 'upstream advance');
+  runGit(author, 'push', '-q', 'origin', 'main');
+  runGit(author, 'switch', '-qc', 'feat-bare', 'main');
+  writeFileSync(join(author, 'feat-bare.js'), 'export const featBare = true;\n');
+  runGit(author, 'add', 'feat-bare.js');
+  runGit(author, 'commit', '-qm', 'feature commit');
+  runGit(author, 'push', '-q', 'origin', 'feat-bare');
+  const commitSha = runGit(author, 'rev-parse', 'HEAD');
+  configure([{ ...route, reviewPool: { maxParallel: 2, base: 'origin' } }], { maxPerDay: 3 });
+  request('bare-ok', { commitSha });
+  const [okRow] = await step({
+    session: async (_, __, prompt) => {
+      assert.match(prompt, /feat-bare\.js/);
+      assert.doesNotMatch(prompt, /upstream-bare\.js/);
+      return { sha: commitSha, verdict: 'approve', summary: 'bare origin refreshed' };
+    },
+  }, { cwd: worker });
+  assert.equal(okRow.reviews[0].state, 'reviewed');
+
+  // Unreachable remote with bare 'origin' and cached origin/HEAD must fail closed.
+  runGit(worker, 'remote', 'set-url', 'origin', join(dir, 'missing-bare.git'));
+  request('bare-offline', { commitSha, fromAgent: 'bob' });
+  let launches = 0;
+  const [offRes] = await step({ session: async () => { launches++; } }, { cwd: worker });
+  assert.equal(offRes.reviews.find(r => r.ids.includes('bare-offline')).state, 'diff-unavailable');
+  assert.equal(launches, 0);
+
+  // Higher-priority local branch named 'origin' wins over remote shorthand per Git precedence.
+  const newMain = runGit(worker, 'rev-parse', 'refs/remotes/origin/main');
+  runGit(worker, 'branch', 'origin', newMain);
+  request('bare-local-branch', { commitSha, fromAgent: 'carol' });
+  const [localRes] = await step({
+    session: async (_, __, prompt) => {
+      assert.match(prompt, /feat-bare\.js/);
+      return { sha: commitSha, verdict: 'approve', summary: 'local branch origin used' };
+    },
+  }, { cwd: worker });
+  assert.equal(localRes.reviews.find(r => r.ids.includes('bare-local-branch')).state, 'reviewed');
+});
+
+test('remote name containing / (team/fork/main) resolves via longest remote prefix', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { worker, author, origin, runGit } = remoteFixture(dir);
+  runGit(worker, 'remote', 'add', 'team/fork', origin);
+  runGit(author, 'switch', '-q', 'main');
+  writeFileSync(join(author, 'upstream-slash-remote.js'), 'export const up = true;\n');
+  runGit(author, 'add', 'upstream-slash-remote.js');
+  runGit(author, 'commit', '-qm', 'upstream advance');
+  runGit(author, 'push', '-q', 'origin', 'main');
+  runGit(author, 'switch', '-qc', 'feat-slash-remote', 'main');
+  writeFileSync(join(author, 'feat-slash-remote.js'), 'export const feat = true;\n');
+  runGit(author, 'add', 'feat-slash-remote.js');
+  runGit(author, 'commit', '-qm', 'feature commit');
+  runGit(author, 'push', '-q', 'origin', 'feat-slash-remote');
+  const commitSha = runGit(author, 'rev-parse', 'HEAD');
+  configure([{ ...route, reviewPool: { maxParallel: 2, base: 'team/fork/main' } }], { maxPerDay: 2 });
+  request('slash-remote-ok', { commitSha });
+  const [row] = await step({
+    session: async (_, __, prompt) => {
+      assert.match(prompt, /feat-slash-remote\.js/);
+      assert.doesNotMatch(prompt, /upstream-slash-remote\.js/);
+      return { sha: commitSha, verdict: 'approve', summary: 'team/fork/main resolved' };
+    },
+  }, { cwd: worker });
+  assert.equal(row.reviews[0].state, 'reviewed');
 });

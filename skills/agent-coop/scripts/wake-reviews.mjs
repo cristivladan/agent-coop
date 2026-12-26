@@ -24,12 +24,40 @@ const GIT_ENV = () => ({ ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTI
 
 const hasUnsafeRefChars = s => !s || s.startsWith('-') || s.includes('\0') || s.includes('..');
 
-function remoteRefForBase(base) {
+async function listRemotes(cwd, env) {
+  try {
+    const { stdout } = await run('git', ['remote'], { cwd, env, windowsHide: true, timeout: 10000, maxBuffer: 64 * 1024 });
+    return { ok: true, remotes: stdout.split(/\r?\n/).filter(Boolean).sort((a, b) => b.length - a.length) };
+  } catch {
+    return { ok: false, remotes: [] };
+  }
+}
+
+async function resolveBaseRef(cwd, base, env) {
   if (typeof base !== 'string' || !base) return null;
   if (base.startsWith('refs/heads/') || base.startsWith('refs/tags/')) return null;
   const explicitRemote = base.startsWith('refs/remotes/') || base.startsWith('remotes/');
   const normalized = base.startsWith('refs/remotes/') ? base.slice('refs/remotes/'.length)
     : base.startsWith('remotes/') ? base.slice('remotes/'.length) : base;
+  const { ok, remotes } = await listRemotes(cwd, env);
+  if (!ok && explicitRemote) return { invalid: true };
+  // Longest configured remote prefix supports remote names containing '/' (e.g. team/fork/main).
+  for (const remote of remotes) {
+    if (normalized === remote) {
+      if (!explicitRemote && (await refExists(cwd, `refs/heads/${base}^{commit}`, env) || await refExists(cwd, `refs/tags/${base}^{commit}`, env))) {
+        return null;
+      }
+      if (hasUnsafeRefChars(remote) || /[\s:]/.test(remote)) return { invalid: true };
+      return { remote, branch: 'HEAD', explicitRemote };
+    }
+    if (normalized.startsWith(remote + '/')) {
+      const branch = normalized.slice(remote.length + 1);
+      if (hasUnsafeRefChars(remote) || /[\s:]/.test(remote) || hasUnsafeRefChars(branch)) {
+        return { invalid: true };
+      }
+      return { remote, branch, explicitRemote };
+    }
+  }
   const slash = normalized.indexOf('/');
   if (slash <= 0 || slash === normalized.length - 1) return explicitRemote ? { invalid: true } : null;
   const remote = normalized.slice(0, slash);
@@ -37,7 +65,11 @@ function remoteRefForBase(base) {
   if (remote === 'refs' || hasUnsafeRefChars(remote) || /[\s:]/.test(remote) || hasUnsafeRefChars(branch)) {
     return explicitRemote ? { invalid: true } : null;
   }
-  return { remote, branch, explicitRemote };
+  // If a remote config was removed or `git remote` failed while a cached tracking ref survives, fail closed.
+  if (explicitRemote || !ok || await refExists(cwd, `refs/remotes/${normalized}^{commit}`, env)) {
+    return { remote, branch, explicitRemote };
+  }
+  return null;
 }
 
 async function isValidBranchName(cwd, branch, env) {
@@ -66,14 +98,6 @@ async function refExists(cwd, ref, env) {
   } catch {
     return null;
   }
-}
-
-async function resolveLocalRef(cwd, base, env) {
-  for (const prefix of ['refs/heads/', 'refs/tags/', '']) {
-    const resolved = await refExists(cwd, `${prefix}${base}^{commit}`, env);
-    if (resolved) return resolved;
-  }
-  return null;
 }
 
 async function resolveRemoteTargetBranch(cwd, baseRef, env) {
@@ -259,32 +283,22 @@ async function reviewPrompt(cwd, base, job) {
     cwd, windowsHide: true, timeout: 30000, maxBuffer: 512 * 1024, encoding: 'buffer',
   })).stdout.toString('utf8');
   const env = GIT_ENV();
-  const baseRef = remoteRefForBase(base);
+  const baseRef = await resolveBaseRef(cwd, base, env);
   let diffBase = base;
   let head = await refExists(cwd, job.sha + '^{commit}', env);
   if (baseRef) {
     if (baseRef.invalid) {
       throw Object.assign(new Error('invalid remote ref'), { diffReason: 'base-fetch-failed' });
     }
-    // Only treat a base containing '/' as genuinely local when there is neither a configured remote
-    // nor a cached remote-tracking ref matching it (so a local branch/tag named origin/main never wins).
-    const probe = await hasRemote(cwd, baseRef.remote, env);
-    const hasRemoteRef = Boolean(await refExists(cwd, `refs/remotes/${baseRef.remote}/${baseRef.branch}^{commit}`, env));
-    const localOnly = !baseRef.explicitRemote && probe.missing && !hasRemoteRef;
-    const localRef = localOnly ? await resolveLocalRef(cwd, base, env) : null;
-    if (localRef) {
-      diffBase = localRef;
-    } else {
-      const synced = await syncRemoteForReview(cwd, baseRef, job.sha, { needHead: head === null });
-      if (!synced.ok) {
-        throw Object.assign(new Error('unavailable remote ref'), { diffReason: synced.reason });
-      }
-      const fullRemoteRef = `refs/remotes/${baseRef.remote}/${synced.branch}^{commit}`;
-      diffBase = await refExists(cwd, fullRemoteRef, env);
-      if (head === null) head = await refExists(cwd, job.sha + '^{commit}', env);
-      if (!diffBase || head === null) {
-        throw Object.assign(new Error('missing commit'), { diffReason: 'missing-commit' });
-      }
+    const synced = await syncRemoteForReview(cwd, baseRef, job.sha, { needHead: head === null });
+    if (!synced.ok) {
+      throw Object.assign(new Error('unavailable remote ref'), { diffReason: synced.reason });
+    }
+    const fullRemoteRef = `refs/remotes/${baseRef.remote}/${synced.branch}^{commit}`;
+    diffBase = await refExists(cwd, fullRemoteRef, env);
+    if (head === null) head = await refExists(cwd, job.sha + '^{commit}', env);
+    if (!diffBase || head === null) {
+      throw Object.assign(new Error('missing commit'), { diffReason: 'missing-commit' });
     }
   }
   if (head === null || head.trim().toLowerCase() !== job.sha) {
