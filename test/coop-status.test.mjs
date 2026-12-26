@@ -81,7 +81,7 @@ test('markdown and html render thread names, IDs and safe links while rejecting 
     targets: [
       {
         name: 'antigravity-orchestrator',
-        title: 'ContaDuo Master Orchestrator',
+        title: 'Project Orchestrator',
         via: 'antigravity',
         conversation: 'c572a67d-80d3-4c4c-b047-5804212cef88',
         agents: ['antigravity-orchestrator'],

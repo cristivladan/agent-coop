@@ -476,6 +476,33 @@ test('an interrupted review is visible after restart and never silently replayed
   assert.equal(sent.length, 0);
 });
 
+test('moving the pool cutoff past a running review does not dispatch its duplicates to Codex', async t => {
+  const { dir, configure, request, step, sent } = fixture(t);
+  const { cwd, commits: [commitSha] } = repository(dir, 1);
+  const tasks = new Map();
+  let finish;
+  const result = new Promise(resolve => { finish = resolve; });
+  const deps = { tasks, session: () => result };
+  configure([{ ...route, reviewPool: pool }]);
+  request('first', { commitSha, createdAt: new Date(Date.now() - 2000).toISOString() });
+  try {
+    await step(deps, { cwd });
+    configure([{ ...route, reviewPool: { ...pool, since: new Date().toISOString() } }]);
+    request('duplicate', { mode: 'blind-review', commitSha });
+    const [row] = await step(deps, { cwd });
+    assert.deepEqual(row.mail, []);
+    assert.equal(row.reviews[0].state, 'running');
+    assert.deepEqual(row.reviews[0].ids, ['first', 'duplicate']);
+    assert.equal(tasks.size, 1);
+  } finally {
+    finish({ sha: commitSha, verdict: 'approve', summary: 'checked diff' });
+    await Promise.all(tasks.values());
+  }
+  assert.equal((await step({}, { cwd }))[0].reviews, undefined);
+  assert.equal(records(dir).length, 1);
+  assert.equal(sent.length, 0);
+});
+
 test('one-shot service health reports the final result instead of a stale running job', async t => {
   const { dir, configure, request, step } = fixture(t);
   configure([{ ...route, reviewPool: pool }]);
@@ -1691,31 +1718,43 @@ test('regression: persisted supersession holds when original PR-prefixed handoff
   await Promise.all(tasks2.values());
   assert.doesNotMatch(afterSupFail.reviewAttention ?? '', /fallback withheld under --review-only/i);
   assert.match(afterSupFail.reviewAttention ?? '', /Superseded stale review skipped/i);
-
-  // Interrupted pooled review (unknown) moved pre-pool by advancing reviewPool.since and superseded must preserve unknown warning & ledger evidence.
-  const { createHash } = await import('node:crypto');
-  const { dir: d4, put: put4, request: req4, step: step4 } = fixture(t);
-  const { cwd: cwd4, commits: c4 } = repository(d4, 2);
-  const [uOld, uHead] = c4;
-  const base4 = Date.now();
-  const uId = createHash('sha256').update(JSON.stringify(['antigravity', 'claude', uOld]).toLowerCase()).digest('hex');
-  mkdirSync(join(d4, 'wake/reviews'), { recursive: true });
-  put4('wake/reviews/claude-pool.json', { items: { [uId]: { state: 'running', at: base4 - 999 * 3600_000 } } });
-  put4('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, since: new Date(base4 + 1000).toISOString(), maxPerDay: 5 } }], options: { quietSec: 0, retryMin: 10 } });
-  req4('pr60-old', { fromAgent: 'antigravity', toAgent: 'claude', commitSha: uOld, goal: 'Review PR #60', createdAt: new Date(base4 - 4000).toISOString() });
-  req4('pr60-head', { fromAgent: 'antigravity', toAgent: 'claude', commitSha: uHead, goal: 'Review PR #60', createdAt: new Date(base4 - 3000).toISOString() });
-  const tasks4 = new Map();
-  const [uRes] = await step4({ session: okSess, tasks: tasks4, send: async () => {}, listPrs: async () => [{ number: 60, headRefOid: uHead }] }, { cwd: cwd4 });
-  await Promise.all(tasks4.values());
-  assert.match(uRes.reviewAttention ?? '', /Interrupted review needs manual inspection/i);
-  const uLedger = JSON.parse(readFileSync(join(d4, 'wake/reviews/claude-pool.json'), 'utf8'));
-  assert.equal(uLedger.items[uId]?.state, 'unknown', 'interruption evidence must be retained for pre-pool superseded handoff');
-  // Force-push revert to uOld while entry is unknown: clears supersession, preserves unknown warning/evidence, and blocks redelivery.
-  const sentRevert = [];
-  const [uRevert] = await step4({ session: okSess, tasks: tasks4, send: async (_, m) => { sentRevert.push(m); }, listPrs: async () => [{ number: 60, headRefOid: uOld }] }, { cwd: cwd4 });
-  await Promise.all(tasks4.values());
-  assert.match(uRevert.reviewAttention ?? '', /Interrupted review needs manual inspection/i);
-  assert.equal(sentRevert.some(m => JSON.stringify(m).includes('pr60-old')), false, 'interrupted unknown handoff must not be redelivered after HEAD revert');
-  const uLedgerAfter = JSON.parse(readFileSync(join(d4, 'wake/reviews/claude-pool.json'), 'utf8'));
-  assert.equal(uLedgerAfter.items[uId]?.state, 'unknown', 'unknown entry must survive clear-superseded revert');
 });
+
+for (const ageHours of [1, 999]) {
+  test(`interrupted pre-pool review stays blocked across polls after HEAD reverts (age ${ageHours}h)`, async t => {
+    const { createHash } = await import('node:crypto');
+    const { dir, put, request, step, sent } = fixture(t);
+    const now = Date.now();
+    const id = createHash('sha256').update(JSON.stringify(['alice', 'claude', sha])).digest('hex');
+    const file = 'wake/reviews/claude-pool.json';
+    const ledger = () => JSON.parse(readFileSync(join(dir, file), 'utf8'));
+    mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+    put(file, { items: { [id]: { state: 'running', at: now - ageHours * 3600_000 } } });
+    put('wake.json', { repo: 'example/repo', options: { quietSec: 0, maxAgeHours: 48 }, targets: [{
+      name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event',
+      reviewPool: { ...pool, since: new Date(now).toISOString() },
+    }] });
+    request('pr60-old', { toAgent: 'claude', createdAt: new Date(now - 4000).toISOString() });
+    request('pr60-head', { toAgent: 'claude', commitSha: other, createdAt: new Date(now - 3000).toISOString() });
+
+    // A -> B -> A. Another poll at A must still consult the ledger after clearing supersession.
+    for (const head of [other, sha, sha, null]) {
+      const [row] = await step({ listPrs: async () => {
+        if (!head) throw new Error('PR lookup unavailable');
+        return [{ number: 60, headRefOid: head }];
+      } });
+      assert.equal(row.mail.includes('pr60-old'), false, 'interrupted review leaked to the primary');
+      assert.equal(sent.some(message => message.includes('pr60-old')), false);
+      assert.match(row.reviewAttention ?? '', /Interrupted review needs manual inspection/);
+      assert.equal(row.reviews.find(r => r.sha === sha)?.state, 'unknown');
+      assert.equal(ledger().items[id]?.state, 'unknown');
+      assert.equal(ledger().superseded?.[id]?.currentSha, head === other ? other : undefined);
+    }
+    assert.ok(sent.some(message => message.includes('pr60-head')), 'uninterrupted handoff still reaches the primary');
+
+    put('reviews.jsonl', { ...approve, reviewer: 'claude' });
+    const [resolved] = await step({ listPrs: async () => [] });
+    assert.doesNotMatch(resolved.reviewAttention ?? '', /Interrupted review/);
+    if (ageHours > 48) assert.equal(ledger().items[id], undefined, 'resolved evidence can expire');
+  });
+}

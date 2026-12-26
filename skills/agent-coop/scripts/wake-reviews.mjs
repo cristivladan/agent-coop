@@ -143,7 +143,6 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
   // Synced aliases can arrive out of order. Collect all confirmations
   // before selecting the earliest outstanding request in each group.
   const requests = [];
-  const superseded = [];
   for (const job of groups.values()) {
     const through = confirmedThrough.get(job.id) ?? 0;
     job.handoffs = job.handoffs.filter(h => Date.parse(h.createdAt) >= through);
@@ -215,25 +214,16 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
       // Authoritative PR lookup confirms a saved PR reverted back to this SHA even after the original PR-prefixed handoff expired.
       job.isCurrentHead = true;
     }
-    const prePool = !pool || job.created <= Date.parse(pool.since);
-    if (prePool && pool) {
-      const newerThanSaved = Number.isFinite(savedEntry?.supersededByAt) && job.latestExplicitPrCreated >= savedEntry.supersededByAt;
-      if (!job.superseded && (job.isCurrentHead || newerThanSaved) && matchesSaved) {
-        superseded.push({ jobId: jid, ids: job.handoffs.map(h => h.id), sha: job.sha, state: 'clear-superseded' });
-        handoffs.push(job.handoffs[0]);
-        continue;
-      }
-      const saved = !job.isCurrentHead && !newerThanSaved && matchesSaved ? savedEntry : null;
-      const effective = job.superseded ?? saved ?? null;
-      if (effective) {
-        superseded.push({ jobId: jid, ids: job.handoffs.map(h => h.id), sha: job.sha, ...effective, state: 'superseded' });
-        continue;
-      }
+    if (!pool) {
+      handoffs.push(job.handoffs[0]);
+      continue;
     }
-    if (prePool) handoffs.push(job.handoffs[0]);
-    else requests.push(job);
+    // Moving the pool cutoff must not bypass a previous launch. Keep every
+    // active request in the ledger lookup, even after a HEAD revert.
+    job.prePool = job.created <= Date.parse(pool.since);
+    requests.push(job);
   }
-  return { ...board, handoffs, resolved, selfReviews, superseded, requests: requests.sort((a, b) => a.created - b.created) };
+  return { ...board, handoffs, resolved, selfReviews, requests: requests.sort((a, b) => a.created - b.created) };
 }
 
 export function deliveryKey(item) {
@@ -372,9 +362,7 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
   const dispatched = new Set(Object.values(previous.items ?? {}).filter(i => i.state !== 'failed').map(deliveryKey));
   const jobs = [];
   const jobId = job => createHash('sha256').update(job.id).digest('hex');
-  const liveSupersededIds = new Set((board.superseded ?? []).filter(s => s.state !== 'clear-superseded' && s.jobId).map(s => s.jobId));
-  const allSupersededIds = new Set((board.superseded ?? []).map(s => s.jobId).filter(Boolean));
-  const requested = new Set([...board.requests.map(jobId), ...allSupersededIds]);
+  const requested = new Set(board.requests.map(jobId));
   let running = 0;
   let changed = false;
   const cutoff = now - options.maxAgeHours * 3600000;
@@ -397,7 +385,7 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
   if (state.superseded) {
     for (const [id, info] of Object.entries(state.superseded)) {
       const seenAt = Number.isFinite(info?.at) ? info.at : 0;
-      if (!requested.has(id) && !liveSupersededIds.has(id) && seenAt < cutoff) {
+      if (!requested.has(id) && seenAt < cutoff) {
         delete state.superseded[id];
         changed = true;
       }
@@ -417,25 +405,6 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     row.fallback = 'primary';
   };
   const limitShas = [];
-  const supersededJobs = [];
-  for (const s of board.superseded ?? []) {
-    if (s.state === 'clear-superseded') {
-      if (!dry && s.jobId && state.superseded?.[s.jobId]) {
-        delete state.superseded[s.jobId];
-        if (Object.keys(state.superseded).length === 0) delete state.superseded;
-        changed = true;
-      }
-      if (s.jobId && state.items[s.jobId]?.state === 'unknown') {
-        const dropIds = new Set(s.ids ?? []);
-        board.handoffs = board.handoffs.filter(h => !dropIds.has(h.id));
-        jobs.push({ ...s, state: 'unknown' });
-      }
-      continue;
-    }
-    const existing = s.jobId ? state.items[s.jobId] : null;
-    jobs.push(existing?.state === 'unknown' ? { ...s, state: 'unknown' } : s);
-    supersededJobs.push(s);
-  }
   const persistSuperseded = (id, info) => {
     if (dry) return;
     state.superseded ??= {};
@@ -447,14 +416,10 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
       changed = true;
     }
   };
-  for (const s of supersededJobs) {
-    if (s.jobId) persistSuperseded(s.jobId, s);
-  }
   for (const job of board.requests) {
     const id = jobId(job);
     const entry = state.items[id];
     const row = { ids: job.handoffs.map(h => h.id), sha: job.sha };
-    jobs.push(row);
     const savedSuperseded = state.superseded?.[id];
     const validSaved = Number.isInteger(savedSuperseded?.pr) && savedSuperseded.pr > 0
       && typeof savedSuperseded?.currentSha === 'string' && fullSha.test(savedSuperseded.currentSha);
@@ -477,6 +442,19 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
       }
       knownSuperseded = null;
     }
+    if (job.prePool) {
+      // These requests may go to the primary, but must never start a pool
+      // session or replay a launch that is still active or interrupted.
+      if (entry?.state === 'unknown' || entry?.state === 'running') {
+        jobs.push({ ...row, jobId: id, ...knownSuperseded, state: entry.state });
+      } else if (knownSuperseded) {
+        jobs.push({ ...row, jobId: id, ...knownSuperseded, state: 'superseded' });
+      } else {
+        board.handoffs.push(job.handoffs[0]);
+      }
+      continue;
+    }
+    jobs.push(row);
     // Never re-run an already accepted or ambiguous parent-thread delivery.
     if (job.handoffs.some(h => dispatched.has(handoffKey(h)))) {
       row.state = 'primary';
