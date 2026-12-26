@@ -1010,3 +1010,50 @@ test('permanent diff-unavailable (binary/empty) refunds daily cap and falls back
   assert.deepEqual(second.mail, ['bin']);
   assert.equal(launches, 0);
 });
+
+test('missing commit recovery refreshes stale origin/main before diffing so upstream commits are excluded', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { worker, author, runGit } = remoteFixture(dir);
+  // Advance main on origin AFTER the worker cloned.
+  runGit(author, 'switch', '-q', 'main');
+  writeFileSync(join(author, 'upstream.js'), 'export const upstream = true;\n');
+  runGit(author, 'add', 'upstream.js');
+  runGit(author, 'commit', '-qm', 'upstream advance');
+  runGit(author, 'push', '-q', 'origin', 'main');
+  // Branch the feature from the newer main tip.
+  runGit(author, 'switch', '-qc', 'feat-after-main', 'main');
+  writeFileSync(join(author, 'feature.js'), 'export const feature = true;\n');
+  runGit(author, 'add', 'feature.js');
+  runGit(author, 'commit', '-qm', 'feature only');
+  runGit(author, 'push', '-q', 'origin', 'feat-after-main');
+  const commitSha = runGit(author, 'rev-parse', 'HEAD');
+  configure([{ ...route, reviewPool: { maxParallel: 2, base: 'origin/main' } }], { maxPerDay: 2 });
+  request('fresh-base', { commitSha });
+  const [row] = await step({
+    session: async (_, __, prompt) => {
+      assert.match(prompt, /feature\.js/);
+      assert.doesNotMatch(prompt, /upstream\.js/);
+      return { sha: commitSha, verdict: 'approve', summary: 'clean diff against refreshed origin/main' };
+    },
+  }, { cwd: worker });
+  assert.equal(row.reviews[0].state, 'reviewed');
+});
+
+test('retryable missing-commit entry without a finite nextRetryAt falls back to primary instead of stalling', async t => {
+  const { dir, configure, put, request, step } = fixture(t);
+  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+  configure([{ ...route, reviewPool: { maxParallel: 2, base: 'origin/main' } }], { maxPerDay: 2 });
+  const missingSha = 'e'.repeat(40);
+  request('corrupt-retry', { commitSha: missingSha });
+  const jobHash = (await import('node:crypto')).createHash('sha256')
+    .update(JSON.stringify(['alice', 'codex', missingSha]).toLowerCase()).digest('hex');
+  put('wake/reviews/audit.json', {
+    day: new Date().toISOString().slice(0, 10),
+    sent: 0,
+    items: { [jobHash]: { state: 'diff-unavailable', at: Date.now() - 1000, reason: 'missing-commit', attempts: 1 } },
+  });
+  const [row] = await step({ session: async () => { throw new Error('must not invoke'); } }, { cwd: dir });
+  assert.equal(row.reviews[0].state, 'diff-unavailable');
+  assert.equal(row.reviews[0].fallback, 'primary');
+  assert.deepEqual(row.mail, ['corrupt-retry']);
+});

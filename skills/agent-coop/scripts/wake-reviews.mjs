@@ -19,11 +19,13 @@ const MAX_DIFF_ATTEMPTS = DIFF_RETRY_DELAYS_MS.length + 1;
 const diffReasons = new Set(['missing-commit', 'incomplete-diff']);
 const fetchQueues = new Map();
 
-function remoteForBase(base) {
+function remoteRefForBase(base) {
   const slash = typeof base === 'string' ? base.indexOf('/') : -1;
-  if (slash <= 0) return null;
+  if (slash <= 0 || slash === base.length - 1) return null;
   const remote = base.slice(0, slash);
-  return /^[\w][\w.-]*$/.test(remote) ? remote : null;
+  const branch = base.slice(slash + 1);
+  if (!/^[\w][\w.-]*$/.test(remote) || !/^[\w][\w./-]*$/.test(branch) || branch.includes('..')) return null;
+  return { remote, branch };
 }
 
 function serializeFetch(cwd, task) {
@@ -35,21 +37,37 @@ function serializeFetch(cwd, task) {
   return next;
 }
 
-async function fetchMissingCommit(cwd, remote, sha) {
-  if (!remote || !fullSha.test(sha)) return false;
+async function fetchMissingCommit(cwd, baseRef, sha) {
+  if (!baseRef || !fullSha.test(sha)) return { ok: false, reason: 'incomplete-diff' };
   return serializeFetch(cwd, async () => {
     const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
+    const fetchOpts = { cwd, env, windowsHide: true, timeout: 30000, maxBuffer: 64 * 1024 };
     try {
-      await run('git', ['remote', 'get-url', '--', remote], { cwd, env, windowsHide: true, timeout: 10000 });
+      await run('git', ['remote', 'get-url', '--', baseRef.remote], { cwd, env, windowsHide: true, timeout: 10000 });
     } catch {
-      return false;
+      // Local branch containing '/', refs/remotes/... syntax, or non-git directory.
+      return { ok: false, reason: 'incomplete-diff' };
+    }
+    const baseRefspec = `+refs/heads/${baseRef.branch}:refs/remotes/${baseRef.remote}/${baseRef.branch}`;
+    try {
+      await run('git', ['fetch', '--no-tags', '--no-write-fetch-head', '--quiet', baseRef.remote, baseRefspec], fetchOpts);
+    } catch {
+      // Fallback for Git < 2.29 (no --no-write-fetch-head). If base still cannot refresh, retry instead of diffing stale base.
+      try {
+        await run('git', ['fetch', '--no-tags', '--quiet', baseRef.remote, baseRefspec], fetchOpts);
+      } catch {
+        return { ok: false, reason: 'missing-commit' };
+      }
     }
     try {
-      await run('git', ['fetch', '--no-tags', '--no-write-fetch-head', '--quiet', remote, sha], {
-        cwd, env, windowsHide: true, timeout: 30000, maxBuffer: 64 * 1024,
-      });
-    } catch { /* Remote may not have the commit yet or may be unreachable; caller re-checks locally. */ }
-    return true;
+      await run('git', ['fetch', '--no-tags', '--no-write-fetch-head', '--quiet', baseRef.remote, sha], fetchOpts);
+    } catch {
+      // Fallback for servers that reject unadvertised SHA wants or Git < 2.29.
+      try {
+        await run('git', ['fetch', '--no-tags', '--quiet', baseRef.remote], fetchOpts);
+      } catch { /* Caller re-checks locally and retries with backoff if still absent. */ }
+    }
+    return { ok: true, reason: 'missing-commit' };
   });
 }
 
@@ -145,11 +163,12 @@ async function reviewPrompt(cwd, base, job) {
   try {
     head = await git(['rev-parse', '--verify', job.sha + '^{commit}']);
   } catch {
-    const remote = remoteForBase(base);
-    if (!await fetchMissingCommit(cwd, remote, job.sha)) {
-      throw Object.assign(new Error('unavailable head'), { diffReason: 'incomplete-diff' });
+    const fetched = await fetchMissingCommit(cwd, remoteRefForBase(base), job.sha);
+    if (!fetched.ok) {
+      throw Object.assign(new Error('unavailable head'), { diffReason: fetched.reason });
     }
     try {
+      await git(['rev-parse', '--verify', base + '^{commit}']);
       head = await git(['rev-parse', '--verify', job.sha + '^{commit}']);
     } catch {
       throw Object.assign(new Error('missing commit'), { diffReason: 'missing-commit' });
@@ -272,7 +291,10 @@ function loadJobs(file) {
 
 const isRetryableMissingCommit = entry => entry?.state === 'diff-unavailable'
   && entry.reason === 'missing-commit'
-  && (entry.attempts ?? 1) < MAX_DIFF_ATTEMPTS;
+  && Number.isSafeInteger(entry.attempts)
+  && entry.attempts >= 1
+  && entry.attempts < MAX_DIFF_ATTEMPTS
+  && Number.isFinite(entry.nextRetryAt);
 
 export function scheduleReviews(args) {
   try { return scheduleJobs(args); }
@@ -328,12 +350,12 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     let previousAttempts = 0;
     if (entry) {
       if (isRetryableMissingCommit(entry)) {
-        if (now < (entry.nextRetryAt ?? Infinity)) {
+        if (now < entry.nextRetryAt) {
           row.state = 'diff-unavailable';
           row.retryAt = entry.nextRetryAt;
           continue;
         }
-        previousAttempts = entry.attempts ?? 1;
+        previousAttempts = entry.attempts;
       } else {
         row.state = entry.state;
         // When a session cannot produce a verdict, hand it back to the
