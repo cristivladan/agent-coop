@@ -1353,6 +1353,20 @@ test('bare remote base (origin) refreshes origin/HEAD, fails closed offline, and
     },
   }, { cwd: worker });
   assert.equal(localRes.reviews.find(r => r.ids.includes('bare-local-branch')).state, 'reviewed');
+
+  // Removed remote configuration while cached refs/remotes/origin/HEAD and its target survive (and no local 'origin' branch) must fail closed.
+  runGit(worker, 'branch', '-D', 'origin');
+  runGit(worker, 'remote', 'remove', 'origin');
+  runGit(worker, 'update-ref', 'refs/remotes/origin/main', newMain);
+  runGit(worker, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+  request('bare-removed-remote', { commitSha, fromAgent: 'dave' });
+  const [removedRes] = await step({ session: async () => { launches++; } }, { cwd: worker });
+  const removedRow = removedRes.reviews.find(r => r.ids.includes('bare-removed-remote'));
+  assert.equal(removedRow.state, 'diff-unavailable');
+  assert.equal(removedRow.fallback, undefined);
+  assert.equal(launches, 0);
+  const ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/audit.json'), 'utf8'));
+  assert.ok(Object.values(ledger.items).some(e => e.reason === 'base-fetch-failed'));
 });
 
 test('remote name containing / (team/fork/main) resolves via longest remote prefix', async t => {

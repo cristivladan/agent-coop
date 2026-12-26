@@ -59,7 +59,17 @@ async function resolveBaseRef(cwd, base, env) {
     }
   }
   const slash = normalized.indexOf('/');
-  if (slash <= 0 || slash === normalized.length - 1) return explicitRemote ? { invalid: true } : null;
+  if (slash <= 0 || slash === normalized.length - 1) {
+    if (explicitRemote) return { invalid: true };
+    // Preserve local branch/tag precedence, but fail closed if a cached refs/remotes/<name>/HEAD
+    // survives without a verifiable remote configuration (or when `git remote` failed).
+    if (!hasUnsafeRefChars(normalized) && !/[\s:]/.test(normalized)
+        && !(await refExists(cwd, `refs/heads/${base}^{commit}`, env) || await refExists(cwd, `refs/tags/${base}^{commit}`, env))
+        && await refExists(cwd, `refs/remotes/${normalized}/HEAD^{commit}`, env)) {
+      return { remote: normalized, branch: 'HEAD', explicitRemote: false };
+    }
+    return null;
+  }
   const remote = normalized.slice(0, slash);
   const branch = normalized.slice(slash + 1);
   if (remote === 'refs' || hasUnsafeRefChars(remote) || /[\s:]/.test(remote) || hasUnsafeRefChars(branch)) {
