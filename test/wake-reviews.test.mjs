@@ -1057,3 +1057,59 @@ test('retryable missing-commit entry without a finite nextRetryAt falls back to 
   assert.equal(row.reviews[0].fallback, 'primary');
   assert.deepEqual(row.mail, ['corrupt-retry']);
 });
+
+test('already-local head still refreshes stale or missing origin/main before diffing', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { worker, author, runGit } = remoteFixture(dir);
+  runGit(author, 'switch', '-q', 'main');
+  writeFileSync(join(author, 'upstream-only.js'), 'export const upstreamOnly = true;\n');
+  runGit(author, 'add', 'upstream-only.js');
+  runGit(author, 'commit', '-qm', 'upstream advance');
+  runGit(author, 'push', '-q', 'origin', 'main');
+  runGit(author, 'switch', '-qc', 'feat-local-head', 'main');
+  writeFileSync(join(author, 'pr-only.js'), 'export const prOnly = true;\n');
+  runGit(author, 'add', 'pr-only.js');
+  runGit(author, 'commit', '-qm', 'pr commit');
+  runGit(author, 'push', '-q', 'origin', 'feat-local-head');
+  const commitSha = runGit(author, 'rev-parse', 'HEAD');
+  // Fetch ONLY the feature commit so HEAD is locally present while origin/main stays stale.
+  runGit(worker, 'fetch', '--no-tags', '--no-write-fetch-head', 'origin', commitSha);
+  configure([{ ...route, reviewPool: { maxParallel: 2, base: 'origin/main' } }], { maxPerDay: 2 });
+  request('stale-base-local-head', { commitSha });
+  const [staleRow] = await step({
+    session: async (_, __, prompt) => {
+      assert.match(prompt, /pr-only\.js/);
+      assert.doesNotMatch(prompt, /upstream-only\.js/);
+      return { sha: commitSha, verdict: 'approve', summary: 'refreshed stale base for local head' };
+    },
+  }, { cwd: worker });
+  assert.equal(staleRow.reviews[0].state, 'reviewed');
+
+  // Remove refs/remotes/origin/main while keeping commitSha local: base is recovered before diffing.
+  runGit(worker, 'update-ref', '-d', 'refs/remotes/origin/main');
+  request('missing-base-local-head', { commitSha, fromAgent: 'bob' });
+  const [missingRow] = await step({
+    session: async (_, __, prompt) => {
+      assert.match(prompt, /pr-only\.js/);
+      assert.doesNotMatch(prompt, /upstream-only\.js/);
+      return { sha: commitSha, verdict: 'approve', summary: 'recovered missing base for local head' };
+    },
+  }, { cwd: worker });
+  assert.equal(missingRow.reviews.find(r => r.ids.includes('missing-base-local-head')).state, 'reviewed');
+});
+
+test('local-only base with missing commit skips fetch and falls back immediately without retry', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { cwd } = repository(dir, 1);
+  configure([{ ...route, reviewPool: { maxParallel: 2, base: 'main' } }], { maxPerDay: 1 });
+  const missingSha = 'f'.repeat(40);
+  request('local-missing', { commitSha: missingSha });
+  const [first] = await step({ session: async () => { throw new Error('must not invoke'); } }, { cwd });
+  assert.equal(first.reviews[0].state, 'diff-unavailable');
+  assert.equal(first.reviews[0].retryAt, undefined);
+  const ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/audit.json'), 'utf8'));
+  assert.equal(ledger.sent, 0);
+  const [second] = await step({ session: async () => { throw new Error('must not invoke'); } }, { cwd });
+  assert.equal(second.reviews[0].fallback, 'primary');
+  assert.deepEqual(second.mail, ['local-missing']);
+});

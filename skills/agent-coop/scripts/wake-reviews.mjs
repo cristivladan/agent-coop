@@ -37,35 +37,54 @@ function serializeFetch(cwd, task) {
   return next;
 }
 
-async function fetchMissingCommit(cwd, baseRef, sha) {
+async function hasRemote(cwd, remote, env) {
+  try {
+    await run('git', ['remote', 'get-url', '--', remote], { cwd, env, windowsHide: true, timeout: 10000 });
+    return true;
+  } catch {
+    // Local branch containing '/', refs/remotes/... syntax, or non-git directory.
+    return false;
+  }
+}
+
+async function fetchRemoteBase(cwd, baseRef, env, fetchOpts) {
+  const baseRefspec = `+refs/heads/${baseRef.branch}:refs/remotes/${baseRef.remote}/${baseRef.branch}`;
+  try {
+    await run('git', ['fetch', '--no-tags', '--no-write-fetch-head', '--quiet', baseRef.remote, baseRefspec], fetchOpts);
+    return true;
+  } catch {
+    // Fallback for Git < 2.29 (no --no-write-fetch-head).
+    try {
+      await run('git', ['fetch', '--no-tags', '--quiet', baseRef.remote, baseRefspec], fetchOpts);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+async function syncRemoteForReview(cwd, baseRef, sha, { needHead }) {
   if (!baseRef || !fullSha.test(sha)) return { ok: false, reason: 'incomplete-diff' };
   return serializeFetch(cwd, async () => {
     const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
     const fetchOpts = { cwd, env, windowsHide: true, timeout: 30000, maxBuffer: 64 * 1024 };
-    try {
-      await run('git', ['remote', 'get-url', '--', baseRef.remote], { cwd, env, windowsHide: true, timeout: 10000 });
-    } catch {
-      // Local branch containing '/', refs/remotes/... syntax, or non-git directory.
+    if (!await hasRemote(cwd, baseRef.remote, env)) {
       return { ok: false, reason: 'incomplete-diff' };
     }
-    const baseRefspec = `+refs/heads/${baseRef.branch}:refs/remotes/${baseRef.remote}/${baseRef.branch}`;
-    try {
-      await run('git', ['fetch', '--no-tags', '--no-write-fetch-head', '--quiet', baseRef.remote, baseRefspec], fetchOpts);
-    } catch {
-      // Fallback for Git < 2.29 (no --no-write-fetch-head). If base still cannot refresh, retry instead of diffing stale base.
-      try {
-        await run('git', ['fetch', '--no-tags', '--quiet', baseRef.remote, baseRefspec], fetchOpts);
-      } catch {
-        return { ok: false, reason: 'missing-commit' };
-      }
+    // Always refresh the configured remote base before diffing (even if HEAD is already local)
+    // so a stale or missing remote-tracking base never pollutes or fails the review diff.
+    if (!await fetchRemoteBase(cwd, baseRef, env, fetchOpts)) {
+      return { ok: false, reason: 'missing-commit' };
     }
-    try {
-      await run('git', ['fetch', '--no-tags', '--no-write-fetch-head', '--quiet', baseRef.remote, sha], fetchOpts);
-    } catch {
-      // Fallback for servers that reject unadvertised SHA wants or Git < 2.29.
+    if (needHead) {
       try {
-        await run('git', ['fetch', '--no-tags', '--quiet', baseRef.remote], fetchOpts);
-      } catch { /* Caller re-checks locally and retries with backoff if still absent. */ }
+        await run('git', ['fetch', '--no-tags', '--no-write-fetch-head', '--quiet', baseRef.remote, sha], fetchOpts);
+      } catch {
+        // Fallback for servers that reject unadvertised SHA wants or Git < 2.29.
+        try {
+          await run('git', ['fetch', '--no-tags', '--quiet', baseRef.remote], fetchOpts);
+        } catch { /* Caller re-checks locally and retries with backoff if still absent. */ }
+      }
     }
     return { ok: true, reason: 'missing-commit' };
   });
@@ -159,22 +178,26 @@ async function reviewPrompt(cwd, base, job) {
   const git = async args => (await run('git', args, {
     cwd, windowsHide: true, timeout: 30000, maxBuffer: 512 * 1024, encoding: 'buffer',
   })).stdout.toString('utf8');
-  let head;
+  const baseRef = remoteRefForBase(base);
+  let head = null;
   try {
     head = await git(['rev-parse', '--verify', job.sha + '^{commit}']);
-  } catch {
-    const fetched = await fetchMissingCommit(cwd, remoteRefForBase(base), job.sha);
-    if (!fetched.ok) {
-      throw Object.assign(new Error('unavailable head'), { diffReason: fetched.reason });
+  } catch { /* Head missing locally; recovered below when base uses a configured remote. */ }
+  if (baseRef) {
+    const synced = await syncRemoteForReview(cwd, baseRef, job.sha, { needHead: head === null });
+    if (!synced.ok && (head === null || synced.reason === 'missing-commit')) {
+      throw Object.assign(new Error('unavailable remote ref'), { diffReason: synced.reason });
     }
-    try {
-      await git(['rev-parse', '--verify', base + '^{commit}']);
-      head = await git(['rev-parse', '--verify', job.sha + '^{commit}']);
-    } catch {
-      throw Object.assign(new Error('missing commit'), { diffReason: 'missing-commit' });
+    if (synced.ok) {
+      try {
+        await git(['rev-parse', '--verify', base + '^{commit}']);
+        if (head === null) head = await git(['rev-parse', '--verify', job.sha + '^{commit}']);
+      } catch {
+        throw Object.assign(new Error('missing commit'), { diffReason: 'missing-commit' });
+      }
     }
   }
-  if (head.trim().toLowerCase() !== job.sha) {
+  if (head === null || head.trim().toLowerCase() !== job.sha) {
     throw Object.assign(new Error('unavailable head'), { diffReason: 'incomplete-diff' });
   }
   const diff = await git(['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--binary', '--submodule=short',
