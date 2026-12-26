@@ -1113,3 +1113,51 @@ test('local-only base with missing commit skips fetch and falls back immediately
   assert.equal(second.reviews[0].fallback, 'primary');
   assert.deepEqual(second.mail, ['local-missing']);
 });
+
+test('conflicting local branch named origin/main cannot shadow refreshed refs/remotes/origin/main', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { worker, author, runGit } = remoteFixture(dir);
+  const initialMain = runGit(worker, 'rev-parse', 'refs/remotes/origin/main');
+  // Create a conflicting local branch named origin/main pinned to the old commit.
+  runGit(worker, 'branch', 'origin/main', initialMain);
+  // Advance main on origin, then branch feature from the new tip.
+  runGit(author, 'switch', '-q', 'main');
+  writeFileSync(join(author, 'upstream-collision.js'), 'export const upstream = true;\n');
+  runGit(author, 'add', 'upstream-collision.js');
+  runGit(author, 'commit', '-qm', 'upstream advance');
+  runGit(author, 'push', '-q', 'origin', 'main');
+  runGit(author, 'switch', '-qc', 'feat-collision', 'main');
+  writeFileSync(join(author, 'feature-collision.js'), 'export const feature = true;\n');
+  runGit(author, 'add', 'feature-collision.js');
+  runGit(author, 'commit', '-qm', 'feature commit');
+  runGit(author, 'push', '-q', 'origin', 'feat-collision');
+  const commitSha = runGit(author, 'rev-parse', 'HEAD');
+  configure([{ ...route, reviewPool: { maxParallel: 2, base: 'origin/main' } }], { maxPerDay: 2 });
+  request('collision-safe', { commitSha });
+  const [row] = await step({
+    session: async (_, __, prompt) => {
+      assert.match(prompt, /feature-collision\.js/);
+      assert.doesNotMatch(prompt, /upstream-collision\.js/);
+      return { sha: commitSha, verdict: 'approve', summary: 'diffed against full remote ref SHA' };
+    },
+  }, { cwd: worker });
+  assert.equal(row.reviews[0].state, 'reviewed');
+});
+
+test('offline remote still reviews a locally available head against cached refs/remotes/origin/main', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { worker, pushCommit, runGit } = remoteFixture(dir);
+  const commitSha = pushCommit('offline-feat', 'export const offline = true;\n', 'offline feature');
+  runGit(worker, 'fetch', '--no-tags', '--no-write-fetch-head', 'origin', commitSha);
+  // Break the remote URL to simulate an unreachable remote while both head and cached base remain local.
+  runGit(worker, 'remote', 'set-url', 'origin', join(dir, 'does-not-exist.git'));
+  configure([{ ...route, reviewPool: { maxParallel: 2, base: 'origin/main' } }], { maxPerDay: 2 });
+  request('offline-ok', { commitSha });
+  const [row] = await step({
+    session: async (_, __, prompt) => {
+      assert.match(prompt, /offline\.js|offline = true/);
+      return { sha: commitSha, verdict: 'approve', summary: 'reviewed with cached remote base while offline' };
+    },
+  }, { cwd: worker });
+  assert.equal(row.reviews[0].state, 'reviewed');
+});
