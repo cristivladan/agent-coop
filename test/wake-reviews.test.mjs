@@ -1186,5 +1186,55 @@ test('stale cached base with unreachable remote or deleted remote branch fails c
   ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/audit.json'), 'utf8'));
   assert.equal(ledger.sent, 0);
   assert.ok(Object.values(ledger.items).every(e => e.reason === 'base-fetch-failed'));
+
+  // Case 3: remote configuration removed while stale tracking ref and local HEAD remain.
+  runGit(worker, 'remote', 'remove', 'origin');
+  request('removed-remote', { commitSha, fromAgent: 'carol' });
+  const [removedRes] = await step({ session: async () => { launches++; } }, { cwd: worker });
+  const removedRow = removedRes.reviews.find(r => r.ids.includes('removed-remote'));
+  assert.equal(removedRow.state, 'diff-unavailable');
+  assert.equal(removedRow.fallback, undefined);
+  assert.ok(Number.isFinite(removedRow.retryAt));
+  ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/audit.json'), 'utf8'));
+  assert.equal(ledger.sent, 0);
+  assert.ok(Object.values(ledger.items).every(e => e.reason === 'base-fetch-failed'));
   assert.equal(launches, 0);
+});
+
+test('origin/HEAD and refs/remotes/origin/main resolve and refresh target branch cleanly', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { worker, author, runGit } = remoteFixture(dir);
+  runGit(worker, 'remote', 'set-head', 'origin', 'main');
+  runGit(author, 'switch', '-q', 'main');
+  writeFileSync(join(author, 'upstream-sym.js'), 'export const sym = true;\n');
+  runGit(author, 'add', 'upstream-sym.js');
+  runGit(author, 'commit', '-qm', 'upstream advance');
+  runGit(author, 'push', '-q', 'origin', 'main');
+  runGit(author, 'switch', '-qc', 'feat-sym', 'main');
+  writeFileSync(join(author, 'feature-sym.js'), 'export const featureSym = true;\n');
+  runGit(author, 'add', 'feature-sym.js');
+  runGit(author, 'commit', '-qm', 'feature commit');
+  runGit(author, 'push', '-q', 'origin', 'feat-sym');
+  const commitSha = runGit(author, 'rev-parse', 'HEAD');
+  configure([{ ...route, reviewPool: { maxParallel: 2, base: 'origin/HEAD' } }], { maxPerDay: 2 });
+  request('sym-head', { commitSha });
+  const [symRow] = await step({
+    session: async (_, __, prompt) => {
+      assert.match(prompt, /feature-sym\.js/);
+      assert.doesNotMatch(prompt, /upstream-sym\.js/);
+      return { sha: commitSha, verdict: 'approve', summary: 'resolved origin/HEAD' };
+    },
+  }, { cwd: worker });
+  assert.equal(symRow.reviews[0].state, 'reviewed');
+
+  configure([{ ...route, reviewPool: { maxParallel: 2, base: 'refs/remotes/origin/main' } }], { maxPerDay: 2 });
+  request('full-ref-base', { commitSha, fromAgent: 'bob' });
+  const [fullRefRow] = await step({
+    session: async (_, __, prompt) => {
+      assert.match(prompt, /feature-sym\.js/);
+      assert.doesNotMatch(prompt, /upstream-sym\.js/);
+      return { sha: commitSha, verdict: 'approve', summary: 'refreshed refs/remotes/origin/main' };
+    },
+  }, { cwd: worker });
+  assert.equal(fullRefRow.reviews.find(r => r.ids.includes('full-ref-base')).state, 'reviewed');
 });

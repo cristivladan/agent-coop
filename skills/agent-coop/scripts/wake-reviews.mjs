@@ -21,10 +21,12 @@ const isRetryableDiffReason = reason => reason === 'missing-commit' || reason ==
 const fetchQueues = new Map();
 
 function remoteRefForBase(base) {
-  const slash = typeof base === 'string' ? base.indexOf('/') : -1;
-  if (slash <= 0 || slash === base.length - 1) return null;
-  const remote = base.slice(0, slash);
-  const branch = base.slice(slash + 1);
+  if (typeof base !== 'string' || !base) return null;
+  const normalized = base.startsWith('refs/remotes/') ? base.slice('refs/remotes/'.length) : base;
+  const slash = normalized.indexOf('/');
+  if (slash <= 0 || slash === normalized.length - 1) return null;
+  const remote = normalized.slice(0, slash);
+  const branch = normalized.slice(slash + 1);
   if (!/^[\w][\w.-]*$/.test(remote) || !/^[\w][\w./-]*$/.test(branch) || branch.includes('..')) return null;
   return { remote, branch };
 }
@@ -38,29 +40,60 @@ function serializeFetch(cwd, task) {
   return next;
 }
 
+async function refExists(cwd, ref, env) {
+  try {
+    const { stdout } = await run('git', ['rev-parse', '--verify', ref], { cwd, env, windowsHide: true, timeout: 10000 });
+    return stdout.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveLocalRef(cwd, base, env) {
+  for (const prefix of ['refs/heads/', 'refs/tags/']) {
+    const resolved = await refExists(cwd, `${prefix}${base}^{commit}`, env);
+    if (resolved) return resolved;
+  }
+  return null;
+}
+
+async function resolveRemoteTargetBranch(cwd, baseRef, env) {
+  if (baseRef.branch !== 'HEAD') return baseRef.branch;
+  try {
+    const { stdout } = await run('git', ['symbolic-ref', '--quiet', `refs/remotes/${baseRef.remote}/HEAD`], { cwd, env, windowsHide: true, timeout: 10000 });
+    const prefix = `refs/remotes/${baseRef.remote}/`;
+    const target = stdout.trim();
+    if (!target.startsWith(prefix)) return null;
+    const branch = target.slice(prefix.length);
+    return /^[\w][\w./-]*$/.test(branch) && !branch.includes('..') && branch !== 'HEAD' ? branch : null;
+  } catch {
+    return null;
+  }
+}
+
 async function hasRemote(cwd, remote, env) {
   try {
     await run('git', ['remote', 'get-url', '--', remote], { cwd, env, windowsHide: true, timeout: 10000 });
-    return true;
-  } catch {
-    // Local branch containing '/', refs/remotes/... syntax, or non-git directory.
-    return false;
+    return { ok: true, missing: false };
+  } catch (error) {
+    const msg = String(error?.stderr ?? error?.message ?? '');
+    return { ok: false, missing: /no such remote/i.test(msg) };
   }
 }
 
 const isUnsupportedFetchOption = error => /unknown option|usage: git fetch/i.test(String(error?.stderr ?? error?.message ?? ''));
 const isUnadvertisedShaError = error => /not our ref|unadvertised object|couldn't find remote ref|unknown option|usage: git fetch/i.test(String(error?.stderr ?? error?.message ?? ''));
 
-async function fetchRemoteBase(cwd, baseRef, env, fetchOpts) {
-  const baseRefspec = `+refs/heads/${baseRef.branch}:refs/remotes/${baseRef.remote}/${baseRef.branch}`;
+async function fetchRemoteBase(cwd, remote, branch, env, fetchOpts) {
+  const baseRefspec = `+refs/heads/${branch}:refs/remotes/${remote}/${branch}`;
   try {
-    await run('git', ['fetch', '--no-tags', '--no-write-fetch-head', '--quiet', baseRef.remote, baseRefspec], fetchOpts);
+    await run('git', ['fetch', '--no-tags', '--no-write-fetch-head', '--quiet', remote, baseRefspec], fetchOpts);
     return true;
   } catch (error) {
     if (!isUnsupportedFetchOption(error)) return false;
     // Fallback for Git < 2.29 (no --no-write-fetch-head).
     try {
-      await run('git', ['fetch', '--no-tags', '--quiet', baseRef.remote, baseRefspec], fetchOpts);
+      await run('git', ['fetch', '--no-tags', '--quiet', remote, baseRefspec], fetchOpts);
       return true;
     } catch {
       return false;
@@ -73,12 +106,18 @@ async function syncRemoteForReview(cwd, baseRef, sha, { needHead }) {
   return serializeFetch(cwd, async () => {
     const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
     const fetchOpts = { cwd, env, windowsHide: true, timeout: 30000, maxBuffer: 64 * 1024 };
-    if (!await hasRemote(cwd, baseRef.remote, env)) {
-      return { ok: false, reason: 'incomplete-diff' };
+    const probe = await hasRemote(cwd, baseRef.remote, env);
+    if (!probe.ok) {
+      // Fail closed whenever a remote-tracking base cannot be verified (missing config, timeout, or spawn failure).
+      return { ok: false, reason: 'base-fetch-failed' };
+    }
+    const targetBranch = await resolveRemoteTargetBranch(cwd, baseRef, env);
+    if (!targetBranch) {
+      return { ok: false, reason: 'base-fetch-failed' };
     }
     // Always refresh the configured remote base before diffing (even if HEAD is already local).
     // Fail closed with a distinct retryable reason if the intended base cannot be established.
-    if (!await fetchRemoteBase(cwd, baseRef, env, fetchOpts)) {
+    if (!await fetchRemoteBase(cwd, baseRef.remote, targetBranch, env, fetchOpts)) {
       return { ok: false, reason: 'base-fetch-failed' };
     }
     if (needHead) {
@@ -93,7 +132,7 @@ async function syncRemoteForReview(cwd, baseRef, sha, { needHead }) {
         }
       }
     }
-    return { ok: true, reason: 'missing-commit' };
+    return { ok: true, reason: 'missing-commit', branch: targetBranch };
   });
 }
 
@@ -185,25 +224,30 @@ async function reviewPrompt(cwd, base, job) {
   const git = async args => (await run('git', args, {
     cwd, windowsHide: true, timeout: 30000, maxBuffer: 512 * 1024, encoding: 'buffer',
   })).stdout.toString('utf8');
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
   const baseRef = remoteRefForBase(base);
   let diffBase = base;
-  let head = null;
-  try {
-    head = await git(['rev-parse', '--verify', job.sha + '^{commit}']);
-  } catch { /* Head missing locally; recovered below when base uses a configured remote. */ }
+  let head = await refExists(cwd, job.sha + '^{commit}', env);
   if (baseRef) {
-    const fullRemoteRef = `refs/remotes/${baseRef.remote}/${baseRef.branch}^{commit}`;
-    const synced = await syncRemoteForReview(cwd, baseRef, job.sha, { needHead: head === null });
-    if (synced.ok) {
-      try {
-        // Resolve the fully qualified remote-tracking ref to avoid local branch/tag name collisions.
-        diffBase = (await git(['rev-parse', '--verify', fullRemoteRef])).trim();
-        if (head === null) head = await git(['rev-parse', '--verify', job.sha + '^{commit}']);
-      } catch {
+    // Only treat a base containing '/' as genuinely local when there is neither a configured remote
+    // nor a cached remote-tracking ref matching it (so a local branch/tag named origin/main never wins).
+    const probe = await hasRemote(cwd, baseRef.remote, env);
+    const hasRemoteRef = Boolean(await refExists(cwd, `refs/remotes/${baseRef.remote}/${baseRef.branch}^{commit}`, env));
+    const localOnly = !base.startsWith('refs/remotes/') && probe.missing && !hasRemoteRef;
+    const localRef = localOnly ? await resolveLocalRef(cwd, base, env) : null;
+    if (localRef) {
+      diffBase = localRef;
+    } else {
+      const synced = await syncRemoteForReview(cwd, baseRef, job.sha, { needHead: head === null });
+      if (!synced.ok) {
+        throw Object.assign(new Error('unavailable remote ref'), { diffReason: synced.reason });
+      }
+      const fullRemoteRef = `refs/remotes/${baseRef.remote}/${synced.branch}^{commit}`;
+      diffBase = await refExists(cwd, fullRemoteRef, env);
+      if (head === null) head = await refExists(cwd, job.sha + '^{commit}', env);
+      if (!diffBase || head === null) {
         throw Object.assign(new Error('missing commit'), { diffReason: 'missing-commit' });
       }
-    } else if (head === null || isRetryableDiffReason(synced.reason)) {
-      throw Object.assign(new Error('unavailable remote ref'), { diffReason: synced.reason });
     }
   }
   if (head === null || head.trim().toLowerCase() !== job.sha) {
