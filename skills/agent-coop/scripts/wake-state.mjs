@@ -47,6 +47,7 @@ export function loadWakeConfig(dir, flags = {}) {
           || (pool.since !== undefined && (typeof pool.since !== 'string' || !Number.isFinite(Date.parse(pool.since))))
           || typeof pool.base !== 'string' || !/^[\w][\w./-]*$/.test(pool.base) || pool.base.includes('..')
           || (pool.timeoutSec !== undefined && (!Number.isInteger(pool.timeoutSec) || pool.timeoutSec < 1 || pool.timeoutSec > 3600))
+          || (pool.maxPerDay !== undefined && (!Number.isInteger(pool.maxPerDay) || pool.maxPerDay < 1 || pool.maxPerDay > 10000))
           || pool.shell !== undefined || (t.via === 'command' && !pool.command)
           || (pool.command !== undefined && (!Array.isArray(pool.command) || !pool.command.length
             || !pool.command.every(s => typeof s === 'string' && !s.includes('\0'))
@@ -116,8 +117,13 @@ export function wakeHealth(dir, name, now) {
     const states = pending.slice(0, 4).map(i => (i.state === 'resume_failed' ? 'queued · ' : '') + i.state + ' · ' + i.id);
     if (pending.length > 4) states.push('+' + (pending.length - 4));
     if (running && beat.reviews) states.push(beat.reviews);
-    if (beat?.action && !['none', 'queued', 'waiting', 'send'].includes(beat.action)
-        && !pending.some(i => i.state === beat.action)) states.unshift(beat.action);
+    if (running && Number.isInteger(beat.suppressedMail) && beat.suppressedMail > 0) {
+      states.unshift(`review-only · ${beat.suppressedMail} held`);
+    }
+    if (beat?.action && !['none', 'queued', 'waiting', 'send', 'review-only'].includes(beat.action)
+        && !pending.some(i => i.state === beat.action)) {
+      states.unshift(beat.why ? `${beat.action} (${beat.why})` : beat.action);
+    }
     const last = memory?.lastReceipt;
     return { service, delivery: [...new Set(states)].join(' / '),
       receipt: last ? 'Last receipt · ' + last.id + ' · ' + new Date(last.at).toISOString() : '' };

@@ -878,3 +878,844 @@ test('native review commands restrict tool access and parse spaced Antigravity e
     assert.deepEqual(await reviewSession({via,reviewPool:pool},{},'diff',run),verdict);
   }
 });
+
+test('reviewPool.maxPerDay overrides global cap, validates bounds, reports cap attention, and falls back to primary', async t => {
+  const { dir, configure, request, step, sent } = fixture(t);
+  const { cwd, commits } = repository(dir, 2);
+  for (const bad of [0, -1, 10001, 1.5, '10']) {
+    configure([{ ...route, reviewPool: { ...pool, maxPerDay: bad } }]);
+    await assert.rejects(step(), /invalid reviewPool/);
+  }
+  configure([{ ...route, reviewPool: { ...pool, maxPerDay: 1 } }], { maxPerDay: 10 });
+  request('first', { commitSha: commits[0] });
+  request('second', { commitSha: commits[1] });
+  const tasks = new Map();
+  const session = async () => ({ sha: commits[0], verdict: 'approve', summary: 'ok' });
+  const [firstPass] = await step({ session, tasks }, { cwd });
+  await Promise.all(tasks.values());
+  const byState = new Map(firstPass.reviews.map(r => [r.sha, r]));
+  assert.equal(byState.get(commits[0]).state, 'reviewed');
+  assert.equal(byState.get(commits[1]).state, 'limit');
+  assert.equal(byState.get(commits[1]).fallback, 'primary');
+  assert.match(firstPass.reviewAttention, /Review daily cap reached \(1\/1\)/);
+  assert.match(firstPass.reviewAttention, new RegExp(commits[1].slice(0, 8)));
+
+  const [secondPass] = await step({ session, tasks }, { cwd });
+  assert.equal(sent.length, 1, 'limit fallback must reach the live primary route');
+  assert.equal(secondPass.reviews.find(r => r.sha === commits[1]).state, 'primary');
+});
+
+test('superseded PR SHAs are skipped without spending reviewPool daily cap while current head and ambiguous requests still run', async t => {
+  const { dir, put, request, step } = fixture(t);
+  const { cwd, commits } = repository(dir, 2);
+  const staleSha = commits[0];
+  const headSha = commits[1];
+  const multiSha = 'c'.repeat(40);
+  put('wake.json', { repo: 'example/repo', targets: [{ ...route, reviewPool: { ...pool, maxPerDay: 1 } }], options: { quietSec: 0 } });
+  const t0 = Date.now();
+  request('pr1151-old', { commitSha: staleSha, goal: 'Review PR #1151', createdAt: new Date(t0 - 3000).toISOString() });
+  request('pr1151-current', { commitSha: headSha, goal: 'Review PR #1151', createdAt: new Date(t0 - 2000).toISOString() });
+  request('batch-ambiguous', { commitSha: multiSha, goal: 'Review PR #1151 and PR #1152', createdAt: new Date(t0 - 1000).toISOString() });
+  const tasks = new Map();
+  const seenPrompts = [];
+  const session = async (_, __, prompt) => {
+    seenPrompts.push(prompt);
+    return { sha: headSha, verdict: 'approve', summary: 'ok' };
+  };
+  const listPrs = async () => [{ number: 1151, headRefOid: headSha }];
+  const [row] = await step({ session, tasks, listPrs }, { cwd });
+  await Promise.all(tasks.values());
+  const bySha = new Map(row.reviews.map(r => [r.sha, r]));
+  assert.equal(bySha.get(staleSha).state, 'superseded');
+  assert.equal(bySha.get(staleSha).currentSha, headSha);
+  assert.equal(bySha.get(headSha).state, 'reviewed');
+  assert.equal(bySha.get(multiSha).state, 'limit');
+  assert.equal(seenPrompts.length, 1);
+  assert.ok(seenPrompts[0].includes(headSha));
+  const ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/audit.json'), 'utf8'));
+  assert.equal(ledger.sent, 1, 'superseded SHA must not consume the daily cap');
+});
+
+test('review-only mode avoids false unreachable for external Antigravity reviewPool workers, and non-review-only explains why', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { cwd, commits } = repository(dir, 1);
+  const agRoute = { name: 'ag', via: 'antigravity', conversation: 'conv-1', agents: ['antigravity'], reviewPool: { ...pool, maxPerDay: 1 } };
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  delete process.env.ANTIGRAVITY_LS_ADDRESS;
+  t.after(() => { if (prevLs !== undefined) process.env.ANTIGRAVITY_LS_ADDRESS = prevLs; });
+  configure([agRoute]);
+  request('msg-1', { toAgent: 'antigravity', mode: 'handoff', goal: 'ping' });
+  const [unreach] = await step({}, { cwd });
+  assert.equal(unreach.action, 'unreachable');
+  assert.match(unreach.why, /ANTIGRAVITY_LS_ADDRESS/);
+
+  const beat = JSON.parse(readFileSync(join(dir, 'wake/ag.service.json'), 'utf8'));
+  assert.match(beat.why, /ANTIGRAVITY_LS_ADDRESS/);
+
+  request('pr42-rev', { toAgent: 'antigravity', commitSha: commits[0] });
+  const tasks = new Map();
+  const [reviewOnly] = await step({ tasks, session: async () => ({ sha: commits[0], verdict: 'approve', summary: 'ok' }) }, { cwd, 'review-only': true });
+  await Promise.all(tasks.values());
+  assert.equal(reviewOnly.action, 'review-only');
+  assert.equal(reviewOnly.why, undefined);
+  assert.equal(reviewOnly.suppressedMail, 1);
+  assert.equal(reviewOnly.reviews[0].state, 'reviewed');
+});
+
+test('regression: --review-only suppresses ordinary delivery for non-pool targets and reviewError fallbacks', async t => {
+  const { dir, configure, put, request, step, sent } = fixture(t);
+  const { cwd } = repository(dir, 1);
+  configure([
+    { name: 'plain', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event' },
+    { name: 'pooled', via: 'codex', thread: 't-pool', agents: ['codex'], reviewPool: pool },
+  ]);
+  request('plain-msg', { toAgent: 'claude', mode: 'handoff', goal: 'ordinary work' });
+  request('pool-msg', { toAgent: 'codex', mode: 'handoff', goal: 'ordinary codex work' });
+  const [plainRow, poolRow] = await step({}, { cwd, 'review-only': true });
+  assert.equal(plainRow.action, 'review-only');
+  assert.equal(plainRow.suppressedMail, 1);
+  assert.deepEqual(plainRow.mail, []);
+  assert.equal(poolRow.action, 'review-only');
+  assert.equal(poolRow.suppressedMail, 1);
+  assert.equal(sent.length, 0);
+
+  // Trigger snapshot.reviewError so routing.reviewPool becomes undefined.
+  put('reviews.jsonl', '{not json\n');
+  const [plainErr, poolErr] = await step({}, { cwd, 'review-only': true });
+  assert.equal(plainErr.action, 'review-only');
+  assert.equal(poolErr.action, 'review-only');
+  assert.match(poolErr.reviewError, /invalid|unreadable|review/i);
+  assert.equal(sent.length, 0, 'review-only must never deliver ordinary messages even when reviewError disables the pool');
+});
+
+test('regression: extractPrNumber rejects conflicting PR-prefixed IDs and multi-PR lists, and superseding preserves existing ledger entries', async t => {
+  const { extractPrNumber } = await import('../skills/agent-coop/scripts/wake-reviews.mjs');
+  assert.equal(extractPrNumber({ id: 'pr1151-old', goal: 'Review PR #1151 and PR #1152' }), null);
+  assert.equal(extractPrNumber({ id: 'pr1151-old', goal: 'Review PR #1152' }), null);
+  assert.equal(extractPrNumber({ id: 'pr1151-old', goal: 'See #1152 too' }), null);
+  assert.equal(extractPrNumber({ id: 'pr1151-old', goal: 'https://github.com/org/repo/pull/1152' }), null);
+  assert.equal(extractPrNumber({ id: 'batch', goal: 'Review PR #1151 and #1152' }), null);
+  assert.equal(extractPrNumber({ id: 'pr1151-old', goal: 'Review PR #1151' }), 1151);
+  assert.equal(extractPrNumber({ id: 'pr402-head', prNumber: 401, goal: 'Please review' }), null);
+  assert.equal(extractPrNumber({ id: 'pr1151-old', goal: 'Review PR#1152' }), null);
+
+  const { dir, put, request, step } = fixture(t);
+  const { cwd, commits } = repository(dir, 2);
+  const staleSha = commits[0];
+  const headSha = commits[1];
+  const conflictSha = 'd'.repeat(40);
+  const incidentalSha = 'e'.repeat(40);
+  put('wake.json', { repo: 'example/repo', targets: [{ ...route, reviewPool: { ...pool, maxPerDay: 5 } }], options: { quietSec: 0 } });
+  const t0 = Date.now();
+  request('pr1151-conflict', { commitSha: conflictSha, goal: 'Review PR #1151 and PR #1152', createdAt: new Date(t0 - 3000).toISOString() });
+  request('other-fix', { commitSha: incidentalSha, goal: 'Fix regression from PR #1151', createdAt: new Date(t0 - 2000).toISOString() });
+  request('pr1151-stale', { commitSha: staleSha, goal: 'Review PR #1151', createdAt: new Date(t0 - 1500).toISOString() });
+  request('pr1151-current', { commitSha: headSha, goal: 'Review PR #1151', createdAt: new Date(t0 - 1000).toISOString() });
+  // Seed an interrupted ledger entry for staleSha so superseding must NOT hide its manual-inspection attention.
+  const { createHash } = await import('node:crypto');
+  const staleKey = createHash('sha256').update(JSON.stringify(['alice', 'codex', staleSha]).toLowerCase()).digest('hex');
+  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+  put('wake/reviews/audit.json', { day: new Date(t0).toISOString().slice(0, 10), sent: 1, items: { [staleKey]: { state: 'unknown', at: t0 - 5000 } } });
+  const listPrs = async () => [{ number: 1151, headRefOid: headSha }];
+  const [row] = await step({ session: async () => ({ sha: 'x', verdict: 'needs-context', summary: 'skip' }), listPrs }, { cwd });
+  const bySha = new Map(row.reviews.map(r => [r.sha, r]));
+  assert.notEqual(bySha.get(conflictSha)?.state, 'superseded');
+  assert.notEqual(bySha.get(incidentalSha)?.state, 'superseded');
+  assert.equal(bySha.get(staleSha).state, 'unknown');
+  assert.match(row.reviewAttention, new RegExp(staleSha.slice(0, 8)));
+});
+
+test('regression: limit fallback persists stable timestamp and does not re-review after day rollover on non-Codex route', async t => {
+  const { dir, configure, put, request, step, sent } = fixture(t);
+  const { cwd, commits } = repository(dir, 2);
+  configure([{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, maxPerDay: 1 } }], { quietSec: 0, retryMin: 10 });
+  request('first', { toAgent: 'claude', commitSha: commits[0] });
+  request('second', { toAgent: 'claude', commitSha: commits[1] });
+  const tasks = new Map();
+  let launches = 0;
+  const session = async () => { launches++; return { sha: commits[0], verdict: 'approve', summary: 'ok' }; };
+  const [p1] = await step({ session, tasks }, { cwd });
+  await Promise.all(tasks.values());
+  assert.equal(p1.reviews.find(r => r.sha === commits[1]).state, 'limit');
+  assert.equal(launches, 1);
+
+  const ledger1 = JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8'));
+  const capId = Object.keys(ledger1.limitFallbackAt ?? {})[0];
+  assert.ok(capId, 'limit fallback timestamp must be persisted in limitFallbackAt (rollback-safe, outside state.items)');
+  assert.equal(Object.values(ledger1.items).some(i => i.state === 'limit'), false, 'limit must not be stored in state.items');
+  const stableAt = ledger1.limitFallbackAt[capId];
+  assert.ok(ledger1.limitFallbackAccepted?.[capId], 'successful primary delivery must record limitFallbackAccepted');
+
+  // Second pass on same day keeps the exact same fallback timestamp and does not re-send.
+  const [p2] = await step({ session, tasks }, { cwd });
+  assert.equal(p2.reviews.find(r => r.sha === commits[1]).state, 'primary');
+  assert.equal(sent.length, 1);
+  assert.equal(launches, 1);
+  const ledger2 = JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8'));
+  assert.equal(ledger2.limitFallbackAt[capId], stableAt);
+
+  // Simulate day rollover: daily sent resets to 0, yet the already-delivered job must NOT re-launch in the pool,
+  // and must remain visible to decide() until consumed/reviewed.
+  ledger2.day = '2020-01-01';
+  put('wake/reviews/claude-pool.json', ledger2);
+  const [p3] = await step({ session, tasks }, { cwd });
+  assert.equal(launches, 1, 'job that fell back and was accepted by primary must not re-run after daily reset');
+  assert.equal(p3.mail.includes('second'), true, 'accepted cap fallback must stay visible to decide() until consumed');
+  // A newer handoff for the same accepted SHA must also remain deliverable.
+  request('second-followup', { toAgent: 'claude', commitSha: commits[1], createdAt: new Date(Date.now() + 2000).toISOString() });
+  const [p4] = await step({ session, tasks }, { cwd });
+  assert.equal(launches, 1);
+  assert.equal(p4.mail.includes('second-followup'), true, 'newer request for same SHA must not be dropped');
+  // Even when maxParallel (2) is genuinely saturated with running ledger items + matching task keys,
+  // an accepted fallback stays visible to decide() (never masked as 'waiting').
+  const { createHash } = await import('node:crypto');
+  const poolFile = join(dir, 'wake/reviews/claude-pool.json');
+  const busyLedger = JSON.parse(readFileSync(poolFile, 'utf8'));
+  const busyTasks = new Map();
+  for (const [who, fSha] of [['bob', '5'.repeat(40)], ['dave', '3'.repeat(40)]]) {
+    const fKey = createHash('sha256').update(JSON.stringify([who, 'claude', fSha]).toLowerCase()).digest('hex');
+    busyLedger.items[fKey] = { state: 'running', at: Date.now() };
+    busyTasks.set(poolFile + ':' + fKey, new Promise(() => {}));
+  }
+  put('wake/reviews/claude-pool.json', busyLedger);
+  const queuedFillerSha = '6'.repeat(40);
+  request('slot-queued', { toAgent: 'claude', commitSha: queuedFillerSha, fromAgent: 'carol', createdAt: new Date(Date.now() - 500).toISOString() });
+  const [pFull] = await step({ session: async () => new Promise(() => {}), tasks: busyTasks }, { cwd, 'dry-run': true });
+  assert.equal(pFull.reviews.find(r => r.sha === queuedFillerSha).state, 'waiting', 'pool must actually be saturated');
+  const acceptedRow = pFull.reviews.find(r => r.sha === commits[1]);
+  assert.equal(acceptedRow.state, 'primary', 'accepted fallback must not be masked by maxParallel');
+  assert.equal(pFull.mail.includes('second-followup'), true);
+});
+
+test('regression: --review-only cap does not strand jobs across day rollover and superseded failed/limit entries do not fall back', async t => {
+  const { dir, put, request, step, sent } = fixture(t);
+  const { cwd, commits } = repository(dir, 3);
+  put('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, maxPerDay: 1 } }], options: { quietSec: 0, retryMin: 10 } });
+  request('first', { toAgent: 'claude', commitSha: commits[0] });
+  request('second', { toAgent: 'claude', commitSha: commits[1] });
+  const tasks = new Map();
+  let launches = 0;
+  const session = async (_, __, prompt) => {
+    launches++;
+    const match = prompt.match(/"sha":"([a-f0-9]{40})"/);
+    return { sha: match ? match[1] : commits[0], verdict: 'approve', summary: 'ok' };
+  };
+  const [p1] = await step({ session, tasks }, { cwd, 'review-only': true });
+  await Promise.all(tasks.values());
+  assert.equal(p1.reviews.find(r => r.sha === commits[1]).state, 'limit');
+  assert.equal(sent.length, 0);
+  const ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8'));
+  assert.equal(Object.values(ledger.items).some(i => i.state === 'limit'), false, '--review-only must not permanently strand capped jobs');
+
+  // Day rollover: capped job MUST run in the pool now!
+  ledger.day = '2020-01-01';
+  put('wake/reviews/claude-pool.json', ledger);
+  const [p2] = await step({ session, tasks }, { cwd, 'review-only': true });
+  await Promise.all(tasks.values());
+  assert.equal(p2.reviews.find(r => r.sha === commits[1]).state, 'reviewed');
+  assert.equal(launches, 2);
+
+  // Seed a failed entry for a stale PR SHA (with a newer head request proving obsolescence)
+  // and verify it stays in ledger without falling back to primary.
+  const { createHash } = await import('node:crypto');
+  const staleSha = commits[2];
+  request('pr77-stale', { toAgent: 'claude', commitSha: staleSha, goal: 'Review PR #77', createdAt: new Date(Date.now() - 2000).toISOString() });
+  request('pr77-head', { toAgent: 'claude', commitSha: commits[0], goal: 'Review PR #77', createdAt: new Date(Date.now() - 1000).toISOString() });
+  const staleKey = createHash('sha256').update(JSON.stringify(['alice', 'claude', staleSha]).toLowerCase()).digest('hex');
+  const curLedger = JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8'));
+  curLedger.items[staleKey] = { state: 'failed', at: Date.now() - 1000 };
+  put('wake/reviews/claude-pool.json', curLedger);
+  const listPrs = async () => [{ number: 77, headRefOid: commits[0] }];
+  const [p3] = await step({ session, tasks, listPrs }, { cwd });
+  const staleRow = p3.reviews.find(r => r.sha === staleSha);
+  assert.equal(staleRow.state, 'failed');
+  assert.equal(staleRow.fallback, undefined, 'superseded failed entry must not fall back to primary');
+  assert.equal(staleRow.currentSha, commits[0]);
+  assert.equal(sent.length, 0);
+
+  // Persisted supersession on the existing failed entry must hold across PR close and listPrs failure.
+  const [p3Close] = await step({ session, tasks, listPrs: async () => [] }, { cwd });
+  assert.equal(p3Close.reviews.find(r => r.sha === staleSha).fallback, undefined);
+  assert.equal(sent.length, 0);
+  const [p3Err] = await step({ session, tasks, listPrs: async () => { throw new Error('gh down'); } }, { cwd });
+  assert.equal(p3Err.reviews.find(r => r.sha === staleSha).fallback, undefined);
+  assert.equal(sent.length, 0);
+
+  // Force-push revert A -> B -> A: authoritative HEAD evidence clears persisted supersession.
+  const [p3Reverted] = await step({ session, tasks, listPrs: async () => [{ number: 77, headRefOid: staleSha }] }, { cwd });
+  assert.equal(p3Reverted.reviews.find(r => r.sha === staleSha).fallback, 'primary');
+  assert.equal(p3Reverted.reviews.find(r => r.sha === staleSha).currentSha, undefined);
+
+  // Pre-pool.since superseded request must also stay suppressed after PR close and listPrs failure.
+  const since = new Date(Date.now() + 60000).toISOString();
+  const preSha = 'f'.repeat(40);
+  put('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, since, maxPerDay: 5 } }], options: { quietSec: 0, retryMin: 10 } });
+  request('pr88-pre', { toAgent: 'claude', commitSha: preSha, goal: 'Review PR #88', createdAt: new Date(Date.now() - 2000).toISOString() });
+  request('pr88-head', { toAgent: 'claude', commitSha: commits[0], goal: 'Review PR #88', createdAt: new Date(Date.now() - 1000).toISOString() });
+  const [pre1] = await step({ session, tasks, listPrs: async () => [{ number: 88, headRefOid: commits[0] }] }, { cwd });
+  assert.equal(pre1.reviews.find(r => r.sha === preSha).state, 'superseded');
+  assert.equal(pre1.mail.includes('pr88-pre'), false);
+  const [preClosed] = await step({ session, tasks, listPrs: async () => [] }, { cwd });
+  assert.equal(preClosed.mail.includes('pr88-pre'), false);
+  const [preErr] = await step({ session, tasks, listPrs: async () => { throw new Error('gh timeout'); } }, { cwd });
+  assert.equal(preErr.mail.includes('pr88-pre'), false);
+  // Pre-pool.since force-push revert A -> B -> A clears persisted supersession so subsequent lookup failure still delivers.
+  const [preRevert] = await step({ session, tasks, listPrs: async () => [{ number: 88, headRefOid: preSha }], send: async () => { throw new Error('retry later'); } }, { cwd });
+  assert.equal(preRevert.mail.includes('pr88-pre'), true);
+  const preLedger = JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8'));
+  const preKey = createHash('sha256').update(JSON.stringify(['alice', 'claude', preSha]).toLowerCase()).digest('hex');
+  assert.equal(preLedger.superseded?.[preKey], undefined, 'pre-pool supersession must be cleared on authoritative HEAD revert');
+  const [preAfterErr] = await step({ session, tasks, listPrs: async () => { throw new Error('gh down again'); } }, { cwd });
+  assert.equal(preAfterErr.mail.includes('pr88-pre'), true, 'restored pre-pool request must remain deliverable after subsequent listPrs failure');
+
+  // Regression: persisted supersession from PR #1 must NOT suppress a later request for the same SHA on PR #2.
+  const crossPrSha = 'e'.repeat(40);
+  put('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, maxPerDay: 5 } }], options: { quietSec: 0, retryMin: 10 } });
+  request('pr101-old', { toAgent: 'claude', commitSha: crossPrSha, goal: 'Review PR #101', createdAt: new Date(Date.now() - 600).toISOString() });
+  request('pr101-head', { toAgent: 'claude', commitSha: commits[0], goal: 'Review PR #101', createdAt: new Date(Date.now() - 550).toISOString() });
+  const [sup101] = await step({ session, tasks, listPrs: async () => [{ number: 101, headRefOid: commits[0] }] }, { cwd });
+  assert.equal(sup101.reviews.find(r => r.sha === crossPrSha).state, 'superseded');
+  // Now request the exact same SHA on PR #102 (grouped handoffs have conflicting PR #101 and #102).
+  request('pr102-head', { toAgent: 'claude', commitSha: crossPrSha, goal: 'Review PR #102', createdAt: new Date(Date.now() - 200).toISOString() });
+  const [cross102] = await step({ session, tasks, listPrs: async () => [{ number: 102, headRefOid: crossPrSha }] }, { cwd, 'dry-run': true });
+  assert.notEqual(cross102.reviews.find(r => r.sha === crossPrSha)?.state, 'superseded', 'PR #101 supersession must not suppress PR #102 request for same SHA');
+
+  // Regression: sequential non-overlapping supersede updates persisted PR number/head, and plain follow-up keeps PR scoping.
+  const seqSha = '9'.repeat(40);
+  const seqT0 = Date.now();
+  request('pr201-old', { toAgent: 'claude', commitSha: seqSha, goal: 'Review PR #201', createdAt: new Date(seqT0 - 400).toISOString() });
+  request('pr201-head', { toAgent: 'claude', commitSha: commits[0], goal: 'Review PR #201', createdAt: new Date(seqT0 - 300).toISOString() });
+  await step({ session, tasks, listPrs: async () => [{ number: 201, headRefOid: commits[0] }] }, { cwd });
+  const seqKey = createHash('sha256').update(JSON.stringify(['alice', 'claude', seqSha]).toLowerCase()).digest('hex');
+  assert.equal(JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8')).superseded[seqKey].pr, 201);
+  // Plain follow-up without PR number (before pr201-head) must NOT break PR #201 supersession.
+  request('plain-followup', { toAgent: 'claude', commitSha: seqSha, goal: 'please look again', createdAt: new Date(seqT0 - 350).toISOString() });
+  const [plainSup] = await step({ session, tasks, listPrs: async () => [{ number: 201, headRefOid: commits[0] }] }, { cwd });
+  assert.equal(plainSup.reviews.find(r => r.sha === seqSha).state, 'superseded', 'null PR follow-up must not revive superseded SHA');
+  // Expire PR #201 handoffs and supersede same SHA on PR #202: saved entry MUST update to PR #202.
+  rmSync(join(dir, 'handoffs/pr201-old.json'));
+  rmSync(join(dir, 'handoffs/pr201-head.json'));
+  rmSync(join(dir, 'handoffs/plain-followup.json'));
+  request('pr202-old', { toAgent: 'claude', commitSha: seqSha, goal: 'Review PR #202', createdAt: new Date(seqT0 - 200).toISOString() });
+  request('pr202-head', { toAgent: 'claude', commitSha: commits[1], goal: 'Review PR #202', createdAt: new Date(seqT0 - 100).toISOString() });
+  await step({ session, tasks, listPrs: async () => [{ number: 202, headRefOid: commits[1] }] }, { cwd });
+  const seqSaved = JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8')).superseded[seqKey];
+  assert.equal(seqSaved.pr, 202);
+  assert.equal(seqSaved.currentSha, commits[1]);
+  // Regression: a plain 'batch' handoff naming a different PR #203 conflicts with pr202-old and must NOT be superseded.
+  request('batch', { toAgent: 'claude', commitSha: seqSha, goal: 'Review PR #203', createdAt: new Date(seqT0 - 150).toISOString() });
+  const [conflictBatch] = await step({ session, tasks, listPrs: async () => [{ number: 202, headRefOid: commits[1] }, { number: 203, headRefOid: seqSha }] }, { cwd, 'dry-run': true });
+  assert.notEqual(conflictBatch.reviews.find(r => r.sha === seqSha)?.state, 'superseded', 'conflicting non-PR-id handoff must not inherit supersession');
+  rmSync(join(dir, 'handoffs/batch.json'));
+  // Regression: a follow-up with no PR-prefix ID naming the SAME PR #202 (before pr202-head) keeps PR #202 supersession.
+  request('same-pr-followup', { toAgent: 'claude', commitSha: seqSha, goal: 'Ping on PR #202', createdAt: new Date(seqT0 - 140).toISOString() });
+  const [samePrSup] = await step({ session, tasks, listPrs: async () => [{ number: 202, headRefOid: commits[1] }] }, { cwd, 'dry-run': true });
+  assert.equal(samePrSup.reviews.find(r => r.sha === seqSha)?.state, 'superseded', 'same-PR follow-up without PR-prefixed ID must keep supersession');
+  rmSync(join(dir, 'handoffs/same-pr-followup.json'));
+  // Regression: PR#N / PR-N compact forms and conflicting bare-hash PR-prefixed handoffs must be treated as conflicts.
+  request('pr203-head', { toAgent: 'claude', commitSha: seqSha, goal: 'Review #203 and #204', createdAt: new Date(Date.now() - 30).toISOString() });
+  const [bareHashConflict] = await step({ session, tasks, listPrs: async () => [{ number: 202, headRefOid: commits[1] }] }, { cwd, 'dry-run': true });
+  assert.notEqual(bareHashConflict.reviews.find(r => r.sha === seqSha)?.state, 'superseded', 'bare-hash conflict must not inherit supersession');
+  rmSync(join(dir, 'handoffs/pr203-head.json'));
+  const compactSha = '8'.repeat(40);
+  request('pr301-x', { toAgent: 'claude', commitSha: compactSha, goal: 'Review PR#302', createdAt: new Date(Date.now() - 20).toISOString() });
+  const [compactConflict] = await step({ session, tasks, listPrs: async () => [{ number: 301, headRefOid: commits[0] }, { number: 302, headRefOid: compactSha }] }, { cwd, 'dry-run': true });
+  assert.notEqual(compactConflict.reviews.find(r => r.sha === compactSha)?.state, 'superseded', 'PR#302 must conflict with pr301-x');
+  // Regression: explicit prNumber disagreeing with PR-prefixed ID, and bare-hash follow-up grouped with PR-prefixed ID.
+  const mismatchSha = '7'.repeat(40);
+  request('pr402-head', { toAgent: 'claude', prNumber: 401, commitSha: mismatchSha, goal: 'Please review', createdAt: new Date(Date.now() - 15).toISOString() });
+  const [mismatchRes] = await step({ session, tasks, listPrs: async () => [{ number: 401, headRefOid: commits[0] }, { number: 402, headRefOid: mismatchSha }] }, { cwd, 'dry-run': true });
+  assert.notEqual(mismatchRes.reviews.find(r => r.sha === mismatchSha)?.state, 'superseded', 'explicit prNumber disagreeing with ID must conflict');
+  request('followup-bare-hash', { toAgent: 'claude', commitSha: seqSha, goal: 'Review #204', createdAt: new Date(Date.now() - 10).toISOString() });
+  const [bareFollowupConflict] = await step({ session, tasks, listPrs: async () => [{ number: 202, headRefOid: commits[1] }, { number: 204, headRefOid: seqSha }] }, { cwd, 'dry-run': true });
+  assert.notEqual(bareFollowupConflict.reviews.find(r => r.sha === seqSha)?.state, 'superseded', 'bare-hash follow-up grouped with pr202-old must conflict');
+  rmSync(join(dir, 'handoffs/followup-bare-hash.json'));
+  // Regression: foreign-repo /pull/N URL must conflict with config.repo ('example/repo').
+  const foreignSha = '4'.repeat(40);
+  request('pr12-foreign', { toAgent: 'claude', commitSha: foreignSha, goal: 'See https://github.com/other/repo/pull/12', createdAt: new Date(Date.now() - 5).toISOString() });
+  const [foreignRes] = await step({ session, tasks, listPrs: async () => [{ number: 12, headRefOid: commits[0] }] }, { cwd, 'dry-run': true });
+  assert.notEqual(foreignRes.reviews.find(r => r.sha === foreignSha)?.state, 'superseded', 'foreign-repo pull URL must not be superseded against config.repo');
+  // Regression: expired superseded entries are pruned while live active supersession is preserved.
+  const pruneLedger = JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8'));
+  const deadKey = 'a'.repeat(64);
+  pruneLedger.superseded[deadKey] = { pr: 999, currentSha: commits[0], at: 0 };
+  put('wake/reviews/claude-pool.json', pruneLedger);
+  await step({ session, tasks, listPrs: async () => [{ number: 202, headRefOid: commits[1] }] }, { cwd });
+  const afterPrune = JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8')).superseded;
+  assert.equal(afterPrune[deadKey], undefined, 'expired superseded entry must be pruned');
+  assert.equal(afterPrune[seqKey]?.pr, 202, 'active superseded entry must be preserved');
+  // Regression: stale PR listing returning older commit A after a new request for commit B must NOT supersede B,
+  // including across a subsequent listPrs failure.
+  const staleListDir = fixture(t);
+  const { cwd: staleCwd, commits: staleCommits } = repository(staleListDir.dir, 2);
+  staleListDir.put('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, maxPerDay: 5 } }], options: { quietSec: 0, retryMin: 10 } });
+  staleListDir.request('pr500-newer', { toAgent: 'claude', commitSha: staleCommits[1], goal: 'Review PR #500', createdAt: new Date(Date.now() - 100).toISOString() });
+  // A later non-review handoff / ack carrying the old SHA must NOT corroborate a stale PR listing.
+  staleListDir.request('pr500-ack-old', { toAgent: 'claude', mode: 'ack', commitSha: staleCommits[0], goal: 'Ack PR #500', createdAt: new Date(Date.now() - 50).toISOString() });
+  staleListDir.request('pr500-note-old', { toAgent: 'claude', mode: 'handoff', commitSha: staleCommits[0], goal: 'Note PR #500', createdAt: new Date(Date.now() - 25).toISOString() });
+  // An incidental text-only PR mention in an unrelated review-mode handoff must NOT corroborate a stale PR listing.
+  staleListDir.request('other-fix', { toAgent: 'claude', mode: 'review', commitSha: staleCommits[0], goal: 'Fix regression from PR #500', createdAt: new Date(Date.now() - 10).toISOString() });
+  const [staleListPass] = await staleListDir.step({ session: async () => ({ sha: staleCommits[1], verdict: 'approve', summary: 'ok' }), listPrs: async () => [{ number: 500, headRefOid: staleCommits[0] }] }, { cwd: staleCwd, 'dry-run': true });
+  assert.notEqual(staleListPass.reviews.find(r => r.sha === staleCommits[1])?.state, 'superseded', 'stale PR listing returning older commit A must never supersede newer B');
+  // B -> A -> B sequence on the same PR: latest request targets B, so stale listing A must NOT supersede B.
+  const babDir = fixture(t);
+  const { cwd: babCwd, commits: babCommits } = repository(babDir.dir, 2);
+  babDir.put('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, maxPerDay: 5 } }], options: { quietSec: 0, retryMin: 10 } });
+  const bt0 = Date.now();
+  babDir.request('pr600-b1', { toAgent: 'claude', commitSha: babCommits[1], goal: 'Review PR #600', createdAt: new Date(bt0 - 300).toISOString() });
+  babDir.request('pr600-a', { toAgent: 'claude', commitSha: babCommits[0], goal: 'Review PR #600', createdAt: new Date(bt0 - 200).toISOString() });
+  babDir.request('pr600-b2', { toAgent: 'claude', commitSha: babCommits[1], goal: 'Review PR #600', createdAt: new Date(bt0 - 100).toISOString() });
+  const [babRes] = await babDir.step({ session: async () => ({ sha: babCommits[1], verdict: 'approve', summary: 'ok' }), listPrs: async () => [{ number: 600, headRefOid: babCommits[0] }] }, { cwd: babCwd, 'dry-run': true });
+  assert.notEqual(babRes.reviews.find(r => r.sha === babCommits[1])?.state, 'superseded', 'B->A->B must compare against latest B request');
+  // Multi-agent target: a newer HEAD request addressed to a different alias must NOT corroborate superseding the original alias.
+  const multiDir = fixture(t);
+  const { cwd: multiCwd, commits: multiCommits } = repository(multiDir.dir, 2);
+  multiDir.put('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude', 'claude-alt'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, maxPerDay: 5 } }], options: { quietSec: 0, retryMin: 10 } });
+  const mt0 = Date.now();
+  multiDir.request('pr700-old', { toAgent: 'claude', commitSha: multiCommits[0], goal: 'Review PR #700', createdAt: new Date(mt0 - 200).toISOString() });
+  multiDir.request('pr700-other-alias', { toAgent: 'claude-alt', commitSha: multiCommits[1], goal: 'Review PR #700', createdAt: new Date(mt0 - 100).toISOString() });
+  const [multiRes] = await multiDir.step({ session: async () => ({ sha: multiCommits[0], verdict: 'approve', summary: 'ok' }), listPrs: async () => [{ number: 700, headRefOid: multiCommits[1] }] }, { cwd: multiCwd, 'dry-run': true });
+  assert.notEqual(multiRes.reviews.find(r => r.sha === multiCommits[0])?.state, 'superseded', 'request to a different reviewer alias must not supersede original alias');
+  const [staleAfterErr] = await staleListDir.step({ session: async () => ({ sha: staleCommits[1], verdict: 'approve', summary: 'ok' }), listPrs: async () => { throw new Error('gh down'); } }, { cwd: staleCwd, 'dry-run': true });
+  assert.notEqual(staleAfterErr.reviews.find(r => r.sha === staleCommits[1])?.state, 'superseded');
+  await Promise.all(tasks.values());
+});
+
+test('regression: superseded state survives PR close and listPrs failure, failed primary send recovers on rollover, and suppressedMail is in heartbeat', async t => {
+  const { dir, put, request, step } = fixture(t);
+  const { cwd, commits } = repository(dir, 3);
+  const staleSha = commits[0];
+  const headSha = commits[1];
+  const capSha = commits[2];
+  put('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, maxPerDay: 1 } }], options: { quietSec: 0, retryMin: 10 } });
+  const t0 = Date.now();
+  request('pr99-old', { toAgent: 'claude', commitSha: staleSha, goal: 'Review PR #99', createdAt: new Date(t0 - 3000).toISOString() });
+  request('pr99-head', { toAgent: 'claude', commitSha: headSha, goal: 'Review PR #99', createdAt: new Date(t0 - 2000).toISOString() });
+  request('ordinary', { toAgent: 'claude', mode: 'handoff', goal: 'plain msg', createdAt: new Date(t0 - 1500).toISOString() });
+  const tasks = new Map();
+  let launches = 0;
+  const session = async (_, __, prompt) => {
+    launches++;
+    const match = prompt.match(/"sha":"([a-f0-9]{40})"/);
+    return { sha: match ? match[1] : headSha, verdict: 'approve', summary: 'ok' };
+  };
+  const [p1] = await step({ session, tasks, listPrs: async () => [{ number: 99, headRefOid: headSha }] }, { cwd, 'review-only': true });
+  await Promise.all(tasks.values());
+  assert.equal(p1.reviews.find(r => r.sha === staleSha).state, 'superseded');
+  assert.match(p1.reviewAttention, /Superseded stale review skipped/);
+  const beat = JSON.parse(readFileSync(join(dir, 'wake/claude-pool.service.json'), 'utf8'));
+  assert.equal(beat.suppressedMail, 1);
+
+  // Now simulate PR #99 closing (empty listPrs) and transient listPrs failure: staleSha MUST NOT revive.
+  const [afterClose] = await step({ session, tasks, listPrs: async () => [] }, { cwd });
+  assert.equal(afterClose.reviews.find(r => r.sha === staleSha).state, 'superseded');
+  const [afterFail] = await step({ session, tasks, listPrs: async () => { throw new Error('gh timeout'); } }, { cwd });
+  assert.equal(afterFail.reviews.find(r => r.sha === staleSha).state, 'superseded');
+  assert.equal(launches, 1);
+
+  // Reachable primary whose send() fails during cap MUST recover on day rollover.
+  request('cap-retry', { toAgent: 'claude', commitSha: capSha, createdAt: new Date(t0 - 500).toISOString() });
+  const [capFail] = await step({
+    session, tasks,
+    send: async () => { throw new Error('channel down'); },
+    listPrs: async () => [],
+  }, { cwd });
+  assert.equal(capFail.action, 'failed');
+  assert.equal(capFail.reviews.find(r => r.sha === capSha).state, 'limit');
+  const ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8'));
+  assert.equal(ledger.limitFallbackAccepted, undefined);
+  ledger.day = '2020-01-01';
+  put('wake/reviews/claude-pool.json', ledger);
+  const [recovered] = await step({ session, tasks, listPrs: async () => [] }, { cwd });
+  await Promise.all(tasks.values());
+  assert.equal(recovered.reviews.find(r => r.sha === capSha).state, 'reviewed');
+  assert.equal(launches, 2);
+
+  // A plain follow-up WITHOUT explicit PR identity arriving AFTER supersession while listPrs fails must NOT revive stale A.
+  request('plain-followup-after', { toAgent: 'claude', commitSha: staleSha, goal: 'please look again', createdAt: new Date(t0 + 2000).toISOString() });
+  const [afterPlainErr] = await step({ session, tasks, listPrs: async () => { throw new Error('gh still down'); } }, { cwd });
+  assert.equal(afterPlainErr.reviews.find(r => r.sha === staleSha)?.state, 'superseded', 'plain follow-up without explicit PR identity must not clear saved supersession');
+  rmSync(join(dir, 'handoffs/plain-followup-after.json'));
+  // After A -> B -> A revert with a fresh explicit request for A, even a failing listPrs MUST clear saved supersession.
+  request('pr99-reask-a', { toAgent: 'claude', commitSha: staleSha, goal: 'Review PR #99', createdAt: new Date(t0 + 5000).toISOString() });
+  const [afterReaskErr] = await step({ session, tasks, listPrs: async () => { throw new Error('gh still down'); } }, { cwd });
+  await Promise.all(tasks.values());
+  assert.notEqual(afterReaskErr.reviews.find(r => r.sha === staleSha)?.state, 'superseded', 'fresh explicit re-review request after revert must override saved supersession even when listPrs fails');
+});
+
+test('regression: newly established supersession A -> B -> A -> C takes precedence over clearing saved record in pooled and pre-pool paths', async t => {
+  const { dir, put, request, step } = fixture(t);
+  const { cwd, commits } = repository(dir, 3);
+  const shaA = commits[0];
+  const shaB = commits[1];
+  const shaC = commits[2];
+  const base = Date.now();
+  const poolSince = new Date(base - 10_000).toISOString();
+  put('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, since: poolSince, maxPerDay: 5 } }], options: { quietSec: 0, retryMin: 10 } });
+  const tasks = new Map();
+  const session = async (_, __, prompt) => {
+    const match = prompt.match(/"sha":"([a-f0-9]{40})"/);
+    return { sha: match ? match[1] : shaC, verdict: 'approve', summary: 'ok' };
+  };
+
+  // 1) Pooled path: A -> B saved, then fresh A -> C (C is HEAD), then listPrs fails.
+  request('pr77-a1', { toAgent: 'claude', commitSha: shaA, goal: 'Review PR #77', createdAt: new Date(base - 5000).toISOString() });
+  request('pr77-b', { toAgent: 'claude', commitSha: shaB, goal: 'Review PR #77', createdAt: new Date(base - 4000).toISOString() });
+  const [p1] = await step({ session, tasks, listPrs: async () => [{ number: 77, headRefOid: shaB }] }, { cwd });
+  await Promise.all(tasks.values());
+  assert.equal(p1.reviews.find(r => r.sha === shaA)?.state, 'superseded');
+
+  request('pr77-a2', { toAgent: 'claude', commitSha: shaA, goal: 'Review PR #77', createdAt: new Date(base - 2000).toISOString() });
+  request('pr77-c', { toAgent: 'claude', commitSha: shaC, goal: 'Review PR #77', createdAt: new Date(base - 1000).toISOString() });
+  const [p2] = await step({ session, tasks, listPrs: async () => [{ number: 77, headRefOid: shaC }] }, { cwd });
+  await Promise.all(tasks.values());
+  assert.equal(p2.reviews.find(r => r.sha === shaA)?.state, 'superseded');
+  assert.equal(p2.reviews.find(r => r.sha === shaA)?.currentSha, shaC);
+
+  const [p3] = await step({ session, tasks, listPrs: async () => { throw new Error('gh down'); } }, { cwd });
+  assert.equal(p3.reviews.find(r => r.sha === shaA)?.state, 'superseded', 'pooled A -> C must remain persisted when next listPrs fails');
+  assert.equal(p3.reviews.find(r => r.sha === shaA)?.currentSha, shaC);
+
+  // 2) Pre-pool path: A (created <= pool.since) -> B saved, then fresh A -> C (C is HEAD), then listPrs fails.
+  const preSince = new Date(base + 1000).toISOString();
+  const { dir: d2, put: put2, request: req2, step: step2 } = fixture(t);
+  const { cwd: cwd2, commits: c2 } = repository(d2, 3);
+  const [pa, pb, pc] = c2;
+  put2('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, since: preSince, maxPerDay: 5 } }], options: { quietSec: 0, retryMin: 10 } });
+  const primarySent = [];
+  const send = async (_, msg) => { primarySent.push(typeof msg === 'string' ? msg : JSON.stringify(msg)); };
+  req2('pr88-a1', { toAgent: 'claude', commitSha: pa, goal: 'Review PR #88', createdAt: new Date(base - 5000).toISOString() });
+  req2('pr88-b', { toAgent: 'claude', commitSha: pb, goal: 'Review PR #88', createdAt: new Date(base - 4000).toISOString() });
+  const tasks2 = new Map();
+  await step2({ session, tasks: tasks2, send, listPrs: async () => [{ number: 88, headRefOid: pb }] }, { cwd: cwd2 });
+  await Promise.all(tasks2.values());
+  assert.equal(primarySent.some(m => m.includes('pr88-a1') || m.includes(pa)), false, 'pre-pool stale A must be suppressed by B');
+
+  req2('pr88-a2', { toAgent: 'claude', commitSha: pa, goal: 'Review PR #88', createdAt: new Date(base - 2000).toISOString() });
+  req2('pr88-c', { toAgent: 'claude', commitSha: pc, goal: 'Review PR #88', createdAt: new Date(base - 1000).toISOString() });
+  await step2({ session, tasks: tasks2, send, listPrs: async () => [{ number: 88, headRefOid: pc }] }, { cwd: cwd2 });
+  await Promise.all(tasks2.values());
+  assert.equal(primarySent.some(m => m.includes('pr88-a2') || m.includes(pa)), false, 'pre-pool A -> B -> A -> C must NOT forward stale A to primary');
+
+  await step2({ session, tasks: tasks2, send, listPrs: async () => { throw new Error('gh down'); } }, { cwd: cwd2 });
+  await Promise.all(tasks2.values());
+  assert.equal(primarySent.some(m => m.includes('pr88-a2') || m.includes(pa)), false, 'pre-pool A -> C must remain persisted when next listPrs fails');
+  const preLedger = JSON.parse(readFileSync(join(d2, 'wake/reviews/claude-pool.json'), 'utf8'));
+  assert.ok(Object.values(preLedger.superseded ?? {}).some(s => s.pr === 88 && s.currentSha === pc), 'pre-pool ledger must persist A -> C supersession');
+
+  // 3) First-pass consistency: explicit A, newer HEAD B, then plain follow-up for A all arrive before first pass.
+  const { dir: d3, put: put3, request: req3, step: step3 } = fixture(t);
+  const { cwd: cwd3, commits: c3 } = repository(d3, 2);
+  const [fa, fb] = c3;
+  put3('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, since: poolSince, maxPerDay: 5 } }], options: { quietSec: 0, retryMin: 10 } });
+  req3('pr66-a', { toAgent: 'claude', commitSha: fa, goal: 'Review PR #66', createdAt: new Date(base - 5000).toISOString() });
+  req3('pr66-b', { toAgent: 'claude', commitSha: fb, goal: 'Review PR #66', createdAt: new Date(base - 4000).toISOString() });
+  req3('plain-followup-66', { toAgent: 'claude', commitSha: fa, goal: 'please check again', createdAt: new Date(base - 3000).toISOString() });
+  const tasks3 = new Map();
+  let launches3 = 0;
+  const session3 = async (_, __, prompt) => {
+    launches3++;
+    const match = prompt.match(/"sha":"([a-f0-9]{40})"/);
+    return { sha: match ? match[1] : fb, verdict: 'approve', summary: 'ok' };
+  };
+  const [fp] = await step3({ session: session3, tasks: tasks3, listPrs: async () => [{ number: 66, headRefOid: fb }] }, { cwd: cwd3 });
+  await Promise.all(tasks3.values());
+  assert.equal(fp.reviews.find(r => r.sha === fa)?.state, 'superseded', 'first-pass supersession must ignore plain follow-up timestamp just like persisted supersession');
+  assert.equal(fp.reviews.find(r => r.sha === fb)?.state, 'reviewed');
+  assert.equal(launches3, 1);
+
+  // 4) Equal-timestamp consistency: A is superseded by B (ts = tEq), then explicit A arrives with ts = tEq, then listPrs fails.
+  const tEq = base - 1500;
+  for (const mode of ['pooled', 'pre-pool']) {
+    const { dir: de, put: pute, request: reqe, step: stepe } = fixture(t);
+    const { cwd: cwde, commits: ce } = repository(de, 2);
+    const [ea, eb] = ce;
+    const eqSince = mode === 'pooled' ? new Date(base - 10_000).toISOString() : new Date(base + 1000).toISOString();
+    pute('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, since: eqSince, maxPerDay: 5 } }], options: { quietSec: 0, retryMin: 10 } });
+    reqe('pr91-a1', { toAgent: 'claude', commitSha: ea, goal: 'Review PR #91', createdAt: new Date(tEq - 2000).toISOString() });
+    reqe('pr91-b', { toAgent: 'claude', commitSha: eb, goal: 'Review PR #91', createdAt: new Date(tEq).toISOString() });
+    const sentE = [];
+    const sendE = async (_, msg) => { sentE.push(typeof msg === 'string' ? msg : JSON.stringify(msg)); };
+    const tasksE = new Map();
+    const sessE = async (_, __, prompt) => {
+      const match = prompt.match(/"sha":"([a-f0-9]{40})"/);
+      return { sha: match ? match[1] : eb, verdict: 'approve', summary: 'ok' };
+    };
+    await stepe({ session: sessE, tasks: tasksE, send: sendE, listPrs: async () => [{ number: 91, headRefOid: eb }] }, { cwd: cwde });
+    await Promise.all(tasksE.values());
+    reqe('pr91-a2', { toAgent: 'claude', commitSha: ea, goal: 'Review PR #91', createdAt: new Date(tEq).toISOString() });
+    const [afterEq] = await stepe({ session: sessE, tasks: tasksE, send: sendE, listPrs: async () => { throw new Error('gh down'); } }, { cwd: cwde });
+    await Promise.all(tasksE.values());
+    if (mode === 'pooled') {
+      assert.notEqual(afterEq.reviews.find(r => r.sha === ea)?.state, 'superseded', 'pooled equal-timestamp explicit A must clear saved supersession');
+    } else {
+      const ledE = JSON.parse(readFileSync(join(de, 'wake/reviews/claude-pool.json'), 'utf8'));
+      assert.equal(Object.keys(ledE.superseded ?? {}).length, 0, 'pre-pool equal-timestamp explicit A must clear saved supersession');
+    }
+  }
+});
+
+test('regression: extractPrNumber catches PR1152 and PRs 1151 and 1152, and cross-author request cannot supersede another author', async t => {
+  const { extractPrNumber } = await import('../skills/agent-coop/scripts/wake-reviews.mjs');
+  // Compact and plural PR spellings (including bare-hash lists and `or` separators) must trigger conflict detection.
+  assert.equal(extractPrNumber({ id: 'pr1151-old', goal: 'Review PR1152' }), null);
+  assert.equal(extractPrNumber({ id: 'pr1151-old', goal: 'Review PRs 1151 and 1152' }), null);
+  assert.equal(extractPrNumber({ id: 'pr12-old', goal: 'Review PRs 12 or 13' }), null);
+  assert.equal(extractPrNumber({ id: 'pr12-old', goal: 'Review PRs 12, and 13' }), null);
+  assert.equal(extractPrNumber({ id: 'pr12-old', goal: 'Review PRs 12 + 13' }), null);
+  assert.equal(extractPrNumber({ id: 'pr12-old', goal: 'Review PRs 12, 13, and 14' }), null);
+  assert.equal(extractPrNumber({ id: 'pr12-old', goal: 'Review PR #12 and pull request 13' }), null);
+  assert.equal(extractPrNumber({ id: 'pr12-old', goal: 'Review #12/#13' }), null);
+  assert.equal(extractPrNumber({ id: 'pr12-old', goal: 'Review #12,#13' }), null);
+  assert.equal(extractPrNumber({ id: 'pr1152-single', goal: 'Review PR1152' }), 1152);
+
+  // Isolate cross-author, foreign-repo shorthand, and same-repo multi-PR shorthand onto separate SHAs.
+  const { dir, put, request, step } = fixture(t);
+  const { cwd, commits } = repository(dir, 4);
+  const [shaCross, shaForeign, shaSameRepoMulti, shaHead] = commits;
+  const base = Date.now();
+  put('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, since: new Date(base - 10_000).toISOString(), maxPerDay: 10 } }], options: { quietSec: 0, retryMin: 10 } });
+  request('pr55-alice-a', { fromAgent: 'alice', toAgent: 'claude', commitSha: shaCross, goal: 'Review PR #55', createdAt: new Date(base - 4000).toISOString() });
+  request('pr55-bob-b', { fromAgent: 'bob', toAgent: 'claude', commitSha: shaHead, goal: 'Review PR #55', createdAt: new Date(base - 1000).toISOString() });
+  request('pr12-foreign', { fromAgent: 'alice', toAgent: 'claude', commitSha: shaForeign, goal: 'Review other/repo#12', createdAt: new Date(base - 3500).toISOString() });
+  request('pr12-same-repo-multi', { fromAgent: 'alice', toAgent: 'claude', commitSha: shaSameRepoMulti, goal: 'Review PR #12 and example/repo#13', createdAt: new Date(base - 3000).toISOString() });
+  request('pr12-local', { fromAgent: 'alice', toAgent: 'claude', commitSha: shaHead, goal: 'Review example/repo#12', createdAt: new Date(base - 500).toISOString() });
+  const tasks = new Map();
+  const seen = [];
+  const session = async (_, __, prompt) => {
+    const match = prompt.match(/"sha":"([a-f0-9]{40})"/);
+    if (match) seen.push(match[1]);
+    return { sha: match ? match[1] : shaHead, verdict: 'approve', summary: 'ok' };
+  };
+  const [res] = await step({ session, tasks, listPrs: async () => [{ number: 55, headRefOid: shaHead }, { number: 12, headRefOid: shaHead }] }, { cwd });
+  await Promise.all(tasks.values());
+  // Run additional passes to drain jobs queued behind pool.maxParallel (2).
+  for (let passIdx = 0; passIdx < 3; passIdx++) {
+    await step({ session, tasks, listPrs: async () => [{ number: 55, headRefOid: shaHead }, { number: 12, headRefOid: shaHead }] }, { cwd });
+    await Promise.all(tasks.values());
+  }
+  assert.notEqual(res.reviews.find(r => r.sha === shaCross)?.state, 'superseded', 'Bob request must not supersede Alice review');
+  assert.notEqual(res.reviews.find(r => r.sha === shaForeign)?.state, 'superseded', 'foreign repo shorthand other/repo#12 must not be superseded by local PR #12');
+  assert.notEqual(res.reviews.find(r => r.sha === shaSameRepoMulti)?.state, 'superseded', 'same-repo multi-PR shorthand PR #12 and example/repo#13 must be a conflict, not superseded');
+  assert.ok(seen.includes(shaCross) && seen.includes(shaForeign) && seen.includes(shaSameRepoMulti) && seen.includes(shaHead));
+});
+
+test('regression: pendingLimitAccepted in target memory recovers and prevents duplicate review across rollover', async t => {
+  const { dir, put, request, step } = fixture(t);
+  const { cwd, commits } = repository(dir, 1);
+  const sha = commits[0];
+  const base = Date.now();
+  put('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, since: new Date(base - 10_000).toISOString(), maxPerDay: 1 } }], options: { quietSec: 0, retryMin: 10 } });
+  request('pr44-limit', { fromAgent: 'antigravity', toAgent: 'claude', commitSha: sha, goal: 'Review PR #44', createdAt: new Date(base - 2000).toISOString() });
+  const { createHash } = await import('node:crypto');
+  const id = createHash('sha256').update(JSON.stringify(['antigravity', 'claude', sha]).toLowerCase()).digest('hex');
+  // Simulate a prior pass where send() resolved and memory persisted pendingLimitAccepted because ledger write failed.
+  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+  put('wake/claude-pool.json', { items: {}, pendingLimitAccepted: [id] });
+  put('wake/reviews/claude-pool.json', { day: '2020-01-01', sent: 0, items: {} });
+  const tasks = new Map();
+  let launches = 0;
+  const session = async () => { launches++; return { sha, verdict: 'approve', summary: 'ok' }; };
+  const [res] = await step({ session, tasks, send: async () => {}, listPrs: async () => [] }, { cwd });
+  await Promise.all(tasks.values());
+  assert.equal(launches, 0, 'recovered pendingLimitAccepted must block duplicate pool review after rollover');
+  assert.equal(res.reviews.find(r => r.sha === sha)?.state, 'primary');
+  const ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8'));
+  assert.ok(ledger.limitFallbackAccepted?.[id], 'pendingLimitAccepted must be flushed into review ledger');
+  const mem = JSON.parse(readFileSync(join(dir, 'wake/claude-pool.json'), 'utf8'));
+  assert.equal(mem.pendingLimitAccepted, undefined, 'flushed pendingLimitAccepted must be cleared from target memory');
+});
+
+test('regression: daily cap check runs before maxParallel when both are exhausted', async t => {
+  for (const reviewOnly of [false, true]) {
+    const { dir, put, request, step } = fixture(t);
+    const { cwd, commits } = repository(dir, 2);
+    const [s1, s2] = commits;
+    const base = Date.now();
+    put('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, since: new Date(base - 10_000).toISOString(), maxPerDay: 1, maxParallel: 1 } }], options: { quietSec: 0, retryMin: 10 } });
+    request('cap-par-1', { fromAgent: 'antigravity', toAgent: 'claude', commitSha: s1, createdAt: new Date(base - 2000).toISOString() });
+    request('cap-par-2', { fromAgent: 'antigravity', toAgent: 'claude', commitSha: s2, createdAt: new Date(base - 1000).toISOString() });
+    let released = false;
+    let releaseFirst;
+    const tasks = new Map();
+    const session = async (_, __, prompt) => {
+      void prompt;
+      if (released) return { sha: s1, verdict: 'approve', summary: 'ok' };
+      return new Promise(resolve => {
+        releaseFirst = () => resolve({ sha: s1, verdict: 'approve', summary: 'ok' });
+      });
+    };
+    const send = async () => {};
+    try {
+      const [res] = await step({ session, tasks, send, listPrs: async () => [] }, { cwd, ...(reviewOnly ? { 'review-only': true } : {}) });
+      assert.equal(res.reviews.find(r => r.sha === s1)?.state, 'running');
+      assert.equal(res.reviews.find(r => r.sha === s2)?.state, 'limit', `second job must immediately report limit (not waiting) with reviewOnly=${reviewOnly}`);
+      if (!reviewOnly) assert.equal(res.reviews.find(r => r.sha === s2)?.fallback, 'primary');
+      else assert.equal(res.action, 'limit');
+    } finally {
+      released = true;
+      releaseFirst?.();
+      await Promise.all(tasks.values());
+    }
+  }
+});
+
+test('regression: malformed persisted supersession entry without valid currentSha is ignored without suppressing or crashing', async t => {
+  const { createHash } = await import('node:crypto');
+  for (const mode of ['pooled', 'pre-pool']) {
+    const { dir, put, request, step } = fixture(t);
+    const { cwd, commits } = repository(dir, 1);
+    const sha = commits[0];
+    const base = Date.now();
+    const since = mode === 'pooled' ? new Date(base - 10_000).toISOString() : new Date(base + 1000).toISOString();
+    put('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, since, maxPerDay: 5 } }], options: { quietSec: 0, retryMin: 10 } });
+    request('pr33-malformed', { fromAgent: 'antigravity', toAgent: 'claude', commitSha: sha, goal: 'Review PR #33', createdAt: new Date(base - 2000).toISOString() });
+    const jid = createHash('sha256').update(JSON.stringify(['antigravity', 'claude', sha]).toLowerCase()).digest('hex');
+    mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+    put('wake/reviews/claude-pool.json', { items: {}, superseded: { [jid]: { pr: 33, currentSha: null, at: base - 1000, supersededByAt: base - 500 } } });
+    const sent = [];
+    const tasks = new Map();
+    let launches = 0;
+    const session = async () => { launches++; return { sha, verdict: 'approve', summary: 'ok' }; };
+    const [res] = await step({ session, tasks, send: async (_, m) => { sent.push(m); }, listPrs: async () => { throw new Error('gh down'); } }, { cwd });
+    await Promise.all(tasks.values());
+    if (mode === 'pooled') {
+      assert.notEqual(res.reviews.find(r => r.sha === sha)?.state, 'superseded');
+      assert.equal(launches, 1);
+    } else {
+      assert.equal(sent.length, 1, 'pre-pool request with malformed saved supersession must still be delivered');
+    }
+  }
+});
+
+test('regression: persisted supersession holds when original PR-prefixed handoff is removed and --review-only surfaces failed reviews', async t => {
+  // 1) Original PR-prefixed handoff removed after persistence -> plain follow-up must still stay suppressed in both paths.
+  for (const mode of ['pooled', 'pre-pool']) {
+    const { dir, put, request, step } = fixture(t);
+    const { cwd, commits } = repository(dir, 2);
+    const [staleSha, headSha] = commits;
+    const base = Date.now();
+    const since = mode === 'pooled' ? new Date(base - 10_000).toISOString() : new Date(base + 1000).toISOString();
+    put('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, since, maxPerDay: 5 } }], options: { quietSec: 0, retryMin: 10 } });
+    request('pr42-old', { fromAgent: 'antigravity', toAgent: 'claude', commitSha: staleSha, goal: 'Review PR #42', createdAt: new Date(base - 4000).toISOString() });
+    request('pr42-head', { fromAgent: 'antigravity', toAgent: 'claude', commitSha: headSha, goal: 'Review PR #42', createdAt: new Date(base - 3000).toISOString() });
+    const tasks = new Map();
+    const sent = [];
+    let launches = 0;
+    const session = async (_, __, prompt) => {
+      launches++;
+      const m = prompt.match(/"sha":"([a-f0-9]{40})"/);
+      return { sha: m ? m[1] : headSha, verdict: 'approve', summary: 'ok' };
+    };
+    await step({ session, tasks, send: async (_, m) => { sent.push(m); }, listPrs: async () => [{ number: 42, headRefOid: headSha }] }, { cwd });
+    await Promise.all(tasks.values());
+    // Remove original PR-prefixed handoff and add plain follow-up (no PR ref).
+    rmSync(join(dir, 'handoffs/pr42-old.json'));
+    request('plain-after-expiry', { fromAgent: 'antigravity', toAgent: 'claude', commitSha: staleSha, goal: 'please check again', createdAt: new Date(base - 1000).toISOString() });
+    const [after] = await step({ session, tasks, send: async (_, m) => { sent.push(m); }, listPrs: async () => { throw new Error('gh down'); } }, { cwd });
+    await Promise.all(tasks.values());
+    if (mode === 'pooled') {
+      assert.equal(after.reviews.find(r => r.sha === staleSha)?.state, 'superseded', 'pooled plain follow-up after original expiry must stay suppressed');
+      assert.equal(launches, 1);
+    } else {
+      assert.equal(sent.filter(m => JSON.stringify(m).includes(staleSha)).length, 0, 'pre-pool plain follow-up after original expiry must stay suppressed');
+    }
+    // Now PR #42 reverts back to staleSha while only plain-after-expiry remains; authoritative lookup MUST clear stale marker.
+    const [afterRevert] = await step({ session, tasks, send: async (_, m) => { sent.push(m); }, listPrs: async () => [{ number: 42, headRefOid: staleSha }] }, { cwd });
+    await Promise.all(tasks.values());
+    const ledgerAfterRevert = JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8'));
+    assert.equal(Object.keys(ledgerAfterRevert.superseded ?? {}).length, 0, `${mode} stale supersession must clear on authoritative HEAD revert even after original handoff expired`);
+    if (mode === 'pooled') {
+      assert.notEqual(afterRevert.reviews.find(r => r.sha === staleSha)?.state, 'superseded');
+    }
+    // Subsequent lookup failure must NOT re-suppress staleSha.
+    const [afterErr] = await step({ session, tasks, send: async (_, m) => { sent.push(m); }, listPrs: async () => { throw new Error('gh still down'); } }, { cwd });
+    await Promise.all(tasks.values());
+    if (mode === 'pooled') {
+      assert.notEqual(afterErr.reviews?.find(r => r.sha === staleSha)?.state, 'superseded');
+    } else {
+      const ledgerAfterErr = JSON.parse(readFileSync(join(dir, 'wake/reviews/claude-pool.json'), 'utf8'));
+      assert.equal(Object.keys(ledgerAfterErr.superseded ?? {}).length, 0);
+    }
+  }
+
+  // 1b) After original PR #202 handoff expires, an unprefixed 'Review #204' for the same SHA must NOT be suppressed by saved PR #202.
+  for (const mode of ['pooled', 'pre-pool']) {
+    const { dir: d3, put: put3, request: req3, step: step3 } = fixture(t);
+    const { cwd: cwd3, commits: c3 } = repository(d3, 2);
+    const [sOld, sHead] = c3;
+    const base3 = Date.now();
+    const since3 = mode === 'pooled' ? new Date(base3 - 10_000).toISOString() : new Date(base3 + 1000).toISOString();
+    put3('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, since: since3, maxPerDay: 5 } }], options: { quietSec: 0, retryMin: 10 } });
+    req3('pr202-old', { fromAgent: 'antigravity', toAgent: 'claude', commitSha: sOld, goal: 'Review PR #202', createdAt: new Date(base3 - 4000).toISOString() });
+    req3('pr202-head', { fromAgent: 'antigravity', toAgent: 'claude', commitSha: sHead, goal: 'Review PR #202', createdAt: new Date(base3 - 3000).toISOString() });
+    const tasks3 = new Map();
+    const sent3 = [];
+    const sess3 = async (_, __, prompt) => {
+      const m = prompt.match(/"sha":"([a-f0-9]{40})"/);
+      return { sha: m ? m[1] : sHead, verdict: 'approve', summary: 'ok' };
+    };
+    await step3({ session: sess3, tasks: tasks3, send: async (_, m) => { sent3.push(m); }, listPrs: async () => [{ number: 202, headRefOid: sHead }] }, { cwd: cwd3 });
+    await Promise.all(tasks3.values());
+    rmSync(join(d3, 'handoffs/pr202-old.json'));
+    req3('unprefixed-other', { fromAgent: 'antigravity', toAgent: 'claude', commitSha: sOld, goal: 'Review #204', createdAt: new Date(base3 - 1000).toISOString() });
+    const [after204] = await step3({ session: sess3, tasks: tasks3, send: async (_, m) => { sent3.push(m); }, listPrs: async () => [{ number: 204, headRefOid: sOld }] }, { cwd: cwd3 });
+    await Promise.all(tasks3.values());
+    if (mode === 'pooled') {
+      assert.notEqual(after204.reviews?.find(r => r.sha === sOld)?.state, 'superseded', 'pooled bare-hash #204 must not be suppressed by expired PR #202');
+    } else {
+      assert.ok(after204.mail.includes('unprefixed-other') || sent3.some(m => JSON.stringify(m).includes('unprefixed-other')), 'pre-pool bare-hash #204 must still be delivered');
+    }
+  }
+
+  // 2) Failed review under --review-only must surface in reviewAttention.
+  const { dir: d2, put: put2, request: req2, step: step2 } = fixture(t);
+  const { cwd: cwd2, commits: c2 } = repository(d2, 2);
+  const [failSha, c2Head] = c2;
+  const base2 = Date.now();
+  put2('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, since: new Date(base2 - 10_000).toISOString(), maxPerDay: 5 } }], options: { quietSec: 0, retryMin: 10 } });
+  req2('pr50-fail', { fromAgent: 'antigravity', toAgent: 'claude', commitSha: failSha, goal: 'Review PR #50', createdAt: new Date(base2 - 1000).toISOString() });
+  const tasks2 = new Map();
+  const failSess = async () => { throw new Error('provider boom'); };
+  await step2({ session: failSess, tasks: tasks2, listPrs: async () => [] }, { cwd: cwd2, 'review-only': true });
+  await Promise.all(tasks2.values());
+  const [afterFail] = await step2({ session: failSess, tasks: tasks2, listPrs: async () => [] }, { cwd: cwd2, 'review-only': true });
+  assert.match(afterFail.reviewAttention ?? '', /fallback withheld under --review-only/i);
+  // Once PR #50 moves to a newer head, the superseded failed entry must move to supersededNotice instead of withheld-fallback warning.
+  req2('pr50-head', { fromAgent: 'antigravity', toAgent: 'claude', commitSha: c2Head, goal: 'Review PR #50', createdAt: new Date(base2).toISOString() });
+  const okSess = async (_, __, prompt) => {
+    const m = prompt.match(/"sha":"([a-f0-9]{40})"/);
+    return { sha: m ? m[1] : c2Head, verdict: 'approve', summary: 'ok' };
+  };
+  const [afterSupFail] = await step2({ session: okSess, tasks: tasks2, listPrs: async () => [{ number: 50, headRefOid: c2Head }] }, { cwd: cwd2, 'review-only': true });
+  await Promise.all(tasks2.values());
+  assert.doesNotMatch(afterSupFail.reviewAttention ?? '', /fallback withheld under --review-only/i);
+  assert.match(afterSupFail.reviewAttention ?? '', /Superseded stale review skipped/i);
+
+  // Interrupted pooled review (unknown) moved pre-pool by advancing reviewPool.since and superseded must preserve unknown warning & ledger evidence.
+  const { createHash } = await import('node:crypto');
+  const { dir: d4, put: put4, request: req4, step: step4 } = fixture(t);
+  const { cwd: cwd4, commits: c4 } = repository(d4, 2);
+  const [uOld, uHead] = c4;
+  const base4 = Date.now();
+  const uId = createHash('sha256').update(JSON.stringify(['antigravity', 'claude', uOld]).toLowerCase()).digest('hex');
+  mkdirSync(join(d4, 'wake/reviews'), { recursive: true });
+  put4('wake/reviews/claude-pool.json', { items: { [uId]: { state: 'running', at: base4 - 999 * 3600_000 } } });
+  put4('wake.json', { repo: 'example/repo', targets: [{ name: 'claude-pool', via: 'claude', agents: ['claude'], url: 'http://127.0.0.1:9999/event', reviewPool: { ...pool, since: new Date(base4 + 1000).toISOString(), maxPerDay: 5 } }], options: { quietSec: 0, retryMin: 10 } });
+  req4('pr60-old', { fromAgent: 'antigravity', toAgent: 'claude', commitSha: uOld, goal: 'Review PR #60', createdAt: new Date(base4 - 4000).toISOString() });
+  req4('pr60-head', { fromAgent: 'antigravity', toAgent: 'claude', commitSha: uHead, goal: 'Review PR #60', createdAt: new Date(base4 - 3000).toISOString() });
+  const tasks4 = new Map();
+  const [uRes] = await step4({ session: okSess, tasks: tasks4, send: async () => {}, listPrs: async () => [{ number: 60, headRefOid: uHead }] }, { cwd: cwd4 });
+  await Promise.all(tasks4.values());
+  assert.match(uRes.reviewAttention ?? '', /Interrupted review needs manual inspection/i);
+  const uLedger = JSON.parse(readFileSync(join(d4, 'wake/reviews/claude-pool.json'), 'utf8'));
+  assert.equal(uLedger.items[uId]?.state, 'unknown', 'interruption evidence must be retained for pre-pool superseded handoff');
+  // Force-push revert to uOld while entry is unknown: clears supersession, preserves unknown warning/evidence, and blocks redelivery.
+  const sentRevert = [];
+  const [uRevert] = await step4({ session: okSess, tasks: tasks4, send: async (_, m) => { sentRevert.push(m); }, listPrs: async () => [{ number: 60, headRefOid: uOld }] }, { cwd: cwd4 });
+  await Promise.all(tasks4.values());
+  assert.match(uRevert.reviewAttention ?? '', /Interrupted review needs manual inspection/i);
+  assert.equal(sentRevert.some(m => JSON.stringify(m).includes('pr60-old')), false, 'interrupted unknown handoff must not be redelivered after HEAD revert');
+  const uLedgerAfter = JSON.parse(readFileSync(join(d4, 'wake/reviews/claude-pool.json'), 'utf8'));
+  assert.equal(uLedgerAfter.items[uId]?.state, 'unknown', 'unknown entry must survive clear-superseded revert');
+});

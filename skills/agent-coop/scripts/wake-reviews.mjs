@@ -37,7 +37,68 @@ function reviewable(h) {
 
 const handoffKey = h => deliveryKey({ id: h.id, from: h.fromAgent, to: h.toAgent, created: Date.parse(h.createdAt) });
 
-export function splitReviews(board, target, now, options, { consumed, confirmedDispatch, onlyVerdicts = false } = {}) {
+/** Collect PR numbers mentioned in text (`PR #1151`, `PR#1151`, `PR-1151`, `PR #1151 and #1152`, `/pull/1151`). */
+function textPrNumbers(text, { includeBareHash = false } = {}) {
+  const found = new Set();
+  for (const [span] of text.matchAll(/\b(?:PRs?|pull\s+requests?)[-\s#]*\d+(?:\s*(?:[,\/&+;–—-]|\band\b|\bor\b)(?:\s*(?:,|and\b|or\b))*\s*#?\d+)*/gi)) {
+    for (const [, num] of span.matchAll(/#?(\d+)\b/g)) {
+      const n = Number(num);
+      if (Number.isInteger(n) && n > 0) found.add(n);
+    }
+  }
+  for (const [, num] of text.matchAll(/\/pull\/(\d+)\b/gi)) {
+    const n = Number(num);
+    if (Number.isInteger(n) && n > 0) found.add(n);
+  }
+  if (includeBareHash) {
+    for (const [, num] of text.matchAll(/(?<![A-Za-z0-9_])#(\d+)\b/g)) {
+      const n = Number(num);
+      if (Number.isInteger(n) && n > 0) found.add(n);
+    }
+  }
+  return found;
+}
+
+/** Return an unambiguous PR number from explicit metadata or ID/text references, or null if unclear/conflicting. */
+export function extractPrNumber(h) {
+  const info = handoffPrInfo(h);
+  return info.kind === 'pr' ? info.pr : null;
+}
+
+/** Classify a handoff's PR scope using one rule: unambiguous PR number, no PR ref, or conflicting/multi-PR ref. */
+function handoffPrInfo(h, groupHasExplicitPr = false, repo = null) {
+  const text = requestText(h);
+  const sameRepoPrs = [];
+  if (repo) {
+    const expectedRepo = repo.toLowerCase();
+    for (const [, urlRepo] of text.matchAll(/github\.com\/([^/\s]+\/[^/\s]+)\/pull\/\d+\b/gi)) {
+      if (urlRepo.toLowerCase() !== expectedRepo) return { kind: 'conflict' };
+    }
+    // Catch repository-qualified shorthand such as `other/repo#12`, and record matching same-repo `#N`
+    // numbers so multi-PR requests like `Review PR #12 and example/repo#13` are always treated as conflicts.
+    for (const [, shortRepo, num] of text.matchAll(/(?<![\w/.-])([a-z0-9_.-]+\/[a-z0-9_.-]+)#(\d+)\b/gi)) {
+      if (shortRepo.toLowerCase() !== expectedRepo) return { kind: 'conflict' };
+      const n = Number(num);
+      if (Number.isInteger(n) && n > 0) sameRepoPrs.push(n);
+    }
+  }
+  const explicitPr = Number.isInteger(h?.prNumber) && h.prNumber > 0 ? h.prNumber : null;
+  const idMatch = String(h?.id ?? '').match(/^(?:pr|auto-review-[a-z-]+-?)(\d+)(?:\b|-)/i);
+  const idFromName = idMatch ? Number(idMatch[1]) : null;
+  if (explicitPr !== null && idFromName !== null && explicitPr !== idFromName) return { kind: 'conflict' };
+  const idPr = explicitPr ?? idFromName;
+  const textNums = textPrNumbers(text, { includeBareHash: idPr !== null || groupHasExplicitPr });
+  for (const n of sameRepoPrs) textNums.add(n);
+  if (idPr !== null) {
+    for (const n of textNums) if (n !== idPr) return { kind: 'conflict' };
+    return { kind: 'pr', pr: idPr };
+  }
+  if (textNums.size > 1) return { kind: 'conflict' };
+  if (textNums.size === 1) return { kind: 'text-pr', pr: [...textNums][0] };
+  return { kind: 'none' };
+}
+
+export function splitReviews(board, target, now, options, { consumed, confirmedDispatch, onlyVerdicts = false, openPrHeads, persistedSuperseded, repo } = {}) {
   const pool = target.reviewPool;
   const cutoff = Math.max(Date.parse(target.since) || 0, now - options.maxAgeHours * 3600000);
   const groups = new Map(), resolved = new Set(), confirmedThrough = new Map();
@@ -82,15 +143,97 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
   // Synced aliases can arrive out of order. Collect all confirmations
   // before selecting the earliest outstanding request in each group.
   const requests = [];
+  const superseded = [];
   for (const job of groups.values()) {
     const through = confirmedThrough.get(job.id) ?? 0;
     job.handoffs = job.handoffs.filter(h => Date.parse(h.createdAt) >= through);
     if (!job.handoffs.length) continue;
     job.created = Date.parse(job.handoffs[0].createdAt);
-    if (!pool || job.created <= Date.parse(pool.since)) handoffs.push(job.handoffs[0]);
+    const jid = pool ? createHash('sha256').update(job.id).digest('hex') : null;
+    const savedEntry = jid ? persistedSuperseded?.[jid] : null;
+    const validSaved = Number.isInteger(savedEntry?.pr) && savedEntry.pr > 0
+      && typeof savedEntry?.currentSha === 'string' && fullSha.test(savedEntry.currentSha);
+    if (pool) {
+      // Superseding requires at least one handoff with an explicit/ID PR number (so incidental mentions like
+      // 'Fix regression from PR #1151' never trigger supersession alone). Plain follow-ups with no PR ref and
+      // text-only refs matching that exact PR remain compatible; any conflicting/multi-PR ref disables supersession.
+      // Include validSaved so bare-hash refs (e.g. 'Review #204') after the original PR-prefixed handoff expired
+      // are parsed and prevent reusing an unrelated PR's persisted supersession.
+      const groupHasExplicitPr = validSaved || job.handoffs.some(h =>
+        (Number.isInteger(h?.prNumber) && h.prNumber > 0)
+        || /^(?:pr|auto-review-[a-z-]+-?)(\d+)(?:\b|-)/i.test(String(h?.id ?? '')));
+      const infos = job.handoffs.map(h => handoffPrInfo(h, groupHasExplicitPr, repo));
+      const hasConflict = infos.some(i => i.kind === 'conflict');
+      const idPrs = infos.filter(i => i.kind === 'pr').map(i => i.pr);
+      const allPrs = new Set(infos.filter(i => i.kind === 'pr' || i.kind === 'text-pr').map(i => i.pr));
+      const [pr] = allPrs;
+      if (!hasConflict) {
+        job.mentionedPrs = allPrs;
+        if (idPrs.length > 0 && allPrs.size === 1 && pr) {
+        job.pr = pr;
+        job.latestExplicitPrCreated = Math.max(0, ...job.handoffs
+          .filter(h => {
+            const hi = handoffPrInfo(h, false, repo);
+            return hi.kind === 'pr' && hi.pr === pr;
+          })
+          .map(h => Date.parse(h.createdAt) || 0));
+        if (openPrHeads?.has(pr)) {
+          const currentSha = openPrHeads.get(pr);
+          if (currentSha !== job.sha) {
+            // Only supersede when a strictly newer eligible review request for the same PR already targets currentSha.
+            // Use the same explicit-PR timestamp basis as persisted supersession so plain follow-ups produce identical
+            // decisions on the first pass and after persistence.
+            const latestJobCreated = Math.max(...job.handoffs.map(h => Date.parse(h.createdAt) || 0));
+            const newerHeadTimes = board.handoffs
+              .filter(h => {
+                if (!reviewable(h) || !job.handoffs.some(orig => orig.fromAgent.toLowerCase() === h.fromAgent.toLowerCase() && orig.toAgent === h.toAgent)) return false;
+                if (h.commitSha.toLowerCase() !== currentSha) return false;
+                if (!(Date.parse(h.createdAt) > job.latestExplicitPrCreated)) return false;
+                const hi = handoffPrInfo(h, false, repo);
+                return hi.kind === 'pr' && hi.pr === pr;
+              })
+              .map(h => Date.parse(h.createdAt) || 0);
+            if (newerHeadTimes.length > 0) {
+              job.superseded = { pr, currentSha, supersededByAt: Math.max(...newerHeadTimes) };
+            }
+            job.latestCreated = latestJobCreated;
+          } else {
+            // Authoritative PR lookup confirms this SHA is HEAD again (e.g. force-push revert A -> B -> A).
+            job.isCurrentHead = true;
+          }
+        }
+        }
+      } else {
+        job.hasPrConflict = true;
+      }
+    }
+    job.latestCreated ??= Math.max(...job.handoffs.map(h => Date.parse(h.createdAt) || 0));
+    job.latestExplicitPrCreated ??= 0;
+    const matchesSaved = !job.hasPrConflict && validSaved
+      && (job.pr != null ? savedEntry.pr === job.pr : (!job.mentionedPrs?.size || (job.mentionedPrs.size === 1 && job.mentionedPrs.has(savedEntry.pr))));
+    if (matchesSaved && openPrHeads?.get(savedEntry.pr) === job.sha) {
+      // Authoritative PR lookup confirms a saved PR reverted back to this SHA even after the original PR-prefixed handoff expired.
+      job.isCurrentHead = true;
+    }
+    const prePool = !pool || job.created <= Date.parse(pool.since);
+    if (prePool && pool) {
+      const newerThanSaved = Number.isFinite(savedEntry?.supersededByAt) && job.latestExplicitPrCreated >= savedEntry.supersededByAt;
+      if (!job.superseded && (job.isCurrentHead || newerThanSaved) && matchesSaved) {
+        superseded.push({ jobId: jid, ids: job.handoffs.map(h => h.id), sha: job.sha, state: 'clear-superseded' });
+        handoffs.push(job.handoffs[0]);
+        continue;
+      }
+      const saved = !job.isCurrentHead && !newerThanSaved && matchesSaved ? savedEntry : null;
+      const effective = job.superseded ?? saved ?? null;
+      if (effective) {
+        superseded.push({ jobId: jid, ids: job.handoffs.map(h => h.id), sha: job.sha, ...effective, state: 'superseded' });
+        continue;
+      }
+    }
+    if (prePool) handoffs.push(job.handoffs[0]);
     else requests.push(job);
   }
-  return { ...board, handoffs, resolved, selfReviews, requests: requests.sort((a, b) => a.created - b.created) };
+  return { ...board, handoffs, resolved, selfReviews, superseded, requests: requests.sort((a, b) => a.created - b.created) };
 }
 
 export function deliveryKey(item) {
@@ -218,7 +361,7 @@ export function scheduleReviews(args) {
   }
 }
 
-function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, tasks, session = reviewSession, waitingFor }) {
+function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, tasks, session = reviewSession, waitingFor, reviewOnly = false, primaryReachable = true, confirmedLimitIds = null }) {
   const home = join(dir, 'wake', 'reviews');
   const file = join(home, target.name + '.json');
   const state = loadJobs(file);
@@ -229,23 +372,111 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
   const dispatched = new Set(Object.values(previous.items ?? {}).filter(i => i.state !== 'failed').map(deliveryKey));
   const jobs = [];
   const jobId = job => createHash('sha256').update(job.id).digest('hex');
-  const requested = new Set(board.requests.map(jobId));
+  const liveSupersededIds = new Set((board.superseded ?? []).filter(s => s.state !== 'clear-superseded' && s.jobId).map(s => s.jobId));
+  const allSupersededIds = new Set((board.superseded ?? []).map(s => s.jobId).filter(Boolean));
+  const requested = new Set([...board.requests.map(jobId), ...allSupersededIds]);
   let running = 0;
   let changed = false;
+  const cutoff = now - options.maxAgeHours * 3600000;
   for (const [id, item] of Object.entries(state.items)) {
     if (item.state === 'running') {
       if (dry || tasks.has(file + ':' + id)) running++;
       else { item.state = 'unknown'; changed = true; }
-    } else if (!requested.has(id) && item.at < now - options.maxAgeHours * 3600000) {
+    } else if (!requested.has(id) && item.at < cutoff) {
       delete state.items[id];
       changed = true;
     }
+  }
+  for (const mapName of ['limitFallbackAt', 'limitFallbackAccepted']) {
+    if (!state[mapName]) continue;
+    for (const [id, at] of Object.entries(state[mapName])) {
+      if (!requested.has(id) && at < cutoff) { delete state[mapName][id]; changed = true; }
+    }
+    if (Object.keys(state[mapName]).length === 0) delete state[mapName];
+  }
+  if (state.superseded) {
+    for (const [id, info] of Object.entries(state.superseded)) {
+      const seenAt = Number.isFinite(info?.at) ? info.at : 0;
+      if (!requested.has(id) && !liveSupersededIds.has(id) && seenAt < cutoff) {
+        delete state.superseded[id];
+        changed = true;
+      }
+    }
+    if (Object.keys(state.superseded).length === 0) delete state.superseded;
+  }
+  const maxPerDay = target.reviewPool.maxPerDay ?? options.maxPerDay;
+  const pushFallback = (job, at, row) => {
+    // Receipt identity includes the original creation time. Activity-based
+    // delivery instead becomes actionable when the session hands work back.
+    const receipts = target.via === 'codex' && !target.architect && !waitingFor;
+    const fallback = receipts ? job.handoffs[0]
+      : job.handoffs.findLast(h => !waitingFor || waitingFor.includes(h.toAgent));
+    if (fallback) board.handoffs.push(receipts ? fallback : {
+      ...fallback, createdAt: new Date(Math.max(at, Date.parse(fallback.createdAt))).toISOString(),
+    });
+    row.fallback = 'primary';
+  };
+  const limitShas = [];
+  const supersededJobs = [];
+  for (const s of board.superseded ?? []) {
+    if (s.state === 'clear-superseded') {
+      if (!dry && s.jobId && state.superseded?.[s.jobId]) {
+        delete state.superseded[s.jobId];
+        if (Object.keys(state.superseded).length === 0) delete state.superseded;
+        changed = true;
+      }
+      if (s.jobId && state.items[s.jobId]?.state === 'unknown') {
+        const dropIds = new Set(s.ids ?? []);
+        board.handoffs = board.handoffs.filter(h => !dropIds.has(h.id));
+        jobs.push({ ...s, state: 'unknown' });
+      }
+      continue;
+    }
+    const existing = s.jobId ? state.items[s.jobId] : null;
+    jobs.push(existing?.state === 'unknown' ? { ...s, state: 'unknown' } : s);
+    supersededJobs.push(s);
+  }
+  const persistSuperseded = (id, info) => {
+    if (dry) return;
+    state.superseded ??= {};
+    const prev = state.superseded[id];
+    const nextByAt = Number.isFinite(info.supersededByAt) ? info.supersededByAt : now;
+    if (!prev || prev.pr !== info.pr || prev.currentSha !== info.currentSha || !Number.isFinite(prev.at) || prev.supersededByAt !== nextByAt) {
+      mkdirSync(home, { recursive: true });
+      state.superseded[id] = { pr: info.pr, currentSha: info.currentSha, at: now, supersededByAt: nextByAt };
+      changed = true;
+    }
+  };
+  for (const s of supersededJobs) {
+    if (s.jobId) persistSuperseded(s.jobId, s);
   }
   for (const job of board.requests) {
     const id = jobId(job);
     const entry = state.items[id];
     const row = { ids: job.handoffs.map(h => h.id), sha: job.sha };
     jobs.push(row);
+    const savedSuperseded = state.superseded?.[id];
+    const validSaved = Number.isInteger(savedSuperseded?.pr) && savedSuperseded.pr > 0
+      && typeof savedSuperseded?.currentSha === 'string' && fullSha.test(savedSuperseded.currentSha);
+    const matchesSavedPr = !job.hasPrConflict && validSaved
+      && (job.pr != null ? savedSuperseded.pr === job.pr : (!job.mentionedPrs?.size || (job.mentionedPrs.size === 1 && job.mentionedPrs.has(savedSuperseded.pr))));
+    const newerThanSaved = Number.isFinite(savedSuperseded?.supersededByAt) && (job.latestExplicitPrCreated ?? 0) >= savedSuperseded.supersededByAt;
+    let knownSuperseded = job.superseded ?? (matchesSavedPr && !newerThanSaved ? savedSuperseded : null);
+    if (job.superseded) {
+      // Newly established supersession takes precedence over clearing a saved record (e.g. A -> B -> A -> C).
+      // Persist supersession independently of existing ledger entries so failed/needs-review/diff-unavailable
+      // entries never resume primary fallback after PR close or transient listPrs failure.
+      persistSuperseded(id, job.superseded);
+    } else if ((job.isCurrentHead || newerThanSaved) && matchesSavedPr) {
+      // Clear stale supersession when an authoritative PR lookup shows this SHA is HEAD again
+      // or a fresh explicit re-review request arrives after the superseding request.
+      if (!dry) {
+        delete state.superseded[id];
+        if (Object.keys(state.superseded).length === 0) delete state.superseded;
+        changed = true;
+      }
+      knownSuperseded = null;
+    }
     // Never re-run an already accepted or ambiguous parent-thread delivery.
     if (job.handoffs.some(h => dispatched.has(handoffKey(h)))) {
       row.state = 'primary';
@@ -263,23 +494,56 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     }
     if (entry) {
       row.state = entry.state;
+      if (knownSuperseded) {
+        // Preserve ledger evidence and interrupted-job warnings, but never deliver a stale SHA to the primary.
+        row.currentSha = knownSuperseded.currentSha;
+        continue;
+      }
       // When a session cannot produce a verdict, hand it back to the
-      // ordinary route on the next pass. Never replay a crashed session.
+      // ordinary route using the stable recorded timestamp so activity delivery won't re-wake every pass.
       if (['failed', 'needs-review', 'diff-unavailable'].includes(entry.state)) {
-        // Receipt identity includes the original creation time. Activity-based
-        // delivery instead becomes actionable when the session hands work back.
-        const receipts = target.via === 'codex' && !target.architect && !waitingFor;
-        const fallback = receipts ? job.handoffs[0]
-          : job.handoffs.findLast(h => !waitingFor || waitingFor.includes(h.toAgent));
-        if (fallback) board.handoffs.push(receipts ? fallback : {
-          ...fallback, createdAt: new Date(Math.max(entry.at, Date.parse(fallback.createdAt))).toISOString(),
-        });
-        row.fallback = 'primary';
+        if (!reviewOnly) pushFallback(job, entry.at, row);
+      }
+      continue;
+    }
+    if (knownSuperseded) {
+      Object.assign(row, knownSuperseded, { state: 'superseded' });
+      continue;
+    }
+    if (state.limitFallbackAccepted?.[id] || confirmedLimitIds?.has(id)) {
+      row.state = 'primary';
+      // Keep the fallback visible to decide() until consumed or reviewed (retries are bounded by decide()'s maxTries),
+      // while blocking any pool re-run after rollover or cap raise. Check before maxParallel so a full pool never hides it.
+      // Prefer the original cap-fallback timestamp so delayed acceptance never shifts createdAt forward.
+      if (!reviewOnly) pushFallback(job, state.limitFallbackAt?.[id] ?? state.limitFallbackAccepted?.[id] ?? now, row);
+      continue;
+    }
+    if (state.sent >= maxPerDay) {
+      row.state = 'limit';
+      limitShas.push(job.sha.slice(0, 8));
+      // Keep jobStates rollback-safe (no new terminal 'limit' item in state.items).
+      // Under --review-only or an unreachable primary, do not push a fallback; the job stays
+      // eligible in the pool after day rollover or a cap increase. Otherwise push with a stable
+      // fallback timestamp while capped; coop-wake records limitFallbackAccepted ONLY after
+      // send() succeeds so a failed send recovers on day rollover or cap raise.
+      if (!reviewOnly && primaryReachable) {
+        const stableAt = state.limitFallbackAt?.[id] ?? now;
+        if (!dry && !state.limitFallbackAt?.[id]) {
+          mkdirSync(home, { recursive: true });
+          state.limitFallbackAt ??= {};
+          state.limitFallbackAt[id] = stableAt;
+          changed = true;
+        }
+        pushFallback(job, stableAt, row);
+        row.limitFallbackId = id;
       }
       continue;
     }
     if (running >= target.reviewPool.maxParallel) { row.state = 'waiting'; continue; }
-    if (state.sent >= options.maxPerDay) { row.state = 'limit'; continue; }
+    if (state.limitFallbackAt?.[id] && !dry) {
+      delete state.limitFallbackAt[id];
+      changed = true;
+    }
     running++;
     state.sent++;
     if (dry) { row.state = 'ready'; continue; }
@@ -302,6 +566,19 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
       .finally(() => tasks.delete(file + ':' + id));
     tasks.set(file + ':' + id, task);
   }
+  if (limitShas.length) board.reviewLimit = { sent: state.sent, maxPerDay, shas: limitShas };
   if (changed && !dry) save(file, state);
   return jobs;
+}
+
+/** Record durable primary acceptance for cap-limited fallback jobs without adding non-legacy entries to state.items. */
+export function recordLimitFallbackAccepted(dir, targetName, ids, at = Date.now()) {
+  if (!ids?.length) return;
+  const home = join(dir, 'wake', 'reviews');
+  const file = join(home, targetName + '.json');
+  const state = loadJobs(file);
+  mkdirSync(home, { recursive: true });
+  state.limitFallbackAccepted ??= {};
+  for (const id of ids) state.limitFallbackAccepted[id] = at;
+  save(file, state);
 }
