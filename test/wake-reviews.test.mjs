@@ -1369,6 +1369,41 @@ test('bare remote base (origin) refreshes origin/HEAD, fails closed offline, and
   assert.ok(Object.values(ledger.items).some(e => e.reason === 'base-fetch-failed'));
 });
 
+test('slash remote shorthand cannot use a cached HEAD after remote removal', async t => {
+  const { dir, configure, request, step, sent } = fixture(t);
+  const { cwd, commits: [commitSha], git } = repository(dir, 1);
+  git('update-ref', 'refs/remotes/team/fork/main', 'main');
+  git('symbolic-ref', 'refs/remotes/team/fork/HEAD', 'refs/remotes/team/fork/main');
+  assert.equal(git('rev-parse', 'team/fork'), git('rev-parse', 'main'));
+  configure([{ ...route, reviewPool: { ...pool, base: 'team/fork' } }]);
+  request('cached-only', { commitSha });
+  let launches = 0;
+  const [row] = await step({ session: async () => { launches++; } }, { cwd });
+  assert.equal(launches, 0);
+  assert.equal(row.reviews[0].state, 'diff-unavailable');
+  assert.ok(Number.isFinite(row.reviews[0].retryAt));
+  assert.equal(sent.length, 0);
+  const ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/audit.json'), 'utf8'));
+  assert.equal(ledger.sent, 0);
+  assert.equal(Object.values(ledger.items)[0].reason, 'base-fetch-failed');
+});
+
+for (const kind of ['branch', 'tag']) {
+  test('slash local ' + kind + ' with a remote prefix stays local when no tracking branch exists', async t => {
+    const { dir, configure, request, step } = fixture(t);
+    const { cwd, commits: [commitSha], git } = repository(dir, 1);
+    git('remote', 'add', 'upstream', join(dir, 'offline.git'));
+    git(kind, 'upstream/stable', 'main');
+    configure([{ ...route, reviewPool: { ...pool, base: 'upstream/stable' } }]);
+    request('local-prefixed', { commitSha });
+    const [row] = await step({ session: async (_, __, prompt) => {
+      assert.match(prompt, /example\.js/);
+      return { sha: commitSha, verdict: 'approve', summary: 'local base' };
+    } }, { cwd });
+    assert.equal(row.reviews[0].state, 'reviewed');
+  });
+}
+
 test('remote name containing / (team/fork/main) resolves via longest remote prefix', async t => {
   const { dir, configure, request, step } = fixture(t);
   const { worker, author, origin, runGit } = remoteFixture(dir);

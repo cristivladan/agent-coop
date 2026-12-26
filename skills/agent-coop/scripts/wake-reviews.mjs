@@ -40,13 +40,16 @@ async function resolveBaseRef(cwd, base, env) {
   const normalized = base.startsWith('refs/remotes/') ? base.slice('refs/remotes/'.length)
     : base.startsWith('remotes/') ? base.slice('remotes/'.length) : base;
   const { ok, remotes } = await listRemotes(cwd, env);
-  if (!ok && explicitRemote) return { invalid: true };
+  const tracking = `refs/remotes/${normalized}`;
+  // An existing tracking branch must be refreshed even if a local branch
+  // shadows it. A remote prefix alone does not turn a local branch or tag
+  // (e.g. upstream/stable) into a remote base.
+  const tracked = !explicitRemote && await refExists(cwd, tracking + '^{commit}', env);
+  if (!explicitRemote && !tracked && (await refExists(cwd, `refs/heads/${base}^{commit}`, env)
+      || await refExists(cwd, `refs/tags/${base}^{commit}`, env))) return null;
   // Longest configured remote prefix supports remote names containing '/' (e.g. team/fork/main).
   for (const remote of remotes) {
     if (normalized === remote) {
-      if (!explicitRemote && (await refExists(cwd, `refs/heads/${base}^{commit}`, env) || await refExists(cwd, `refs/tags/${base}^{commit}`, env))) {
-        return null;
-      }
       if (hasUnsafeRefChars(remote) || /[\s:]/.test(remote)) return { invalid: true };
       return { remote, branch: 'HEAD', explicitRemote };
     }
@@ -58,27 +61,10 @@ async function resolveBaseRef(cwd, base, env) {
       return { remote, branch, explicitRemote };
     }
   }
-  const slash = normalized.indexOf('/');
-  if (slash <= 0 || slash === normalized.length - 1) {
-    if (explicitRemote) return { invalid: true };
-    // Preserve local branch/tag precedence, but fail closed if a cached refs/remotes/<name>/HEAD
-    // survives without a verifiable remote configuration (or when `git remote` failed).
-    if (!hasUnsafeRefChars(normalized) && !/[\s:]/.test(normalized)
-        && !(await refExists(cwd, `refs/heads/${base}^{commit}`, env) || await refExists(cwd, `refs/tags/${base}^{commit}`, env))
-        && await refExists(cwd, `refs/remotes/${normalized}/HEAD^{commit}`, env)) {
-      return { remote: normalized, branch: 'HEAD', explicitRemote: false };
-    }
-    return null;
-  }
-  const remote = normalized.slice(0, slash);
-  const branch = normalized.slice(slash + 1);
-  if (remote === 'refs' || hasUnsafeRefChars(remote) || /[\s:]/.test(remote) || hasUnsafeRefChars(branch)) {
-    return explicitRemote ? { invalid: true } : null;
-  }
-  // If a remote config was removed or `git remote` failed while a cached tracking ref survives, fail closed.
-  if (explicitRemote || !ok || await refExists(cwd, `refs/remotes/${normalized}^{commit}`, env)) {
-    return { remote, branch, explicitRemote };
-  }
+  // Git can resolve a removed remote by either its cached ref or its
+  // cached HEAD. Neither is a verified base, even for names like team/fork.
+  if (explicitRemote || tracked || (!ok && normalized.includes('/'))
+      || await refExists(cwd, tracking + '/HEAD^{commit}', env)) return { invalid: true };
   return null;
 }
 
@@ -128,10 +114,9 @@ async function resolveRemoteTargetBranch(cwd, baseRef, env) {
 async function hasRemote(cwd, remote, env) {
   try {
     await run('git', ['remote', 'get-url', '--', remote], { cwd, env, windowsHide: true, timeout: 10000 });
-    return { ok: true, missing: false };
-  } catch (error) {
-    const msg = String(error?.stderr ?? error?.message ?? '');
-    return { ok: false, missing: /no such remote/i.test(msg) };
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -160,8 +145,7 @@ async function syncRemoteForReview(cwd, baseRef, sha, { needHead }) {
   return serializeFetch(cwd, async () => {
     const env = GIT_ENV();
     const fetchOpts = { cwd, env, windowsHide: true, timeout: 30000, maxBuffer: 64 * 1024 };
-    const probe = await hasRemote(cwd, baseRef.remote, env);
-    if (!probe.ok) {
+    if (!await hasRemote(cwd, baseRef.remote, env)) {
       // Fail closed whenever a remote-tracking base cannot be verified (missing config, timeout, or spawn failure).
       return { ok: false, reason: 'base-fetch-failed' };
     }
