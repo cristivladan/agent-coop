@@ -1259,3 +1259,48 @@ test('qualified local refs (refs/heads, refs/tags) and slash local branches stay
     assert.equal(res.reviews.find(r => r.ids.includes(id)).state, 'reviewed', base);
   }
 });
+
+test('remote branch containing + refreshes properly and fails closed when unreachable', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { worker, author, runGit } = remoteFixture(dir);
+  // Seed branch 'release+hotfix' on origin and cache a stale tracking ref on worker.
+  runGit(author, 'switch', '-qc', 'release+hotfix', 'main');
+  runGit(author, 'push', '-q', 'origin', 'release+hotfix');
+  runGit(worker, 'fetch', '-q', 'origin', '+refs/heads/release+hotfix:refs/remotes/origin/release+hotfix');
+  // Advance release+hotfix on origin and branch the feature from the newer tip.
+  writeFileSync(join(author, 'upstream-plus.js'), 'export const upstreamPlus = true;\n');
+  runGit(author, 'add', 'upstream-plus.js');
+  runGit(author, 'commit', '-qm', 'upstream plus advance');
+  runGit(author, 'push', '-q', 'origin', 'release+hotfix');
+  runGit(author, 'switch', '-qc', 'feat-plus', 'release+hotfix');
+  writeFileSync(join(author, 'feature-plus.js'), 'export const featurePlus = true;\n');
+  runGit(author, 'add', 'feature-plus.js');
+  runGit(author, 'commit', '-qm', 'feature plus commit');
+  runGit(author, 'push', '-q', 'origin', 'feat-plus');
+  const commitSha = runGit(author, 'rev-parse', 'HEAD');
+  // Make the feature commit locally available while refs/remotes/origin/release+hotfix stays stale.
+  runGit(worker, 'fetch', '--no-tags', '--no-write-fetch-head', 'origin', commitSha);
+
+  configure([{ ...route, reviewPool: { maxParallel: 2, base: 'refs/remotes/origin/release+hotfix' } }], { maxPerDay: 2 });
+  request('plus-base-ok', { commitSha });
+  const [okRow] = await step({
+    session: async (_, __, prompt) => {
+      assert.match(prompt, /feature-plus\.js/);
+      assert.doesNotMatch(prompt, /upstream-plus\.js/);
+      return { sha: commitSha, verdict: 'approve', summary: 'refreshed release+hotfix' };
+    },
+  }, { cwd: worker });
+  assert.equal(okRow.reviews[0].state, 'reviewed');
+
+  // Unreachable remote with explicit + ref must fail closed instead of using cached tracking ref.
+  runGit(worker, 'remote', 'set-url', 'origin', join(dir, 'missing-plus-remote.git'));
+  request('plus-base-offline', { commitSha, fromAgent: 'bob' });
+  let launches = 0;
+  const [offRes] = await step({ session: async () => { launches++; } }, { cwd: worker });
+  const offRow = offRes.reviews.find(r => r.ids.includes('plus-base-offline'));
+  assert.equal(offRow.state, 'diff-unavailable');
+  assert.equal(offRow.fallback, undefined);
+  assert.equal(launches, 0);
+  const ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/audit.json'), 'utf8'));
+  assert.ok(Object.values(ledger.items).some(e => e.reason === 'base-fetch-failed'));
+});

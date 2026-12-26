@@ -22,17 +22,32 @@ const fetchQueues = new Map();
 
 const GIT_ENV = () => ({ ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', LC_ALL: 'C', LANGUAGE: 'C' });
 
+const hasUnsafeRefChars = s => !s || s.startsWith('-') || s.includes('\0') || s.includes('..');
+
 function remoteRefForBase(base) {
   if (typeof base !== 'string' || !base) return null;
   if (base.startsWith('refs/heads/') || base.startsWith('refs/tags/')) return null;
+  const explicitRemote = base.startsWith('refs/remotes/') || base.startsWith('remotes/');
   const normalized = base.startsWith('refs/remotes/') ? base.slice('refs/remotes/'.length)
     : base.startsWith('remotes/') ? base.slice('remotes/'.length) : base;
   const slash = normalized.indexOf('/');
-  if (slash <= 0 || slash === normalized.length - 1) return null;
+  if (slash <= 0 || slash === normalized.length - 1) return explicitRemote ? { invalid: true } : null;
   const remote = normalized.slice(0, slash);
   const branch = normalized.slice(slash + 1);
-  if (remote === 'refs' || !/^[\w][\w.-]*$/.test(remote) || !/^[\w][\w./-]*$/.test(branch) || branch.includes('..')) return null;
-  return { remote, branch };
+  if (remote === 'refs' || hasUnsafeRefChars(remote) || /[\s:]/.test(remote) || hasUnsafeRefChars(branch)) {
+    return explicitRemote ? { invalid: true } : null;
+  }
+  return { remote, branch, explicitRemote };
+}
+
+async function isValidBranchName(cwd, branch, env) {
+  if (hasUnsafeRefChars(branch) || branch === 'HEAD') return false;
+  try {
+    await run('git', ['check-ref-format', `refs/heads/${branch}`], { cwd, env, windowsHide: true, timeout: 10000 });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function serializeFetch(cwd, task) {
@@ -62,13 +77,15 @@ async function resolveLocalRef(cwd, base, env) {
 }
 
 async function resolveRemoteTargetBranch(cwd, baseRef, env) {
-  if (baseRef.branch !== 'HEAD') return baseRef.branch;
+  if (baseRef.branch !== 'HEAD') {
+    return await isValidBranchName(cwd, baseRef.branch, env) ? baseRef.branch : null;
+  }
   try {
     // Query the remote's advertised HEAD directly so a post-clone default-branch change is never missed.
     const { stdout } = await run('git', ['ls-remote', '--symref', '--', baseRef.remote, 'HEAD'], { cwd, env, windowsHide: true, timeout: 10000, maxBuffer: 64 * 1024 });
-    const match = stdout.match(/^ref:\s+refs\/heads\/([^\s]+)\tHEAD$/m);
+    const match = stdout.match(/^ref:\s+refs\/heads\/([^\t\r\n]+)\tHEAD$/m);
     const branch = match?.[1] ?? '';
-    return /^[\w][\w./-]*$/.test(branch) && !branch.includes('..') && branch !== 'HEAD' ? branch : null;
+    return await isValidBranchName(cwd, branch, env) ? branch : null;
   } catch {
     return null;
   }
@@ -127,9 +144,20 @@ async function syncRemoteForReview(cwd, baseRef, sha, { needHead }) {
       try {
         await run('git', ['fetch', '--no-tags', '--no-write-fetch-head', '--quiet', baseRef.remote, sha], fetchOpts);
       } catch (error) {
-        if (isUnadvertisedShaError(error)) {
+        const noWriteUnsupported = isUnsupportedFetchOption(error);
+        let retryErr = error;
+        if (noWriteUnsupported) {
+          // On Git < 2.29 (no --no-write-fetch-head), retry the exact SHA fetch before any broad fetch.
+          try {
+            await run('git', ['fetch', '--no-tags', '--quiet', baseRef.remote, sha], fetchOpts);
+            retryErr = null;
+          } catch (fallbackErr) {
+            retryErr = fallbackErr;
+          }
+        }
+        if (retryErr && isUnadvertisedShaError(retryErr)) {
           // Keep --no-write-fetch-head when supported so FETCH_HEAD in the user's checkout is untouched.
-          const args = isUnsupportedFetchOption(error)
+          const args = noWriteUnsupported
             ? ['fetch', '--no-tags', '--quiet', baseRef.remote]
             : ['fetch', '--no-tags', '--no-write-fetch-head', '--quiet', baseRef.remote];
           try {
@@ -235,11 +263,14 @@ async function reviewPrompt(cwd, base, job) {
   let diffBase = base;
   let head = await refExists(cwd, job.sha + '^{commit}', env);
   if (baseRef) {
+    if (baseRef.invalid) {
+      throw Object.assign(new Error('invalid remote ref'), { diffReason: 'base-fetch-failed' });
+    }
     // Only treat a base containing '/' as genuinely local when there is neither a configured remote
     // nor a cached remote-tracking ref matching it (so a local branch/tag named origin/main never wins).
     const probe = await hasRemote(cwd, baseRef.remote, env);
     const hasRemoteRef = Boolean(await refExists(cwd, `refs/remotes/${baseRef.remote}/${baseRef.branch}^{commit}`, env));
-    const localOnly = !base.startsWith('refs/remotes/') && !base.startsWith('remotes/') && probe.missing && !hasRemoteRef;
+    const localOnly = !baseRef.explicitRemote && probe.missing && !hasRemoteRef;
     const localRef = localOnly ? await resolveLocalRef(cwd, base, env) : null;
     if (localRef) {
       diffBase = localRef;
