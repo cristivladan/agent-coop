@@ -215,20 +215,15 @@ async function openPrs(config) {
   return JSON.parse(stdout).filter((p) => !(config.skipPrs ?? []).includes(p.number));
 }
 
-function resolveMigrationCutoffs(memory, board, agents) {
-  if (memory?.migratedByAlias && typeof memory.migratedByAlias === 'object') {
-    return { migrated: false, cutoffs: memory.migratedByAlias, base: Number.isFinite(memory.migratedAt) ? memory.migratedAt : 0 };
-  }
-  if (Number.isFinite(memory?.migratedAt)) {
-    return { migrated: false, cutoffs: null, base: memory.migratedAt };
+function resolveMigrationCutoff(memory) {
+  if (Number.isFinite(memory?.migratedAt) && memory.migratedAt > 0) {
+    return { migrated: false, cutoff: memory.migratedAt };
   }
   if (!isLegacyDeliveryMemory(memory)) {
-    return { migrated: false, cutoffs: null, base: 0 };
+    return { migrated: false, cutoff: 0 };
   }
-  const base = Number.isFinite(memory.at) && memory.at > 0 ? memory.at : 0;
-  const cutoffs = {};
-  for (const a of agents) cutoffs[a] = Math.max(base, lastActive(board, [a]));
-  return { migrated: true, cutoffs, base };
+  const cutoff = Number.isFinite(memory.at) && memory.at > 0 ? memory.at : 0;
+  return { migrated: true, cutoff };
 }
 
 function splitForDelivery(dir, board, target, now, options, openPrHeads, repo) {
@@ -250,7 +245,7 @@ function splitForDelivery(dir, board, target, now, options, openPrHeads, repo) {
   }
   const memory = readJson(join(dir, 'wake', target.name + '.json'), {});
   const items = memory.items ?? {};
-  const migration = resolveMigrationCutoffs(memory, board, target.agents);
+  const migration = resolveMigrationCutoff(memory);
   const acks = new Map(board.handoffs.filter(h => h.mode === 'ack').map(h => [h.id, h]));
   const confirmedDispatch = h => {
     const id = 'wake-ack-' + hash([sessionId, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent]);
@@ -259,9 +254,8 @@ function splitForDelivery(dir, board, target, now, options, openPrHeads, repo) {
     const sentAt = items[id]?.at ?? created;
     if (items[id]?.state === 'confirmed' || (reply?.fromAgent === h.toAgent && reply.toAgent === h.fromAgent
         && Date.parse(reply.createdAt) >= sentAt)) return sentAt;
-    const legacyCutoff = migration.cutoffs?.[h.toAgent] ?? migration.base;
-    if (legacyCutoff > 0 && (!target.reviewPool || created <= Date.parse(target.reviewPool.since)) && created <= legacyCutoff) {
-      return legacyCutoff;
+    if (migration.cutoff > 0 && (!target.reviewPool || created <= Date.parse(target.reviewPool.since)) && created <= migration.cutoff) {
+      return migration.cutoff;
     }
   };
   return splitReviews(board, target, now, options, { confirmedDispatch, openPrHeads, persistedSuperseded, repo });
@@ -273,11 +267,10 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
   const sessionId = receiptSessionId(target);
   const day = new Date(now).toISOString().slice(0, 10);
   const memory = readJson(path, {});
-  const migration = resolveMigrationCutoffs(memory, board, target.agents);
+  const migration = resolveMigrationCutoff(memory);
   let dirty = false;
   if (migration.migrated) {
-    memory.migratedAt = migration.base;
-    memory.migratedByAlias = migration.cutoffs;
+    memory.migratedAt = migration.cutoff;
     delete memory.work;
     delete memory.tries;
     delete memory.at;
@@ -316,10 +309,10 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
   for (const m of all) {
     const ack = 'wake-ack-' + hash([sessionId, m.kind, m.id, m.createdAt, m.from, m.to]);
     const entry = items[ack];
-    // Preserve legacy cutover: handoffs already delivered or consumed before receipt migration are not replayed.
-    const aliasCutoff = migration.cutoffs?.[m.to] ?? migration.base;
+    // Preserve legacy cutover: handoffs already delivered at or before memory.at are not replayed,
+    // while any handoff arriving after memory.at stays deliverable even if an unrelated reply occurred.
     const itemAt = Math.max(Date.parse(m.createdAt), Number.isFinite(m.fallbackAt) ? m.fallbackAt : 0);
-    if (!entry && aliasCutoff > 0 && itemAt <= aliasCutoff) continue;
+    if (!entry && migration.cutoff > 0 && itemAt <= migration.cutoff) continue;
     // The local worker state can disappear while the board still has the receipt.
     if (!entry && acks.has(ack) && confirm(ack, {
       id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt),
