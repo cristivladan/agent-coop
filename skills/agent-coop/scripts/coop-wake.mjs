@@ -14,7 +14,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
-import { claimWorker, loadWakeConfig, readJson, wakeHealth } from './wake-state.mjs';
+import { claimWorker, loadWakeConfig, readJson, receiptSessionId, wakeHealth } from './wake-state.mjs';
 import { syncState } from './coop-sync.mjs';
 import { atomicWriteJson as write } from './coop.mjs';
 import { canDeliver, codexActivity, deliver, unreachableReason } from './wake-adapters.mjs';
@@ -215,13 +215,14 @@ async function openPrs(config) {
 }
 
 function splitForDelivery(dir, board, target, now, options, openPrHeads, repo) {
+  const sessionId = receiptSessionId(target);
   let persistedSuperseded;
   if (target.reviewPool) {
     try {
       persistedSuperseded = readJson(join(dir, 'wake', 'reviews', target.name + '.json'), {}).superseded;
     } catch { /* Handled by scheduleReviews. */ }
   }
-  if (target.via !== 'codex' || target.architect) {
+  if (!sessionId) {
     const active = new Map(target.agents.map(a => [a, lastActive(board, [a])]));
     const consumed = h => {
       if (board.awaitingReceipt?.has(h)) return false;
@@ -233,7 +234,7 @@ function splitForDelivery(dir, board, target, now, options, openPrHeads, repo) {
   const items = readJson(join(dir, 'wake', target.name + '.json'), {}).items ?? {};
   const acks = new Map(board.handoffs.filter(h => h.mode === 'ack').map(h => [h.id, h]));
   const confirmedDispatch = h => {
-    const id = 'wake-ack-' + hash([target.thread, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent]);
+    const id = 'wake-ack-' + hash([sessionId, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent]);
     const reply = acks.get(id);
     const sentAt = items[id]?.at ?? Date.parse(h.createdAt);
     if (items[id]?.state === 'confirmed' || (reply?.fromAgent === h.toAgent && reply.toAgent === h.fromAgent
@@ -242,9 +243,10 @@ function splitForDelivery(dir, board, target, now, options, openPrHeads, repo) {
   return splitReviews(board, target, now, options, { confirmedDispatch, openPrHeads, persistedSuperseded, repo });
 }
 
-// A queue acceptance is durable. Never enqueue it again to recover a missing receipt.
+// A queue/message acceptance is durable. Never re-deliver it to recover a missing receipt.
 // Only a matching ack from the addressed alias to the original sender confirms an item.
-async function codexPass({ dir, path, target, board, options, now, config, dry, send }) {
+async function receiptPass({ dir, path, target, board, options, now, config, dry, send }) {
+  const sessionId = receiptSessionId(target);
   const day = new Date(now).toISOString().slice(0, 10);
   const memory = readJson(path, {});
   const items = memory.items ??= {};
@@ -279,7 +281,7 @@ async function codexPass({ dir, path, target, board, options, now, config, dry, 
   const all = pending(board, target.agents, now, { ...options, receipts: true, directOnly: target.directOnly, since: Date.parse(target.since) || 0 });
   const due = [];
   for (const m of all) {
-    const ack = 'wake-ack-' + hash([target.thread, m.kind, m.id, m.createdAt, m.from, m.to]);
+    const ack = 'wake-ack-' + hash([sessionId, m.kind, m.id, m.createdAt, m.from, m.to]);
     const entry = items[ack];
     // The local worker state can disappear while the board still has the receipt.
     if (!entry && acks.has(ack) && confirm(ack, {
@@ -294,11 +296,12 @@ async function codexPass({ dir, path, target, board, options, now, config, dry, 
   const idle = { action: open[0]?.state ?? 'none', mail: open.map(i => i.id), prs: [] };
   if (!due.length) return idle;
   const result = { mail: due.map(m => m.id), prs: [] };
-  const last = Math.max(lastActive(board, target.agents), codexActivity(target.thread));
+  const last = Math.max(lastActive(board, target.agents), target.via === 'codex' ? codexActivity(target.thread) : 0);
   if (board.locks.some(l => target.agents.includes(l.agent)) || now - last < options.quietSec * 1000) {
     return { ...result, action: 'busy' };
   }
   if (memory.sent >= options.maxPerDay) return { ...result, action: 'limit' };
+  if (!canDeliver(target)) return { ...result, action: 'unreachable', why: unreachableReason(target) };
   if (dry) return { ...result, action: 'send' };
   const body = message(target, { mail: due, untested: [] });
   const receipts = due.map(m => 'For ' + m.id + ' use --from ' + m.to + ' --to ' + m.from + ' --mode ack --id ' + m.ack);
@@ -316,14 +319,14 @@ async function codexPass({ dir, path, target, board, options, now, config, dry, 
   let action, outcome;
   try {
     outcome = await send(target, notice, config);
-    action = outcome.resume === 'failed' ? 'resume_failed' : outcome.resume === 'resumed' ? 'resumed' : 'queued';
+    action = outcome?.resume === 'failed' ? 'resume_failed' : outcome?.resume === 'resumed' ? 'resumed' : 'queued';
   } catch (e) {
     // An unsuccessful exit can follow a successful enqueue. Retry only known launch failures.
     action = ['ENOENT', 'EACCES', 'EPERM', 'EAGAIN', 'E2BIG', 'ENOEXEC'].includes(e.code) ? 'failed' : 'unknown';
   }
   for (const m of due) {
     const item = items[m.ack];
-    if (outcome?.queued) Object.assign(item, { queued: true, resume: outcome.resume });
+    if (outcome?.queued) Object.assign(item, { queued: true, ...(outcome.resume !== undefined ? { resume: outcome.resume } : {}) });
     item.state = action === 'failed' && item.tries >= options.maxTries ? 'stuck' : action;
   }
   write(path, memory);
@@ -403,7 +406,7 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
     for (const target of targets) {
       const path = join(home, target.name + '.json');
       const now = Date.now();
-      const receipts = target.via === 'codex' && !target.architect;
+      const receipts = Boolean(receiptSessionId(target));
       const memory = receipts ? null : readJson(path, null);
       // Flush any limit-fallback acceptances recovered from memory after a prior review-ledger write failure.
       if (!dry && memory?.pendingLimitAccepted?.length) {
@@ -432,9 +435,9 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
           prs: [],
         };
       } else if (receipts) {
-        const delivery = await codexPass({ dir, path, target, board, options, now, config, dry, send });
+        const delivery = await receiptPass({ dir, path, target, board, options, now, config, dry, send });
         attempted = delivery.attempted;
-        row = { action: delivery.action, mail: delivery.mail, prs: delivery.prs };
+        row = { action: delivery.action, ...(delivery.why ? { why: delivery.why } : {}), mail: delivery.mail, prs: delivery.prs };
       } else {
         const result = decide({ target, board, prs, global: json(join(home, 'global.json'), null), memory, now, options,
           busyAt: target.via === 'codex' ? codexActivity(target.thread) : 0 });

@@ -12,6 +12,14 @@ export function readJson(file, fallback) {
   }
 }
 
+/** Durable session ID for routes using per-ID wake-ack receipts (Codex thread or Antigravity conversation). */
+export function receiptSessionId(target) {
+  if (!target || target.architect) return null;
+  if (target.via === 'codex' && typeof target.thread === 'string' && target.thread.trim()) return target.thread;
+  if (target.via === 'antigravity' && typeof target.conversation === 'string' && target.conversation.trim()) return target.conversation;
+  return null;
+}
+
 export function loadWakeConfig(dir, flags = {}) {
   const config = readJson(join(dir, 'wake.json'));
   if (!Array.isArray(config?.targets) || !config.targets.length) throw new Error('wake.json: no routes configured');
@@ -23,7 +31,8 @@ export function loadWakeConfig(dir, flags = {}) {
         || names.has(t.name.toLowerCase()) || !Array.isArray(t.agents) || !t.agents.length
         || (t.paused !== undefined && typeof t.paused !== 'boolean')
         || (t.since !== undefined && !Number.isFinite(Date.parse(t.since)))
-        || (t.via === 'codex' && (typeof t.thread !== 'string' || !t.thread.trim()))) {
+        || (t.via === 'codex' && (typeof t.thread !== 'string' || !t.thread.trim()))
+        || (t.conversation !== undefined && (typeof t.conversation !== 'string' || !t.conversation.trim()))) {
       throw new Error('wake.json: invalid or duplicate route');
     }
     names.add(t.name.toLowerCase());

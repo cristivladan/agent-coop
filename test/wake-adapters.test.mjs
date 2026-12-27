@@ -83,3 +83,28 @@ test('describeAdapters documents all four agent families', () => {
   const list = describeAdapters();
   assert.deepEqual(list.map((a) => a.via).sort(), ['antigravity', 'claude', 'codex', 'grok']);
 });
+
+test('antigravity adapter prefers target.agentapi, then ANTIGRAVITY_AGENTAPI_EXE, and returns queued status', async () => {
+  const calls = [];
+  const runImpl = async (bin, args) => {
+    calls.push({ bin, args });
+    return { stdout: '', stderr: '' };
+  };
+  const fromEnv = await deliver(
+    { via: 'antigravity', name: 'ag-audit', conversation: 'conv-123', agents: ['antigravity-audit'] },
+    'wake message',
+    {},
+    { env: { ANTIGRAVITY_LS_ADDRESS: 'localhost:49694', ANTIGRAVITY_AGENTAPI_EXE: '/env/language_server.exe' }, runImpl },
+  );
+  assert.deepEqual(fromEnv, { queued: true });
+  assert.equal(calls[0].bin, '/env/language_server.exe');
+  assert.deepEqual(calls[0].args, ['agentapi', 'send-message', '--title=agent-coop wake-up', 'conv-123', 'wake message']);
+
+  await deliver(
+    { via: 'antigravity', name: 'ag-audit', conversation: 'conv-123', agentapi: '/explicit/ls.exe', agents: ['antigravity-audit'] },
+    'wake 2',
+    {},
+    { env: { ANTIGRAVITY_LS_ADDRESS: 'localhost:49694', ANTIGRAVITY_AGENTAPI_EXE: '/env/language_server.exe' }, runImpl },
+  );
+  assert.equal(calls[1].bin, '/explicit/ls.exe');
+});

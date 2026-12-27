@@ -145,8 +145,9 @@ export async function deliver(target, text, config = {}, { env = process.env, fe
   }
 
   if (target.via === 'antigravity') {
-    const api = target.agentapi ?? join(env.LOCALAPPDATA ?? '', 'Programs', 'antigravity', 'resources', 'bin', 'language_server.exe');
-    return run(api, ['agentapi', 'send-message', '--title=agent-coop wake-up', target.conversation, text], options);
+    const api = target.agentapi ?? env.ANTIGRAVITY_AGENTAPI_EXE ?? join(env.LOCALAPPDATA ?? '', 'Programs', 'antigravity', 'resources', 'bin', 'language_server.exe');
+    await runImpl(api, ['agentapi', 'send-message', '--title=agent-coop wake-up', target.conversation, text], options);
+    return { queued: true };
   }
 
   if (target.via === 'claude') {

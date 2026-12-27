@@ -237,3 +237,121 @@ test('an unsuccessful CLI exit after enqueue is ambiguous and must not trigger a
   assert.equal((await step()).action, 'unknown');
   assert.equal(sent.length, 0);
 });
+
+test('antigravity route tracks per-ID receipts so a reply never swallows an earlier incoming handoff', async (t) => {
+  const { dir, configure, cli, handoff, put, sent, step } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const since = new Date(Date.now() - 20_000).toISOString();
+  const agRoute = {
+    name: 'ag-audit',
+    via: 'antigravity',
+    conversation: 'conv-audit-1',
+    agents: ['antigravity-audit'],
+    directOnly: true,
+    since,
+  };
+  configure([agRoute]);
+  // Incoming handoff arrives BEFORE Antigravity posts an outbound reply on another topic.
+  handoff('old-before-since', { fromAgent: 'codex', toAgent: 'antigravity-audit', createdAt: since });
+  handoff('incoming-1', { fromAgent: 'codex', toAgent: 'antigravity-audit', createdAt: new Date(Date.now() - 4000).toISOString() });
+  put('events.jsonl', JSON.stringify({
+    ts: new Date(Date.now() - 1000).toISOString(),
+    type: 'handoff_written',
+    fromAgent: 'antigravity-audit',
+    toAgent: 'codex',
+    id: 'reply-previous',
+  }) + '\n');
+  put('mail.jsonl', [
+    JSON.stringify({ id: 'broadcast-skip', to: 'all', from: 'codex', kind: 'question', text: 'skip broadcast', at: Date.now() - 2000 }),
+    JSON.stringify({ id: 'direct-mail-1', to: 'antigravity-audit', from: 'codex', kind: 'question', text: 'direct ping', at: Date.now() - 2000 }),
+  ].join('\n') + '\n');
+
+  const sendAg = async (_, text) => { sent.push(text); return { queued: true }; };
+  const first = await step(sendAg);
+  assert.equal(first.action, 'queued');
+  assert.deepEqual(first.mail, ['incoming-1', 'direct-mail-1']);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], /--from antigravity-audit --to codex --mode ack --id wake-ack-[a-f0-9]+/);
+  assert.equal(sent[0].match(/If nothing is left to do, write a handoff with `--mode ack`/g), null);
+
+  const ackIds = sent[0].match(/wake-ack-[a-f0-9]+/g);
+  assert.equal(ackIds.length, 2);
+  // Wrong sender must not confirm delivery; queued items must not replay.
+  handoff(ackIds[0], { mode: 'ack', fromAgent: 'other-agent', toAgent: 'codex' });
+  const repeat = await step(sendAg);
+  assert.equal(repeat.action, 'queued');
+  assert.equal(sent.length, 1);
+
+  // Aging past retryMin marks items unconfirmed without re-sending.
+  const memPath = join(dir, 'wake/ag-audit.json');
+  const mem = JSON.parse(readFileSync(memPath, 'utf8'));
+  for (const entry of Object.values(mem.items)) entry.at -= 120_000;
+  writeFileSync(memPath, JSON.stringify(mem));
+  assert.equal((await step(sendAg)).action, 'unconfirmed');
+  assert.equal(sent.length, 1);
+
+  // Matching receipts from antigravity-audit to codex confirm both items and survive local state deletion.
+  for (const ack of ackIds) handoff(ack, { mode: 'ack', fromAgent: 'antigravity-audit', toAgent: 'codex' });
+  assert.equal((await step(sendAg)).action, 'none');
+  assert.match(cli(status, 'report'), /Last receipt .*(incoming-1|direct-mail-1)/i);
+  rmSync(memPath);
+  assert.equal((await step(sendAg)).action, 'none');
+  assert.equal(sent.length, 1);
+});
+
+test('antigravity receipt route stays unreachable without ANTIGRAVITY_LS_ADDRESS and handles launch vs ambiguous failures', async (t) => {
+  const { dir, configure, handoff, step, sent } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  delete process.env.ANTIGRAVITY_LS_ADDRESS;
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  configure([{ name: 'ag-audit', via: 'antigravity', conversation: 'conv-audit-2', agents: ['antigravity-audit'], directOnly: true }]);
+  handoff('pending-msg', { fromAgent: 'codex', toAgent: 'antigravity-audit' });
+
+  const unreach = await step(async (_, text) => { sent.push(text); return { queued: true }; });
+  assert.equal(unreach.action, 'unreachable');
+  assert.match(unreach.why, /ANTIGRAVITY_LS_ADDRESS/);
+  assert.equal(sent.length, 0);
+  const memPath = join(dir, 'wake/ag-audit.json');
+  assert.equal(existsSync(memPath), false, 'unreachable must not persist sending/unknown state or consume quota');
+
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  let tries = 0;
+  const enoent = async () => { tries++; throw Object.assign(new Error('missing language_server'), { code: 'ENOENT' }); };
+  assert.equal((await step(enoent)).action, 'failed');
+  assert.equal(tries, 1);
+  const mem = JSON.parse(readFileSync(memPath, 'utf8'));
+  for (const entry of Object.values(mem.items)) entry.at -= 120_000;
+  writeFileSync(memPath, JSON.stringify(mem));
+  assert.equal((await step(enoent)).action, 'stuck');
+  assert.equal(tries, 2);
+
+  // Ambiguous failure (exit code 1) must not replay.
+  handoff('ambiguous-msg', { fromAgent: 'codex', toAgent: 'antigravity-audit' });
+  let ambigCalls = 0;
+  const ambig = async () => { ambigCalls++; throw Object.assign(new Error('rpc failed'), { code: 1 }); };
+  assert.equal((await step(ambig)).action, 'unknown');
+  const mem2 = JSON.parse(readFileSync(memPath, 'utf8'));
+  for (const entry of Object.values(mem2.items)) entry.at -= 120_000;
+  writeFileSync(memPath, JSON.stringify(mem2));
+  await step(ambig);
+  assert.equal(ambigCalls, 1);
+});
+
+test('wake.json validates antigravity conversation IDs when provided while allowing review-only omission', (t) => {
+  const { configure, cli } = fixture(t);
+  for (const bad of [{ name: 'ag', via: 'antigravity', conversation: '   ', agents: ['ag'] },
+    { name: 'ag', via: 'antigravity', conversation: 42, agents: ['ag'] }]) {
+    configure([bad]);
+    assert.throws(() => cli(script, 'status'), /wake\.json/);
+  }
+  configure([{ name: 'ag', via: 'antigravity', agents: ['ag'] }]);
+  assert.match(cli(script, 'status'), /"target": "ag"/);
+});

@@ -2361,3 +2361,61 @@ test('remote name containing / (team/fork/main) resolves via longest remote pref
   }, { cwd: worker });
   assert.equal(row.reviews[0].state, 'reviewed');
 });
+
+test('antigravity route with conversation uses receipt-tracked fallback and never re-launches a dispatched review', async t => {
+  const { dir, configure, put, request, step, sent } = fixture(t);
+  const { cwd, commits: [commitSha] } = repository(dir, 1);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const agPoolRoute = {
+    name: 'ag-pool',
+    via: 'antigravity',
+    conversation: 'conv-pool-1',
+    agents: ['antigravity'],
+    reviewPool: { ...pool, maxParallel: 1 },
+  };
+  configure([agPoolRoute]);
+  const createdAt = new Date(Date.now() - 5000).toISOString();
+  request('pr99-ag-rev', { fromAgent: 'codex', toAgent: 'antigravity', commitSha, createdAt });
+  // Even if antigravity acted after the request, receipt-tracked delivery must not swallow the fallback.
+  put('events.jsonl', JSON.stringify({ ts: new Date(Date.now() - 1000).toISOString(), type: 'handoff_written', fromAgent: 'antigravity', toAgent: 'codex', id: 'other' }) + '\n');
+
+  let launches = 0;
+  const send = async (_, text) => { sent.push(text); return { queued: true }; };
+  const [first] = await step({
+    send,
+    session: async () => { launches++; throw new Error('pool failed'); },
+  }, { cwd });
+  assert.equal(launches, 1);
+  assert.equal(first.reviews[0].state, 'failed');
+
+  // Next pass falls back to primary via receipt tracking (wake-ack-*), not lastActive.
+  const [fallback] = await step({
+    send,
+    session: async () => { launches++; return { sha: commitSha, verdict: 'approve', summary: 'should not run' }; },
+  }, { cwd });
+  assert.equal(launches, 1);
+  assert.equal(fallback.action, 'queued');
+  assert.deepEqual(fallback.mail, ['pr99-ag-rev']);
+  assert.equal(sent.length, 1);
+  const ack = sent[0].match(/wake-ack-[a-f0-9]+/)?.[0];
+  assert.ok(ack, 'antigravity primary fallback must request a wake-ack receipt');
+
+  // Once dispatched to primary, pool must report state=primary and never re-launch or re-send.
+  const [afterDispatch] = await step({
+    send,
+    session: async () => { launches++; return { sha: commitSha, verdict: 'approve', summary: 'should not run' }; },
+  }, { cwd });
+  assert.equal(launches, 1);
+  assert.equal(afterDispatch.reviews[0].state, 'primary');
+  assert.equal(sent.length, 1);
+
+  // Confirming the wake-ack receipt closes the delivery cleanly.
+  request(ack, { mode: 'ack', fromAgent: 'antigravity', toAgent: 'codex', commitSha: undefined });
+  const [confirmed] = await step({ send }, { cwd });
+  assert.equal(confirmed.action, 'none');
+});
