@@ -291,6 +291,9 @@ function mapsEqual(a, b) {
   return true;
 }
 
+/** Largest git output read in memory (synced JSONL logs grow over time). */
+export const GIT_MAX_BUFFER = 256 * 1024 * 1024;
+
 function gitRun(cwd, args, { input, env, encoding = 'utf8', allowFail = false } = {}) {
   try {
     const stdout = execFileSync('git', args, {
@@ -300,6 +303,8 @@ function gitRun(cwd, args, { input, env, encoding = 'utf8', allowFail = false } 
       encoding,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
+      // Node's default (1 MiB) made `git cat-file blob` fail once events.jsonl grew past it.
+      maxBuffer: GIT_MAX_BUFFER,
     });
     return { status: 0, stdout, stderr: '' };
   } catch (err) {
