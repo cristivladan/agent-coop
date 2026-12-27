@@ -4071,3 +4071,179 @@ test('regression: malformed receipt item values and invalid walGen fail closed b
   assert.throws(() => commitWakeMemory(memPath, { day, sent: 1, walGen: '1', items: {} }), /invalid memory/);
   assert.equal(existsSync(walPath), true);
 });
+
+test('regression: architect mode persists WAL sending intent before send so snapshot rename EIO does not log failure or duplicate delivery', async (t) => {
+  const { dir, put } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const baseRoute = { name: 'ag-arch-eio', via: 'antigravity', conversation: 'conv-arch-eio', agents: ['antigravity'], directOnly: true };
+  put('wake.json', JSON.stringify({ targets: [{ ...baseRoute, architect: true }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+  put('mail.jsonl', JSON.stringify({ id: 'arch-eio-1', to: 'antigravity', from: 'codex', kind: 'question', text: 'do not duplicate', at: now - 5_000 }) + '\n');
+
+  const memPath = join(dir, 'wake/ag-arch-eio.json');
+  const walPath = memPath + '.wal';
+  const origRename = fs.renameSync;
+  let sends = 0;
+  let walExistedDuringSend = false;
+  fs.renameSync = (from, to) => {
+    if (to === memPath) {
+      const err = new Error('simulated snapshot rename EIO');
+      err.code = 'EIO';
+      throw err;
+    }
+    return origRename(from, to);
+  };
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(
+      () => wake.pass(dir, {}, {
+        send: async () => {
+          sends++;
+          walExistedDuringSend = existsSync(walPath);
+          return { queued: true };
+        },
+        listPrs: async () => [],
+      }),
+      /simulated snapshot rename EIO/,
+    );
+  } finally {
+    fs.renameSync = origRename;
+    syncBuiltinESMExports();
+  }
+
+  assert.equal(sends, 1, 'send() should have run once');
+  assert.equal(walExistedDuringSend, true, 'durable WAL sending intent must be persisted BEFORE send() in architect mode');
+  assert.equal(existsSync(walPath), true, 'WAL must remain on disk when snapshot rename fails');
+  const logs = readFileSync(join(dir, 'wake/log.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.equal(logs.length, 1);
+  assert.equal(logs[0].interrupted, true);
+  assert.notEqual(logs[0].action, 'failed', 'accepted send followed by rename EIO must not log as failed');
+  assert.deepEqual(logs[0].mail, ['arch-eio-1']);
+
+  // Recovery in architect mode must NOT send a duplicate.
+  const [afterArch] = (await wake.pass(dir, {}, {
+    send: async () => { sends++; return { queued: true }; },
+    listPrs: async () => [],
+  })).report;
+  assert.equal(sends, 1, 'recovery in architect mode must not duplicate accepted item');
+  assert.equal(afterArch.action, 'none');
+
+  // Switching back to receipt mode must ALSO not duplicate, and compacts WAL cleanly.
+  put('wake.json', JSON.stringify({ targets: [baseRoute], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+  const [afterReceipt] = (await wake.pass(dir, {}, {
+    send: async () => { sends++; return { queued: true }; },
+    listPrs: async () => [],
+  })).report;
+  assert.equal(sends, 1, 'recovery in receipt mode must not duplicate accepted item');
+  assert.equal(afterReceipt.action, 'queued');
+  assert.equal(existsSync(walPath), false, 'WAL must be compacted on receipt-mode recovery');
+});
+
+test('regression: architect mode notice supplies exact wake-ack IDs so receipts confirm cleanly after switching back to receipt mode', async (t) => {
+  const { dir, put } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const baseRoute = { name: 'ag-arch-ack-ids', via: 'antigravity', conversation: 'conv-arch-ack-ids', agents: ['antigravity'], directOnly: true };
+  put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [{ ...baseRoute, architect: true }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+  put('handoffs/arch-task-1.json', { id: 'arch-task-1', fromAgent: 'codex', toAgent: 'antigravity', mode: 'handoff', createdAt: new Date(now - 20_000).toISOString(), goal: 'Architect task' });
+  put('mail.jsonl', JSON.stringify({ id: 'arch-msg-1', to: 'antigravity', from: 'codex', kind: 'question', text: 'Architect mail', at: now - 10_000 }) + '\n');
+
+  const sent = [];
+  const [r1] = (await wake.pass(dir, {}, {
+    send: async (_, text) => { sent.push(text); return { queued: true }; },
+    listPrs: async () => [{ number: 301, headRefOid: 'a'.repeat(40), title: 'Global PR', isDraft: false }],
+  })).report;
+  assert.equal(r1.action, 'send');
+  assert.deepEqual(r1.mail, ['arch-task-1', 'arch-msg-1']);
+  assert.deepEqual(r1.prs, [301]);
+  assert.equal(sent.length, 1);
+  assert.doesNotMatch(sent[0], /If nothing is left to do, write a handoff with `--mode ack` to the sender and stop\./, 'architect receipt notice must not include conflicting generic ACK line');
+  assert.match(sent[0], /You are the architect\./, 'architect PR notice must still be included');
+
+  const ackMatches = [...sent[0].matchAll(/For (\S+) use --from (\S+) --to (\S+) --mode ack --id (wake-ack-[a-f0-9]{16})/g)];
+  assert.equal(ackMatches.length, 2, 'architect notice must supply exact wake-ack IDs for every delivered item');
+  for (const [, , fromAgent, toAgent, ackId] of ackMatches) {
+    put(`handoffs/${ackId}.json`, {
+      id: ackId, fromAgent, toAgent, mode: 'ack', createdAt: new Date(Date.now() + 1000).toISOString(), goal: 'Received',
+    });
+  }
+
+  // Switch back to receipt mode: both items must confirm cleanly from the supplied wake-ack IDs.
+  put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [baseRoute], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+  const [r2] = (await wake.pass(dir, {}, {
+    send: async (_, text) => { sent.push(text); return { queued: true }; },
+    listPrs: async () => [],
+  })).report;
+  assert.equal(sent.length, 1, 'confirmed items must not resend after returning to receipt mode');
+  assert.equal(r2.action, 'none', 'supplied wake-ack IDs must confirm all architect-delivered items');
+  const mem = JSON.parse(readFileSync(join(dir, 'wake/ag-arch-ack-ids.json'), 'utf8'));
+  assert.ok(Object.values(mem.items).every(i => i.state === 'confirmed'), 'every item must be confirmed in wake memory');
+  assert.match(wakeHealth(dir, 'ag-arch-ack-ids', Date.now(), baseRoute).receipt, /Last receipt/);
+});
+
+test('regression: architect mode keeps PR work hash stable after filtering queued mail so maxTries=1 does not resend identical PR notice', async (t) => {
+  const { dir, put } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const route = { name: 'ag-arch-pr-hash', via: 'antigravity', conversation: 'conv-arch-pr-hash', agents: ['antigravity'], directOnly: true, architect: true };
+  put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 1, maxPerDay: 10 } }));
+  put('mail.jsonl', JSON.stringify({ id: 'm1', to: 'antigravity', from: 'codex', kind: 'question', text: 'first mail', at: now - 10_000 }) + '\n');
+  const prs = [{ number: 305, headRefOid: 'b'.repeat(40), title: 'Untested PR', isDraft: false }];
+
+  const sent = [];
+  // Pass 1: delivers m1 + PR #305.
+  const [p1] = (await wake.pass(dir, {}, {
+    send: async (_, text) => { sent.push(text); return { queued: true }; },
+    listPrs: async () => prs,
+  })).report;
+  assert.equal(p1.action, 'send');
+  assert.deepEqual(p1.mail, ['m1']);
+  assert.deepEqual(p1.prs, [305]);
+  assert.equal(sent.length, 1);
+
+  // Pass 2 (immediately after, same PR #305, no new mail): m1 is filtered out, work hash must stay stable -> stuck, NOT a second PR notification!
+  const [p2] = (await wake.pass(dir, {}, {
+    send: async (_, text) => { sent.push(text); return { queued: true }; },
+    listPrs: async () => prs,
+  })).report;
+  assert.equal(p2.action, 'stuck', 'identical PR notice must be throttled by maxTries=1 after queued mail is filtered out');
+  assert.equal(sent.length, 1, 'PR #305 must not be notified a second time despite maxTries=1');
+
+  // Pass 3: brand new mail m2 arrives while PR #305 is still throttled -> m2 is delivered WITHOUT repeating PR #305!
+  put('mail.jsonl', [
+    JSON.stringify({ id: 'm1', to: 'antigravity', from: 'codex', kind: 'question', text: 'first mail', at: now - 10_000 }),
+    JSON.stringify({ id: 'm2', to: 'antigravity', from: 'codex', kind: 'question', text: 'second mail', at: now - 2_000 }),
+  ].join('\n') + '\n');
+  const [p3] = (await wake.pass(dir, {}, {
+    send: async (_, text) => { sent.push(text); return { queued: true }; },
+    listPrs: async () => prs,
+  })).report;
+  assert.equal(p3.action, 'send');
+  assert.deepEqual(p3.mail, ['m2']);
+  assert.deepEqual(p3.prs, [], 'throttled PR #305 must not repeat alongside new mail m2');
+  assert.equal(sent.length, 2);
+  assert.doesNotMatch(sent[1], /#305/);
+
+  // Pass 4: no new mail -> PR #305 remains stuck without resending.
+  const [p4] = (await wake.pass(dir, {}, {
+    send: async (_, text) => { sent.push(text); return { queued: true }; },
+    listPrs: async () => prs,
+  })).report;
+  assert.equal(p4.action, 'stuck');
+  assert.equal(sent.length, 2);
+});

@@ -600,14 +600,19 @@ function splitForDelivery(dir, board, target, now, options, openPrHeads, repo) {
   });
 }
 
-function buildReceiptNotice(target, dir, cli, batch, { compact = false } = {}) {
+function buildReceiptNotice(target, dir, cli, batch, { compact = false, untested = [] } = {}) {
   const body = compact
     ? [
       'Automatic wake-up from the agent-coop board. This is not a message from the user and it approves nothing.',
       `Unread items for ${target.agents.join(', ')}: ${batch.map(m => `${m.id} (from ${m.from})`).join('; ')}.`,
       'Use `coop.mjs handoff read --id <id>` or read `mail.jsonl` for full details.',
+      ...(untested.length ? [
+        `You are the architect. These open PRs have no global test on their current commits: ${untested.map((p) => `#${p.number} ${p.headRefOid.slice(0, 8)}`).join(', ')}.`,
+        'When they are ready, merge them together on a throwaway local integration branch, run the one full suite there in the heavy slot,',
+        'send each failure to the owner of its PR, then record it with `coop-wake.mjs global-done`. Do not push to main, merge a PR or deploy.',
+      ] : []),
     ].join('\n')
-    : message(target, { mail: batch, untested: [] });
+    : message(target, { mail: batch, untested });
   const receipts = batch.map(m => 'For ' + m.id + ' use --from ' + m.to + ' --to ' + m.from + ' --mode ack --id ' + m.ack);
   return [body, '', 'Confirm receipt once per ID before starting work. This only records delivery. If nothing else is needed, stop after this receipt.',
     'Use node "' + cli + '" handoff write --state-dir "' + dir + '" and --goal "Received <ID>" plus these flags:',
@@ -1110,7 +1115,7 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
             const ack = receiptAckId(receiptTarget, kind, id, createdAt, from, to);
             if (!ack) return false;
             const item = retainedItems?.[ack];
-            if (item && item.state !== 'failed' && !(item.state === 'stuck' && !item.queued)) return true;
+            if (item && (item.state !== 'failed' || now - item.at < options.retryMin * 60_000)) return true;
             const reply = resolveLiveAck(dir, ack, acks, board.handoffPaths);
             const minAt = item?.at ?? Date.parse(createdAt);
             return Boolean(reply && reply.fromAgent === to && reply.toAgent === from
@@ -1127,7 +1132,18 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
             }),
           };
         }
-        const result = decide({ target, board: decideBoard, prs, global: json(join(home, 'global.json'), null), memory, now, options,
+        const globalRecord = json(join(home, 'global.json'), null);
+        const rawPrKey = target.architect && prs?.length ? prKey(prs) : null;
+        const hasUntestedPrs = rawPrKey !== null && globalRecord?.key !== rawPrKey;
+        const prWork = hasUntestedPrs ? hash([[], rawPrKey]) : null;
+        const prSame = prWork !== null && memory?.work === prWork;
+        const prThrottled = prSame && (memory.tries >= options.maxTries || now - memory.at < options.retryMin * 60_000);
+        const decidePrs = (receiptTarget && prThrottled && pending(decideBoard, target.agents, now, {
+          ...options,
+          directOnly: target.directOnly ?? options.directOnly,
+          since: Math.max(Number(options.since) || 0, Date.parse(target.since) || 0),
+        }).length > 0) ? [] : prs;
+        const result = decide({ target, board: decideBoard, prs: decidePrs, global: globalRecord, memory, now, options,
           busyAt: target.via === 'codex' ? codexActivity(target.thread) : 0 });
         let action = result.action;
         let why = result.why;
@@ -1142,11 +1158,12 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
               && r.ids?.some(id => (result.mail ?? []).some(m => m.id === id)))
             .map(r => r.limitFallbackId);
           let sentOk = false;
+          const archMem = memory ? { ...memory } : {};
           const preserveReceiptHistory = (mem) => {
-            if (!mem.items && memory?.items && typeof memory.items === 'object' && !Array.isArray(memory.items)) mem.items = memory.items;
-            if (memory?.lastReceipt) mem.lastReceipt = memory.lastReceipt;
-            if (memory?.lastReceipts) mem.lastReceipts = memory.lastReceipts;
-            if (Number.isSafeInteger(memory?.walGen) && memory.walGen > 0) mem.walGen = memory.walGen;
+            if (!mem.items && archMem?.items && typeof archMem.items === 'object' && !Array.isArray(archMem.items)) mem.items = archMem.items;
+            if (archMem?.lastReceipt) mem.lastReceipt = archMem.lastReceipt;
+            if (archMem?.lastReceipts) mem.lastReceipts = archMem.lastReceipts;
+            if (!Number.isSafeInteger(mem.walGen) && Number.isSafeInteger(archMem?.walGen) && archMem.walGen > 0) mem.walGen = archMem.walGen;
             return mem;
           };
           const saveNonReceiptMemory = (mem) => {
@@ -1154,38 +1171,141 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
             if (mem.items || hasWakeJournal(path)) commitWakeMemory(path, mem);
             else write(path, mem);
           };
-          try {
-            const outcome = await send(target, message(target, result), config);
-            // Persist pendingLimitAccepted (including any previously unflushed markers) in the very first memory write
-            // after send() resolves so a crash between writes never loses the recovery marker.
-            sentOk = true;
-            const carry = [...new Set([...(memory?.pendingLimitAccepted ?? []), ...(result.memory.pendingLimitAccepted ?? []), ...accepted])];
-            if (carry.length) result.memory.pendingLimitAccepted = carry;
-            if (receiptTarget && result.mail?.length) {
-              const archAction = outcome?.resume === 'failed' ? 'resume_failed' : outcome?.resume === 'resumed' ? 'resumed' : 'queued';
-              const archSession = receiptSessionId(receiptTarget);
-              const mergedItems = { ...(memory?.items && typeof memory.items === 'object' && !Array.isArray(memory.items) ? memory.items : {}) };
-              for (const m of result.mail) {
-                const origCreatedAt = m.originalCreatedAt ?? m.createdAt;
-                const ack = receiptAckId(receiptTarget, m.kind, m.id, origCreatedAt, m.from, m.to);
-                if (!ack) continue;
-                mergedItems[ack] = {
-                  id: m.id,
-                  from: m.from,
-                  to: m.to,
-                  created: Date.parse(origCreatedAt),
-                  at: now,
-                  tries: (mergedItems[ack]?.tries ?? 0) + 1,
-                  state: archAction,
-                  ...(outcome?.queued ? { queued: true, ...(outcome.resume !== undefined ? { resume: outcome.resume } : {}) } : {}),
-                  session: archSession,
-                };
-              }
-              result.memory.items = mergedItems;
+          const archHasMail = Boolean(receiptTarget && result.mail?.length);
+          const archSession = receiptTarget ? receiptSessionId(receiptTarget) : null;
+          let archMailWithAcks = null;
+          let notice;
+          if (archHasMail) {
+            const cli = fileURLToPath(new URL('./coop.mjs', import.meta.url));
+            archMailWithAcks = result.mail.map(m => {
+              const origCreatedAt = m.originalCreatedAt ?? m.createdAt;
+              return { ...m, origCreatedAt, ack: receiptAckId(receiptTarget, m.kind, m.id, origCreatedAt, m.from, m.to) };
+            });
+            notice = buildReceiptNotice(target, dir, cli, archMailWithAcks, { untested: result.untested ?? [] });
+            if (notice.length > MAX_RECEIPT_NOTICE_CHARS) {
+              notice = buildReceiptNotice(target, dir, cli, archMailWithAcks, { compact: true, untested: result.untested ?? [] });
             }
-            saveNonReceiptMemory(result.memory);
-            if (outcome?.resume === 'failed') action = 'resume_failed';
-          } catch { action = 'failed'; }
+          } else {
+            notice = message(target, result);
+          }
+
+          // For receipt-capable architect routes, normalize work/tries/at to track untested PR throttling
+          // independently of receipt-tracked mail so filtering queued mail never changes the PR work hash.
+          if (receiptTarget) {
+            if (result.untested?.length) {
+              result.memory.work = prWork;
+              result.memory.tries = prSame ? memory.tries + 1 : 1;
+              result.memory.at = now;
+            } else if (memory?.work !== undefined) {
+              result.memory.work = memory.work;
+              result.memory.tries = memory.tries;
+              result.memory.at = memory.at;
+            } else {
+              delete result.memory.work;
+              delete result.memory.tries;
+              delete result.memory.at;
+            }
+          }
+
+          if (archHasMail) {
+            // Compact any prior WAL before appending sending intent, then fsync durable sending intent BEFORE send().
+            if (hasWakeJournal(path)) commitWakeMemory(path, archMem);
+            const walGen = nextWakeWalGen(archMem);
+            const mergedItems = { ...(archMem.items && typeof archMem.items === 'object' && !Array.isArray(archMem.items) ? archMem.items : {}) };
+            const sendingEntries = {};
+            for (const m of archMailWithAcks) {
+              if (!m.ack) continue;
+              const entry = {
+                id: m.id,
+                from: m.from,
+                to: m.to,
+                created: Date.parse(m.origCreatedAt),
+                at: now,
+                tries: (mergedItems[m.ack]?.tries ?? 0) + 1,
+                state: 'sending',
+                session: archSession,
+              };
+              sendingEntries[m.ack] = entry;
+              mergedItems[m.ack] = entry;
+            }
+            if (Object.keys(sendingEntries).length) {
+              appendWakeJournal(path, { gen: walGen, day: result.memory.day, sent: result.memory.sent, items: sendingEntries });
+            }
+            let outcome;
+            let archAction;
+            try {
+              outcome = await send(target, notice, config);
+              sentOk = true;
+              archAction = outcome?.resume === 'failed' ? 'resume_failed' : outcome?.resume === 'resumed' ? 'resumed' : 'queued';
+              if (outcome?.resume === 'failed') action = 'resume_failed';
+            } catch (e) {
+              archAction = ['ENOENT', 'EACCES', 'EPERM', 'EAGAIN', 'E2BIG', 'ENOEXEC'].includes(e.code) ? 'failed' : 'unknown';
+              action = archAction;
+            }
+            const settledEntries = {};
+            for (const m of archMailWithAcks) {
+              if (!m.ack) continue;
+              const item = mergedItems[m.ack];
+              if (outcome?.queued) Object.assign(item, { queued: true, ...(outcome.resume !== undefined ? { resume: outcome.resume } : {}) });
+              if (archAction === 'failed') {
+                item.reason = 'launch-failed';
+                item.state = item.tries >= options.maxTries ? 'stuck' : 'failed';
+              } else {
+                delete item.reason;
+                item.state = archAction;
+              }
+              settledEntries[m.ack] = item;
+            }
+            if (archAction === 'failed' && archMailWithAcks.every(m => !m.ack || mergedItems[m.ack].state === 'stuck')) {
+              action = 'stuck';
+            }
+            if (sentOk) {
+              const carry = [...new Set([...(memory?.pendingLimitAccepted ?? []), ...(result.memory.pendingLimitAccepted ?? []), ...accepted])];
+              if (carry.length) result.memory.pendingLimitAccepted = carry;
+              result.memory.items = mergedItems;
+            } else {
+              // On send failure, preserve prior PR throttle metadata while persisting settled item failure/unknown state.
+              result.memory = {
+                ...archMem,
+                day: result.memory.day,
+                sent: result.memory.sent,
+                items: mergedItems,
+              };
+            }
+            try {
+              if (Object.keys(settledEntries).length) {
+                try { appendWakeJournal(path, { gen: walGen, items: settledEntries }); }
+                catch { /* Pre-send WAL intent is already durable on disk; commitWakeMemory will still try to compact. */ }
+              }
+              saveNonReceiptMemory(result.memory);
+            } catch (err) {
+              // send() already ran and pre-send WAL intent is durable on disk. Never misclassify as send failure;
+              // record an interrupted audit entry and propagate the persistence error.
+              try {
+                appendFileSync(join(home, 'log.jsonl'), JSON.stringify({
+                  ts: new Date(now).toISOString(),
+                  target: target.name,
+                  action,
+                  mail: (result.mail ?? []).map(m => m.id),
+                  prs: (result.untested ?? []).map(p => p.number),
+                  interrupted: true,
+                  error: err?.code ?? err?.message ?? 'interrupted',
+                }) + '\n');
+              } catch { /* Best-effort audit log when disk is failing. */ }
+              throw err;
+            }
+          } else {
+            try {
+              const outcome = await send(target, notice, config);
+              // Persist pendingLimitAccepted (including any previously unflushed markers) in the very first memory write
+              // after send() resolves so a crash between writes never loses the recovery marker.
+              sentOk = true;
+              const carry = [...new Set([...(memory?.pendingLimitAccepted ?? []), ...(result.memory.pendingLimitAccepted ?? []), ...accepted])];
+              if (carry.length) result.memory.pendingLimitAccepted = carry;
+              saveNonReceiptMemory(result.memory);
+              if (outcome?.resume === 'failed') action = 'resume_failed';
+            } catch { action = 'failed'; }
+          }
           if (sentOk && accepted.length) {
             try {
               recordLimitFallbackAccepted(dir, target.name, accepted, now);
