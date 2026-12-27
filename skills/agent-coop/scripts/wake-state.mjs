@@ -20,6 +20,12 @@ export function receiptSessionId(target) {
   return null;
 }
 
+/** True when a wake state file still holds pre-receipt activity-based delivery memory. */
+export function isLegacyDeliveryMemory(memory) {
+  return Boolean(memory && typeof memory === 'object' && !memory.items
+    && (typeof memory.work === 'string' || Number.isFinite(memory.at)));
+}
+
 export function loadWakeConfig(dir, flags = {}) {
   const config = readJson(join(dir, 'wake.json'));
   if (!Array.isArray(config?.targets) || !config.targets.length) throw new Error('wake.json: no routes configured');

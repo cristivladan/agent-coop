@@ -14,7 +14,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
-import { claimWorker, loadWakeConfig, readJson, receiptSessionId, wakeHealth } from './wake-state.mjs';
+import { claimWorker, isLegacyDeliveryMemory, loadWakeConfig, readJson, receiptSessionId, wakeHealth } from './wake-state.mjs';
 import { syncState } from './coop-sync.mjs';
 import { atomicWriteJson as write } from './coop.mjs';
 import { canDeliver, codexActivity, deliver, unreachableReason } from './wake-adapters.mjs';
@@ -100,6 +100,7 @@ export function pending(board, agents, now, options = DEFAULTS) {
       failed: h.failed ?? '',
       verify: h.verify ?? '',
       createdAt: h.createdAt,
+      ...(Number.isFinite(h.fallbackAt) ? { fallbackAt: h.fallbackAt } : {}),
     }));
   const mail = (board.mail ?? []).filter((m) => (agents.includes(m.to) || (!options.directOnly && m.to === 'all')) && !agents.includes(m.from)
     && !QUIET_MAIL_KINDS.has(m.kind) && Number.isFinite(Number(m.at)) && Number(m.at) > since(m.to))
@@ -214,6 +215,22 @@ async function openPrs(config) {
   return JSON.parse(stdout).filter((p) => !(config.skipPrs ?? []).includes(p.number));
 }
 
+function resolveMigrationCutoffs(memory, board, agents) {
+  if (memory?.migratedByAlias && typeof memory.migratedByAlias === 'object') {
+    return { migrated: false, cutoffs: memory.migratedByAlias, base: Number.isFinite(memory.migratedAt) ? memory.migratedAt : 0 };
+  }
+  if (Number.isFinite(memory?.migratedAt)) {
+    return { migrated: false, cutoffs: null, base: memory.migratedAt };
+  }
+  if (!isLegacyDeliveryMemory(memory)) {
+    return { migrated: false, cutoffs: null, base: 0 };
+  }
+  const base = Number.isFinite(memory.at) && memory.at > 0 ? memory.at : 0;
+  const cutoffs = {};
+  for (const a of agents) cutoffs[a] = Math.max(base, lastActive(board, [a]));
+  return { migrated: true, cutoffs, base };
+}
+
 function splitForDelivery(dir, board, target, now, options, openPrHeads, repo) {
   const sessionId = receiptSessionId(target);
   let persistedSuperseded;
@@ -231,14 +248,21 @@ function splitForDelivery(dir, board, target, now, options, openPrHeads, repo) {
     };
     return splitReviews(board, target, now, options, { consumed, openPrHeads, persistedSuperseded, repo });
   }
-  const items = readJson(join(dir, 'wake', target.name + '.json'), {}).items ?? {};
+  const memory = readJson(join(dir, 'wake', target.name + '.json'), {});
+  const items = memory.items ?? {};
+  const migration = resolveMigrationCutoffs(memory, board, target.agents);
   const acks = new Map(board.handoffs.filter(h => h.mode === 'ack').map(h => [h.id, h]));
   const confirmedDispatch = h => {
     const id = 'wake-ack-' + hash([sessionId, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent]);
     const reply = acks.get(id);
-    const sentAt = items[id]?.at ?? Date.parse(h.createdAt);
+    const created = Date.parse(h.createdAt);
+    const sentAt = items[id]?.at ?? created;
     if (items[id]?.state === 'confirmed' || (reply?.fromAgent === h.toAgent && reply.toAgent === h.fromAgent
         && Date.parse(reply.createdAt) >= sentAt)) return sentAt;
+    const legacyCutoff = migration.cutoffs?.[h.toAgent] ?? migration.base;
+    if (legacyCutoff > 0 && (!target.reviewPool || created <= Date.parse(target.reviewPool.since)) && created <= legacyCutoff) {
+      return legacyCutoff;
+    }
   };
   return splitReviews(board, target, now, options, { confirmedDispatch, openPrHeads, persistedSuperseded, repo });
 }
@@ -249,10 +273,19 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
   const sessionId = receiptSessionId(target);
   const day = new Date(now).toISOString().slice(0, 10);
   const memory = readJson(path, {});
+  const migration = resolveMigrationCutoffs(memory, board, target.agents);
+  let dirty = false;
+  if (migration.migrated) {
+    memory.migratedAt = migration.base;
+    memory.migratedByAlias = migration.cutoffs;
+    delete memory.work;
+    delete memory.tries;
+    delete memory.at;
+    dirty = true;
+  }
   const items = memory.items ??= {};
   if (memory.day !== day) Object.assign(memory, { day, sent: 0 });
   const acks = new Map(board.handoffs.filter(h => h.mode === 'ack').map(h => [h.id, h]));
-  let dirty = false;
   const cutoff = now - options.maxAgeHours * HOUR;
   function confirm(id, item) {
     const reply = acks.get(id);
@@ -283,6 +316,10 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
   for (const m of all) {
     const ack = 'wake-ack-' + hash([sessionId, m.kind, m.id, m.createdAt, m.from, m.to]);
     const entry = items[ack];
+    // Preserve legacy cutover: handoffs already delivered or consumed before receipt migration are not replayed.
+    const aliasCutoff = migration.cutoffs?.[m.to] ?? migration.base;
+    const itemAt = Math.max(Date.parse(m.createdAt), Number.isFinite(m.fallbackAt) ? m.fallbackAt : 0);
+    if (!entry && aliasCutoff > 0 && itemAt <= aliasCutoff) continue;
     // The local worker state can disappear while the board still has the receipt.
     if (!entry && acks.has(ack) && confirm(ack, {
       id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt),
@@ -407,11 +444,14 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
       const path = join(home, target.name + '.json');
       const now = Date.now();
       const receipts = Boolean(receiptSessionId(target));
-      const memory = receipts ? null : readJson(path, null);
-      // Flush any limit-fallback acceptances recovered from memory after a prior review-ledger write failure.
+      const memory = readJson(path, null);
+      const fallbackAcceptedAt = Number.isFinite(memory?.at) && memory.at > 0
+        ? memory.at : (Number.isFinite(memory?.migratedAt) && memory.migratedAt > 0 ? memory.migratedAt : now);
+      // Flush any limit-fallback acceptances recovered from memory after a prior review-ledger write failure,
+      // including legacy Antigravity routes upgrading to per-ID receipt tracking.
       if (!dry && memory?.pendingLimitAccepted?.length) {
         try {
-          recordLimitFallbackAccepted(dir, target.name, memory.pendingLimitAccepted, now);
+          recordLimitFallbackAccepted(dir, target.name, memory.pendingLimitAccepted, fallbackAcceptedAt);
           delete memory.pendingLimitAccepted;
           write(path, memory);
         } catch { /* Keep pendingLimitAccepted in memory and pass it to scheduleReviews below. */ }
@@ -422,7 +462,7 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
       const reviews = routing.reviewPool && !(architectConflict && target.architect)
         ? scheduleReviews({ dir, cwd: resolve(flags.cwd ?? process.cwd()), target, board,
           config, options, now, dry, tasks, session,
-          reviewOnly: Boolean(flags['review-only']), primaryReachable: canDeliver(target), confirmedLimitIds }) : [];
+          reviewOnly: Boolean(flags['review-only']), primaryReachable: canDeliver(target), confirmedLimitIds, confirmedLimitAt: fallbackAcceptedAt }) : [];
       let row, attempted = false;
       if (architectConflict && target.architect) {
         row = { action: 'needs_human', why: 'multiple targets claim architect; human must decide', mail: [], prs: [] };

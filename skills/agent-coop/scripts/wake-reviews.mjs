@@ -561,7 +561,7 @@ export function scheduleReviews(args) {
   }
 }
 
-function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, tasks, session = reviewSession, waitingFor, reviewOnly = false, primaryReachable = true, confirmedLimitIds = null }) {
+function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, tasks, session = reviewSession, waitingFor, reviewOnly = false, primaryReachable = true, confirmedLimitIds = null, confirmedLimitAt = null }) {
   const home = join(dir, 'wake', 'reviews');
   const file = join(home, target.name + '.json');
   const state = loadJobs(file);
@@ -609,7 +609,7 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     const receipts = Boolean(receiptSessionId(target)) && !waitingFor;
     const fallback = receipts ? job.handoffs[0]
       : job.handoffs.findLast(h => !waitingFor || waitingFor.includes(h.toAgent));
-    if (fallback) board.handoffs.push(receipts ? fallback : {
+    if (fallback) board.handoffs.push(receipts ? { ...fallback, fallbackAt: at } : {
       ...fallback, createdAt: new Date(Math.max(at, Date.parse(fallback.createdAt))).toISOString(),
     });
     row.fallback = 'primary';
@@ -712,7 +712,7 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
       // Keep the fallback visible to decide() until consumed or reviewed (retries are bounded by decide()'s maxTries),
       // while blocking any pool re-run after rollover or cap raise. Check before maxParallel so a full pool never hides it.
       // Prefer the original cap-fallback timestamp so delayed acceptance never shifts createdAt forward.
-      if (!reviewOnly) pushFallback(job, state.limitFallbackAt?.[id] ?? state.limitFallbackAccepted?.[id] ?? now, row);
+      if (!reviewOnly) pushFallback(job, state.limitFallbackAt?.[id] ?? state.limitFallbackAccepted?.[id] ?? confirmedLimitAt ?? now, row);
       continue;
     }
     if (state.sent >= maxPerDay) {

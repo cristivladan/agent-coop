@@ -2419,3 +2419,70 @@ test('antigravity route with conversation uses receipt-tracked fallback and neve
   const [confirmed] = await step({ send }, { cwd });
   assert.equal(confirmed.action, 'none');
 });
+
+test('regression: upgrading legacy Antigravity route flushes pendingLimitAccepted without losing fallback or duplicating delivery', async t => {
+  const { dir, configure, put, request, step, sent } = fixture(t);
+  const { cwd, commits: [shaLimit, shaPostFail] } = repository(dir, 2);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const base = Date.now();
+  const legacyAt = base - 5000;
+  const agRoute = {
+    name: 'ag-upgrade',
+    via: 'antigravity',
+    conversation: 'conv-upgrade-1',
+    agents: ['antigravity'],
+    reviewPool: { ...pool, since: new Date(base - 30_000).toISOString(), maxPerDay: 2 },
+  };
+  configure([agRoute]);
+  // Review #1 previously hit pool cap, fell back to primary and was delivered at legacyAt,
+  // leaving pendingLimitAccepted in legacy delivery memory after a review-ledger write failure.
+  request('pr44-ag-limit', { fromAgent: 'codex', toAgent: 'antigravity', commitSha: shaLimit, goal: 'Review PR #44', createdAt: new Date(legacyAt - 4000).toISOString() });
+  // Review #2 was already queued in the pool before legacyAt (never delivered to primary) and fails AFTER upgrade.
+  request('pr45-ag-inflight', { fromAgent: 'codex', toAgent: 'antigravity', commitSha: shaPostFail, goal: 'Review PR #45', createdAt: new Date(legacyAt - 3000).toISOString() });
+  const { createHash } = await import('node:crypto');
+  const limitId = createHash('sha256').update(JSON.stringify(['codex', 'antigravity', shaLimit]).toLowerCase()).digest('hex');
+  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+  put('wake/ag-upgrade.json', {
+    work: 'legacyhash000001',
+    tries: 1,
+    at: legacyAt,
+    day: new Date(base).toISOString().slice(0, 10),
+    sent: 1,
+    pendingLimitAccepted: [limitId],
+  });
+  put('wake/reviews/ag-upgrade.json', { day: '2020-01-01', sent: 0, items: {} });
+
+  const launchedShas = [];
+  const send = async (_, text) => { sent.push(text); return { queued: true }; };
+  const [first] = await step({
+    send,
+    session: async (_, __, prompt) => {
+      const m = prompt.match(/\b[a-f0-9]{40}\b/);
+      if (m) launchedShas.push(m[0]);
+      throw new Error('pool review failed post-upgrade');
+    },
+  }, { cwd });
+
+  // Review #1 must be flushed into limitFallbackAccepted and NEVER re-launched in pool or duplicated to primary.
+  assert.equal(launchedShas.includes(shaLimit), false, 'flushed pendingLimitAccepted must block duplicate pool review after rollover');
+  assert.equal(first.reviews.find(r => r.sha === shaLimit)?.state, 'primary');
+  assert.equal(sent.length, 0, 'legacy accepted limit fallback must not be re-sent to primary on upgrade');
+  const ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/ag-upgrade.json'), 'utf8'));
+  assert.ok(ledger.limitFallbackAccepted?.[limitId], 'pendingLimitAccepted must be flushed into review ledger on upgrade');
+  const mem = JSON.parse(readFileSync(join(dir, 'wake/ag-upgrade.json'), 'utf8'));
+  assert.equal(mem.pendingLimitAccepted, undefined, 'flushed pendingLimitAccepted must be cleared from target memory');
+  assert.equal(mem.migratedAt, legacyAt);
+
+  // Review #2 was inside the pool window and failed AFTER upgrade, so its post-upgrade fallback MUST reach primary with wake-ack-*.
+  assert.equal(launchedShas.includes(shaPostFail), true, 'in-flight review inside pool window must still run in pool after upgrade');
+  const [second] = await step({ send }, { cwd });
+  assert.equal(second.action, 'queued');
+  assert.deepEqual(second.mail, ['pr45-ag-inflight']);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], /wake-ack-[a-f0-9]+/);
+});

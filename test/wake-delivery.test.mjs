@@ -355,3 +355,69 @@ test('wake.json validates antigravity conversation IDs when provided while allow
   configure([{ name: 'ag', via: 'antigravity', agents: ['ag'] }]);
   assert.match(cli(script, 'status'), /"target": "ag"/);
 });
+
+test('upgrading legacy Antigravity delivery memory migrates cleanly without replaying old handoffs and tracks new ones by receipt', async (t) => {
+  const { dir, configure, handoff, put, sent, step } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const legacyAt = now - 10_000;
+  const day = new Date(now).toISOString().slice(0, 10);
+  configure([{
+    name: 'ag-legacy',
+    via: 'antigravity',
+    conversation: 'conv-legacy-1',
+    agents: ['antigravity', 'antigravity-alias'],
+    directOnly: true,
+  }]);
+  mkdirSync(join(dir, 'wake'), { recursive: true });
+  // Pre-upgrade activity-based delivery memory written by decide() (no items map).
+  put('wake/ag-legacy.json', { work: 'legacyhash123456', tries: 1, at: legacyAt, day, sent: 2 });
+  // Already delivered by legacy worker at legacyAt.
+  handoff('delivered-before-upgrade', { fromAgent: 'codex', toAgent: 'antigravity', createdAt: new Date(legacyAt - 2000).toISOString() });
+  // Already consumed by antigravity's own pre-upgrade activity (must NOT consume sibling alias).
+  handoff('consumed-by-ag', { fromAgent: 'codex', toAgent: 'antigravity', createdAt: new Date(legacyAt + 1000).toISOString() });
+  handoff('unread-for-alias', { fromAgent: 'codex', toAgent: 'antigravity-alias', createdAt: new Date(legacyAt + 1500).toISOString() });
+  put('events.jsonl', JSON.stringify({
+    ts: new Date(legacyAt + 2000).toISOString(),
+    type: 'handoff_written',
+    fromAgent: 'antigravity',
+    toAgent: 'codex',
+    id: 'pre-upgrade-reply',
+  }) + '\n');
+  // Dry-run status must preview post-migration behavior without mutating wake/ag-legacy.json.
+  const dryRow = (await wake.pass(dir, { 'dry-run': true }, { send: async () => { throw new Error('dry run'); } })).report[0];
+  assert.equal(dryRow.action, 'send');
+  assert.deepEqual(dryRow.mail, ['unread-for-alias']);
+  const beforeWrite = JSON.parse(readFileSync(join(dir, 'wake/ag-legacy.json'), 'utf8'));
+  assert.equal(beforeWrite.work, 'legacyhash123456', 'dry-run must not mutate legacy memory on disk');
+
+  // First live pass migrates state, preserves daily sent count, skips old/consumed items, and delivers only unread-for-alias.
+  const sendAg = async (_, text) => { sent.push(text); return { queued: true }; };
+  const first = await step(sendAg);
+  assert.equal(first.action, 'queued');
+  assert.deepEqual(first.mail, ['unread-for-alias']);
+  assert.equal(sent.length, 1);
+  const migrated = JSON.parse(readFileSync(join(dir, 'wake/ag-legacy.json'), 'utf8'));
+  assert.equal(migrated.work, undefined);
+  assert.equal(migrated.sent, 3, 'migration must preserve existing daily sent count');
+  assert.equal(migrated.migratedAt, legacyAt);
+  assert.equal(migrated.migratedByAlias.antigravity, legacyAt + 2000);
+  assert.equal(migrated.migratedByAlias['antigravity-alias'], legacyAt);
+
+  // After migration, an outbound reply from antigravity must NEVER swallow a new post-migration incoming handoff.
+  const postCreated = new Date(now - 2000).toISOString();
+  handoff('post-upgrade-msg', { fromAgent: 'codex', toAgent: 'antigravity', createdAt: postCreated });
+  put('events.jsonl', [
+    JSON.stringify({ ts: new Date(legacyAt + 2000).toISOString(), type: 'handoff_written', fromAgent: 'antigravity', toAgent: 'codex', id: 'pre-upgrade-reply' }),
+    JSON.stringify({ ts: new Date(now - 500).toISOString(), type: 'handoff_written', fromAgent: 'antigravity', toAgent: 'codex', id: 'post-upgrade-reply' }),
+  ].join('\n') + '\n');
+  const second = await step(sendAg);
+  assert.equal(second.action, 'queued');
+  assert.deepEqual(second.mail, ['post-upgrade-msg']);
+  assert.equal(sent.length, 2);
+});
