@@ -852,3 +852,94 @@ test('regression: expired legacy items leaving empty memory.items never leak old
   const [dryEmpty] = (await wake.pass(dir, { 'dry-run': true }, { send: async () => { throw new Error('dry'); } })).report;
   assert.equal(dryEmpty.receipt, '', 'empty items ledger with unscoped lastReceipt must not attribute to current session');
 });
+
+test('regression: out-of-order older acknowledgement after Codex upgrade preserves newer unscoped legacy lastReceipt', async (t) => {
+  const { dir, configure, handoff, put, step } = fixture(t);
+  const { createHash } = await import('node:crypto');
+  const now = Date.now();
+  const thread = 'thread-ooo-1';
+  const newCreated = new Date(now - 20_000).toISOString();
+  const oldCreated = new Date(now - 30_000).toISOString();
+  const newConfirmedAt = now - 5_000;
+  const oldAckAt = now - 10_000;
+  const ackFor = (id, createdAt) => 'wake-ack-' + createHash('sha256')
+    .update(JSON.stringify([thread, 'handoff', id, createdAt, 'sender', 'peer']))
+    .digest('hex').slice(0, 16);
+  const ackNew = ackFor('msg-newer', newCreated);
+  const ackOld = ackFor('msg-older', oldCreated);
+
+  configure([{ name: 'ooo-route', via: 'codex', thread, agents: ['peer'], directOnly: true }]);
+  mkdirSync(join(dir, 'wake'), { recursive: true });
+  // Seed pre-upgrade Codex state: msg-newer is already confirmed with an unscoped legacy lastReceipt,
+  // while msg-older is still queued and receives an out-of-order acknowledgement stamped BEFORE newConfirmedAt.
+  put('wake/ooo-route.json', {
+    day: new Date(now).toISOString().slice(0, 10),
+    sent: 2,
+    items: {
+      [ackNew]: { id: 'msg-newer', from: 'sender', to: 'peer', created: Date.parse(newCreated), at: now - 19_000, state: 'confirmed', confirmedAt: newConfirmedAt },
+      [ackOld]: { id: 'msg-older', from: 'sender', to: 'peer', created: Date.parse(oldCreated), at: now - 25_000, state: 'queued', queued: true },
+    },
+    lastReceipt: { id: 'msg-newer', at: newConfirmedAt },
+  });
+  handoff(ackOld, { mode: 'ack', fromAgent: 'peer', toAgent: 'sender', createdAt: new Date(oldAckAt).toISOString() });
+
+  const row = await step(async () => ({ queued: true }));
+  assert.equal(row.action, 'none');
+  const mem = JSON.parse(readFileSync(join(dir, 'wake/ooo-route.json'), 'utf8'));
+  assert.equal(mem.items[ackOld]?.state, 'confirmed');
+  assert.equal(mem.lastReceipt?.id, 'msg-newer', 'older out-of-order ack must not regress legacy lastReceipt');
+  assert.equal(mem.lastReceipt?.at, newConfirmedAt);
+  assert.equal(mem.lastReceipts?.['codex:' + thread]?.id, 'msg-newer');
+  const [dry] = (await wake.pass(dir, { 'dry-run': true }, { send: async () => { throw new Error('dry'); } })).report;
+  assert.match(dry.receipt, /Last receipt · msg-newer ·/, 'wakeHealth must keep displaying the newer confirmed receipt');
+});
+
+test('regression: selectReceiptBatch stops once a batch reaches maxChars so draining a backlog scales linearly', async () => {
+  assert.equal(typeof wake.selectReceiptBatch, 'function', 'selectReceiptBatch must be exported for deterministic scaling verification');
+  const route = { name: 'scale', via: 'antigravity', conversation: 'conv-scale', agents: ['antigravity'], directOnly: true };
+  const makeItems = (n) => Array.from({ length: n }, (_, i) => ({
+    id: `item-${i}`,
+    from: 'codex',
+    to: 'antigravity',
+    kind: 'mail',
+    mailKind: 'question',
+    text: `payload ${i}`,
+    goal: `payload ${i}`,
+    createdAt: new Date(1_700_000_000_000 + i * 1000).toISOString(),
+    ack: `wake-ack-${String(i).padStart(16, '0')}`,
+  }));
+  const drainAndCountAccesses = (n) => {
+    let remaining = makeItems(n);
+    let totalAccesses = 0;
+    let firstBatchAccesses = 0;
+    let batches = 0;
+    while (remaining.length) {
+      let accesses = 0;
+      const proxied = new Proxy(remaining, {
+        get(target, prop, receiver) {
+          if (typeof prop === 'string' && /^\d+$/.test(prop)) accesses++;
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+      const { batch, notice, oversized } = wake.selectReceiptBatch(route, '/state', '/cli/coop.mjs', proxied, 4000);
+      assert.equal(oversized.length, 0);
+      assert.ok(batch.length > 0 && notice.length <= 4000);
+      if (batches === 0) {
+        firstBatchAccesses = accesses;
+        assert.ok(accesses <= batch.length + 2,
+          `first batch of ${batch.length} accessed ${accesses} items out of ${n} (must stop once bound is reached)`);
+      }
+      totalAccesses += accesses;
+      batches++;
+      remaining = remaining.slice(batch.length);
+    }
+    return { totalAccesses, firstBatchAccesses, batches };
+  };
+
+  const small = drainAndCountAccesses(150);
+  const large = drainAndCountAccesses(600);
+  assert.ok(large.batches > small.batches);
+  // Linear drain accesses O(N) elements (~N + batches); quadratic would be ~16x for 4x N.
+  const ratio = large.totalAccesses / small.totalAccesses;
+  assert.ok(ratio < 5, `expected linear scaling (~4x for 4x backlog), got ${ratio.toFixed(2)}x (${small.totalAccesses} -> ${large.totalAccesses})`);
+});

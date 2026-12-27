@@ -182,21 +182,20 @@ export function wakeHealth(dir, name, now, target = null) {
     const sessionId = receiptSessionId(target);
     let last = null;
     if (sessionId) {
-      if (memory?.lastReceipts?.[sessionId]) {
-        last = memory.lastReceipts[sessionId];
-      } else if (memory?.lastReceipt) {
+      const scoped = memory?.lastReceipts?.[sessionId] ?? null;
+      let fallback = null;
+      if (memory?.lastReceipt) {
         const legacyLast = memory.lastReceipt;
         if (typeof legacyLast.session === 'string') {
-          if (legacyLast.session === sessionId) last = legacyLast;
+          if (legacyLast.session === sessionId) fallback = legacyLast;
         } else if (memory.items === undefined) {
-          last = legacyLast;
-        } else {
-          const entries = Object.entries(memory.items);
-          const hasCurrentMatch = entries.some(([ack, i]) => receiptMatchesSession(ack, i, target)
-            && i.id === legacyLast.id && i.state === 'confirmed');
-          if (hasCurrentMatch) last = legacyLast;
+          fallback = legacyLast;
+        } else if (Object.entries(memory.items).some(([ack, i]) =>
+          receiptMatchesSession(ack, i, target) && i.id === legacyLast.id && i.state === 'confirmed')) {
+          fallback = legacyLast;
         }
       }
+      last = scoped && fallback ? (fallback.at > scoped.at ? fallback : scoped) : (scoped ?? fallback);
     } else {
       last = memory?.lastReceipt ?? null;
     }
