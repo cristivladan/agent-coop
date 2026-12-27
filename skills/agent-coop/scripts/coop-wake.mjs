@@ -314,9 +314,11 @@ export function lastActive(board, agents) {
   return last;
 }
 
+const parseSince = (v) => (typeof v === 'number' && Number.isFinite(v)) ? v : (typeof v === 'string' && Number.isFinite(Date.parse(v)) ? Date.parse(v) : 0);
+
 /** Handoffs and actionable mailbox messages addressed to the agent since it last did anything. */
 export function pending(board, agents, now, options = DEFAULTS) {
-  const cutoff = Math.max(options.since ?? 0, now - options.maxAgeHours * HOUR);
+  const cutoff = Math.max(parseSince(options.since), now - options.maxAgeHours * HOUR);
   const seen = new Map();
   const since = (to) => {
     if (options.receipts) return cutoff;
@@ -336,7 +338,6 @@ export function pending(board, agents, now, options = DEFAULTS) {
       failed: h.failed ?? '',
       verify: h.verify ?? '',
       createdAt: h.createdAt,
-      ...(h.originalCreatedAt ? { originalCreatedAt: h.originalCreatedAt } : {}),
     }));
   const mail = (board.mail ?? []).filter((m) => (agents.includes(m.to) || (!options.directOnly && m.to === 'all')) && !agents.includes(m.from)
     && !QUIET_MAIL_KINDS.has(m.kind) && Number.isFinite(Number(m.at)) && Number(m.at) > since(m.to))
@@ -362,7 +363,7 @@ export function decide({ target, board, prs, global, memory, now, options = DEFA
   const mail = pending(board, target.agents, now, {
     ...options,
     directOnly: target.directOnly ?? options.directOnly,
-    since: Math.max(Number(options.since) || 0, Date.parse(target.since) || 0),
+    since: Math.max(parseSince(options.since), parseSince(target.since)),
   });
   const key = target.architect && prs?.length ? prKey(prs) : null;
   const untested = key !== null && global?.key !== key ? prs : [];
@@ -670,8 +671,13 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
   const walGen = nextWakeWalGen(memory);
   const acks = new Map(board.handoffs.filter(h => h.mode === 'ack').map(h => [h.id, h]));
   const cutoff = now - options.maxAgeHours * HOUR;
-  const all = pending(board, target.agents, now, { ...options, receipts: true, directOnly: target.directOnly ?? options.directOnly, since: Date.parse(target.since) || 0 });
-  const currentSessionAcks = new Set(all.map(m => receiptAckId(receiptTarget, m.kind, m.id, m.originalCreatedAt ?? m.createdAt, m.from, m.to)));
+  const all = pending(board, target.agents, now, {
+    ...options,
+    receipts: true,
+    directOnly: target.directOnly ?? options.directOnly,
+    since: Math.max(parseSince(options.since), parseSince(target.since)),
+  });
+  const currentSessionAcks = new Set(all.map(m => receiptAckId(receiptTarget, m.kind, m.id, m.createdAt, m.from, m.to)));
   if (memory.lastReceipt && typeof memory.lastReceipt.session !== 'string') {
     const legacyMatch = Object.entries(items).some(([ack, i]) =>
       (currentSessionAcks.has(ack) || receiptMatchesSession(ack, i, receiptTarget))
@@ -742,17 +748,16 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
   const due = [];
   const seenDueAcks = new Set();
   for (const m of all) {
-    const origCreatedAt = m.originalCreatedAt ?? m.createdAt;
-    const ack = receiptAckId(receiptTarget, m.kind, m.id, origCreatedAt, m.from, m.to);
+    const ack = receiptAckId(receiptTarget, m.kind, m.id, m.createdAt, m.from, m.to);
     if (seenDueAcks.has(ack)) continue;
     const entry = items[ack];
     // The local worker state can disappear while the board still has the receipt.
     if (!entry && confirm(ack, {
-      id: m.id, from: m.from, to: m.to, created: Date.parse(origCreatedAt), session: sessionId,
+      id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt), session: sessionId,
     })) continue;
     if (!entry || (entry.state === 'failed' && now - entry.at >= options.retryMin * 60000)) {
       seenDueAcks.add(ack);
-      due.push({ ...m, origCreatedAt, ack });
+      due.push({ ...m, ack });
     }
   }
   // Architect PR-throttling state is tracked independently of per-ID receipt mail so filtering queued mail
@@ -788,7 +793,7 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
   const handoffByAck = new Map();
   for (const h of board.handoffs) {
     if (h.mode === 'ack') continue;
-    handoffByAck.set(receiptAckId(receiptTarget, 'handoff', h.id, h.originalCreatedAt ?? h.createdAt, h.fromAgent, h.toAgent), h);
+    handoffByAck.set(receiptAckId(receiptTarget, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent), h);
   }
   const isStaleHandoff = (m) => {
     if (m.kind !== 'handoff') return false;
@@ -826,7 +831,7 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
       const reply = resolveLiveAck(dir, m.ack, acks, board.handoffPaths);
       if (reply && reply.fromAgent === m.to && reply.toAgent === m.from) {
         const at = Date.parse(reply.createdAt);
-        const minAt = items[m.ack]?.at ?? Date.parse(m.origCreatedAt);
+        const minAt = items[m.ack]?.at ?? Date.parse(m.createdAt);
         if (Number.isFinite(at) && at >= minAt) return true;
       }
       if (isReviewedNow(m)) return true;
@@ -866,7 +871,7 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
   };
   const isStillPending = (m) => {
     if (confirm(m.ack, items[m.ack] ?? {
-      id: m.id, from: m.from, to: m.to, created: Date.parse(m.origCreatedAt), session: sessionId,
+      id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt), session: sessionId,
     })) return false;
     if (m.kind === 'handoff') {
       if (isReviewedNow(m)) {
@@ -927,7 +932,7 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
         if (oversized.length) {
           const oversizedEntries = {};
           for (const m of oversized) {
-            oversizedEntries[m.ack] = { id: m.id, from: m.from, to: m.to, created: Date.parse(m.origCreatedAt),
+            oversizedEntries[m.ack] = { id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt),
               at: batchNow, tries: options.maxTries, state: 'stuck', reason: 'oversized', session: sessionId };
           }
           appendWakeJournal(path, { gen: walGen, day: memory.day, sent: memory.sent, items: oversizedEntries });
@@ -951,7 +956,7 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
         }
         const sendingEntries = {};
         for (const m of batch) {
-          sendingEntries[m.ack] = { id: m.id, from: m.from, to: m.to, created: Date.parse(m.origCreatedAt),
+          sendingEntries[m.ack] = { id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt),
             at: batchNow, tries: (items[m.ack]?.tries ?? 0) + 1, state: 'sending', session: sessionId };
         }
         const nextSent = memory.sent + 1;
@@ -991,6 +996,7 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
           interruptedPrs = batchPrNums;
           if (!batchFailed || action === 'unknown') untestedDelivered = true;
         }
+        let batchAccepted = [];
         if (batchFailed) {
           interruptedAction = action;
           interruptedFailedMail = batchIds;
@@ -1000,7 +1006,7 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
           if (batchHandoffIds.length) {
             deliveredHandoffs.push(...batchHandoffIds);
             if (isArchitect && reviews.length) {
-              const batchAccepted = reviews
+              batchAccepted = reviews
                 .filter(r => r.state === 'limit' && r.fallback === 'primary' && r.limitFallbackId
                   && r.ids?.some(id => batchHandoffIds.includes(id)))
                 .map(r => r.limitFallbackId);
@@ -1012,7 +1018,12 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
           }
           if (lastAction !== 'resume_failed') lastAction = action;
         }
-        appendWakeJournal(path, { gen: walGen, items: settledEntries, ...batchPrTriple });
+        appendWakeJournal(path, {
+          gen: walGen,
+          items: settledEntries,
+          ...batchPrTriple,
+          ...(batchAccepted.length ? { pendingLimitAccepted: memory.pendingLimitAccepted, pendingLimitAcceptedAt: memory.pendingLimitAcceptedAt } : {}),
+        });
         if (batchFailed) {
           if (deliveredMail.length) {
             return { mail: [...deliveredMail, ...batchIds], deliveredMail, failedMail: batchIds, deliveredHandoffs, prs: interruptedPrs, action, attempted: true };
@@ -1164,7 +1175,7 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
           ...options,
           receipts: Boolean(receiptTarget),
           directOnly: target.directOnly ?? options.directOnly,
-          since: Math.max(Number(options.since) || 0, Date.parse(target.since) || 0),
+          since: Math.max(parseSince(options.since), parseSince(target.since)),
         }).length;
         row = {
           action: board.reviewLimit ? 'limit' : 'review-only',
@@ -1224,8 +1235,16 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
         if (action === 'send' && !dry) {
           attempted = true;
           let sentOk = false;
+          const preserveReceiptHistory = (mem) => {
+            if (memory?.items && typeof memory.items === 'object' && !Array.isArray(memory.items)) mem.items = memory.items;
+            if (memory?.lastReceipt) mem.lastReceipt = memory.lastReceipt;
+            if (memory?.lastReceipts) mem.lastReceipts = memory.lastReceipts;
+            if (!Number.isSafeInteger(mem.walGen) && Number.isSafeInteger(memory?.walGen) && memory.walGen > 0) mem.walGen = memory.walGen;
+            return mem;
+          };
           const saveNonReceiptMemory = (mem) => {
-            if (hasWakeJournal(path)) commitWakeMemory(path, mem);
+            preserveReceiptHistory(mem);
+            if (mem.items || hasWakeJournal(path)) commitWakeMemory(path, mem);
             else write(path, mem);
           };
           try {

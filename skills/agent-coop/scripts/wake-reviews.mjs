@@ -341,6 +341,8 @@ function reviewPr(h, repo) {
   return info.kind === 'pr' && validPrNumber(info.pr) ? info.pr : null;
 }
 
+const parseSince = (v) => (typeof v === 'number' && Number.isFinite(v)) ? v : (typeof v === 'string' && Number.isFinite(Date.parse(v)) ? Date.parse(v) : 0);
+
 export function pendingReviewPrs(board, targets, now, options, repo, loadSuperseded) {
   const numbers = new Set();
   const saved = new Map();
@@ -348,7 +350,7 @@ export function pendingReviewPrs(board, targets, now, options, repo, loadSuperse
   for (const h of board.handoffs) {
     const target = routes.get(h.toAgent);
     if (!target || !reviewable(h)) continue;
-    const cutoff = Math.max(Date.parse(target.since) || 0, now - options.maxAgeHours * 3600000);
+    const cutoff = Math.max(parseSince(options.since), parseSince(target.since), now - options.maxAgeHours * 3600000);
     if (!(Date.parse(h.createdAt) > cutoff)) continue;
     const { author, decided } = reviewIdentity(h, target, board.reviewed);
     if (decided) continue;
@@ -385,7 +387,7 @@ function pickGroupHandoff(groupHandoffs, previousItems, ackFor) {
 
 export function splitReviews(board, target, now, options, { consumed, confirmedDispatch, onlyVerdicts = false, openPrHeads, persistedSuperseded, repo = board.reviewRepo, trackedItems = null, ackFor = null } = {}) {
   const pool = target.reviewPool;
-  const cutoff = Math.max(Date.parse(target.since) || 0, now - options.maxAgeHours * 3600000);
+  const cutoff = Math.max(parseSince(options.since), parseSince(target.since), now - options.maxAgeHours * 3600000);
   const groups = new Map(), resolved = new Set(), confirmedThrough = new Map();
   const selfReviews = new Set();
   const timestamp = h => Date.parse(h.createdAt) || 0;
@@ -734,7 +736,6 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
       } else {
         const cloned = {
           ...fallback,
-          originalCreatedAt: fallback.originalCreatedAt ?? fallback.createdAt,
           createdAt: new Date(Math.max(at, Date.parse(fallback.createdAt))).toISOString(),
         };
         if (board.handoffPaths?.has(fallback)) board.handoffPaths.set(cloned, board.handoffPaths.get(fallback));

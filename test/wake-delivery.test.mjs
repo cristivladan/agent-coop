@@ -4753,3 +4753,173 @@ test('regression: architect mode dry-run respects batch sizing and daily quota i
   })).report;
   assert.equal(liveRow.mail.length, dryRow.mail.length, 'dry-run planned item count must exactly match live delivery under maxPerDay=1');
 });
+
+test('regression: untrusted originalCreatedAt field in board handoff is ignored for ACK identity and confirmation cutoff', async (t) => {
+  const { dir, put } = fixture(t);
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const realCreated = new Date(now - 10_000).toISOString();
+  const spoofedOrig = new Date(now - 300_000).toISOString();
+  const route = { name: 'ag-spoof-orig', via: 'antigravity', conversation: 'conv-spoof-orig', agents: ['antigravity'], directOnly: true };
+  put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+  put('handoffs/spoof-orig.json', {
+    id: 'spoof-orig', fromAgent: 'codex', toAgent: 'antigravity', mode: 'handoff',
+    createdAt: realCreated, originalCreatedAt: spoofedOrig, goal: 'Untrusted originalCreatedAt must be ignored',
+  });
+  // Plant an ACK predating realCreated (dated now - 60s) hashed using the spoofed originalCreatedAt.
+  const spoofAck = 'wake-ack-' + createHash('sha256')
+    .update(JSON.stringify([['antigravity', 'conv-spoof-orig'], 'handoff', 'spoof-orig', spoofedOrig, 'codex', 'antigravity']))
+    .digest('hex').slice(0, 16);
+  const realAck = 'wake-ack-' + createHash('sha256')
+    .update(JSON.stringify([['antigravity', 'conv-spoof-orig'], 'handoff', 'spoof-orig', realCreated, 'codex', 'antigravity']))
+    .digest('hex').slice(0, 16);
+  put(`handoffs/${spoofAck}.json`, {
+    id: spoofAck, fromAgent: 'antigravity', toAgent: 'codex', mode: 'ack',
+    createdAt: new Date(now - 60_000).toISOString(), goal: 'Predating spoofed ACK',
+  });
+
+  const sent = [];
+  const [r1] = (await wake.pass(dir, {}, {
+    send: async (_, text) => { sent.push(text); return { queued: true }; },
+  })).report;
+  assert.equal(r1.action, 'queued', 'spoofed originalCreatedAt must not allow predating ACK to suppress delivery');
+  assert.deepEqual(r1.mail, ['spoof-orig']);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], new RegExp(realAck), 'notice must hash canonical createdAt, not untrusted originalCreatedAt');
+  const mem = JSON.parse(readFileSync(join(dir, 'wake/ag-spoof-orig.json'), 'utf8'));
+  assert.equal(mem.items[realAck]?.state, 'queued');
+  assert.equal(mem.items[spoofAck], undefined);
+});
+
+test('regression: architect limitFallbackAccepted is persisted in settlement WAL so rename EIO does not allow duplicate pool launch for same-SHA sibling', async (t) => {
+  const { dir, put } = fixture(t);
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const sha = 'a'.repeat(40);
+  const created1 = new Date(now - 60_000).toISOString();
+  const route = {
+    name: 'ag-arch-limit-wal',
+    via: 'antigravity',
+    conversation: 'conv-arch-limit-wal',
+    agents: ['antigravity'],
+    directOnly: true,
+    architect: true,
+    reviewPool: { reviewer: 'antigravity', maxParallel: 2, base: 'origin/main', maxPerDay: 1 },
+  };
+  put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+  writeFileSync(join(dir, 'wake/reviews/ag-arch-limit-wal.json'), JSON.stringify({ day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} }));
+  put('handoffs/rev-wal-1.json', { id: 'rev-wal-1', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: sha, createdAt: created1, goal: 'Capped review 1' });
+
+  const memPath = join(dir, 'wake/ag-arch-limit-wal.json');
+  const origRename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (to === memPath) {
+      const err = new Error('simulated rename EIO');
+      err.code = 'EIO';
+      throw err;
+    }
+    return origRename(from, to);
+  };
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(
+      () => wake.pass(dir, {}, { send: async () => ({ queued: true }) }),
+      /simulated rename EIO/,
+    );
+  } finally {
+    fs.renameSync = origRename;
+    syncBuiltinESMExports();
+  }
+
+  // Confirm rev-wal-1 via board ACK, add newer same-SHA sibling rev-wal-2, and raise pool maxPerDay to 5.
+  const ack1 = 'wake-ack-' + createHash('sha256')
+    .update(JSON.stringify([['antigravity', 'conv-arch-limit-wal'], 'handoff', 'rev-wal-1', created1, 'codex', 'antigravity']))
+    .digest('hex').slice(0, 16);
+  put(`handoffs/${ack1}.json`, { id: ack1, fromAgent: 'antigravity', toAgent: 'codex', mode: 'ack', createdAt: new Date(now + 1000).toISOString(), goal: 'Received' });
+  put('handoffs/rev-wal-2.json', { id: 'rev-wal-2', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: sha, createdAt: new Date(now + 2000).toISOString(), goal: 'Same-SHA sibling' });
+  put('wake.json', JSON.stringify({
+    targets: [{ ...route, reviewPool: { ...route.reviewPool, maxPerDay: 5 } }],
+    options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 },
+  }));
+
+  let poolLaunches = 0;
+  const [r2] = (await wake.pass(dir, {}, {
+    send: async () => ({ queued: true }),
+    session: async () => { poolLaunches++; return JSON.stringify({ sha, verdict: 'approve', summary: 'duplicate' }); },
+  })).report;
+  assert.equal(poolLaunches, 0, 'pendingLimitAccepted recovered from WAL must prevent duplicate pool launch for same-SHA sibling after rename EIO');
+  assert.equal(r2.reviews?.[0]?.state, 'primary', 'recovered limitFallbackAccepted must keep review on primary instead of relaunching pool');
+});
+
+test('regression: architect and receipt routes honor global options.since and exclude pre-cutover work', async (t) => {
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const globalSince = new Date(now - 60_000).toISOString();
+
+  for (const architect of [true, false]) {
+    const { dir, put } = fixture(t);
+    const route = { name: `ag-global-since-${architect}`, via: 'antigravity', conversation: `conv-since-${architect}`, agents: ['antigravity'], directOnly: true, ...(architect ? { architect: true } : {}) };
+    put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, since: globalSince } }));
+    put('handoffs/pre-ho.json', { id: 'pre-ho', fromAgent: 'codex', toAgent: 'antigravity', mode: 'handoff', createdAt: new Date(now - 90_000).toISOString(), goal: 'Pre-cutover' });
+    put('mail.jsonl', [
+      JSON.stringify({ id: 'pre-mail', to: 'antigravity', from: 'codex', kind: 'question', text: 'old', at: now - 90_000 }),
+      JSON.stringify({ id: 'post-mail', to: 'antigravity', from: 'codex', kind: 'question', text: 'new', at: now - 10_000 }),
+    ].join('\n') + '\n');
+    const [row] = (await wake.pass(dir, {}, { send: async () => ({ queued: true }) })).report;
+    assert.deepEqual(row.mail, ['post-mail'], `architect=${architect} must honor global options.since and exclude pre-cutover work`);
+  }
+});
+
+test('regression: temporary switch to non-receipt route preserves receipt history so returning to original conversation does not duplicate delivery', async (t) => {
+  const { dir, put } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const receiptRoute = { name: 'ag-keep-hist', via: 'antigravity', conversation: 'conv-keep-hist', agents: ['antigravity'], directOnly: true };
+  const nonReceiptRoute = { name: 'ag-keep-hist', via: 'claude', url: 'http://127.0.0.1:9999/event', agents: ['antigravity'], directOnly: true };
+
+  // Pass 1: receipt mode delivers m-keep-hist.
+  put('wake.json', JSON.stringify({ targets: [receiptRoute], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+  put('mail.jsonl', JSON.stringify({ id: 'm-keep-hist', to: 'antigravity', from: 'codex', kind: 'question', text: 'original', at: now - 20_000 }) + '\n');
+  const [r1] = (await wake.pass(dir, {}, { send: async () => ({ queued: true }) })).report;
+  assert.equal(r1.action, 'queued');
+  assert.deepEqual(r1.mail, ['m-keep-hist']);
+
+  // Pass 2: temporarily switch same route name to non-receipt (no conversation) and send a new message.
+  put('wake.json', JSON.stringify({ targets: [nonReceiptRoute], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+  put('mail.jsonl', [
+    JSON.stringify({ id: 'm-keep-hist', to: 'antigravity', from: 'codex', kind: 'question', text: 'original', at: now - 20_000 }),
+    JSON.stringify({ id: 'm-non-receipt', to: 'antigravity', from: 'codex', kind: 'question', text: 'temp', at: now - 5_000 }),
+  ].join('\n') + '\n');
+  const [r2] = (await wake.pass(dir, {}, { send: async () => ({ queued: true }) })).report;
+  assert.equal(r2.action, 'send');
+
+  // Pass 3: switch back to original conversation -> m-keep-hist must NOT be re-delivered!
+  put('wake.json', JSON.stringify({ targets: [receiptRoute], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+  const sent3 = [];
+  const [r3] = (await wake.pass(dir, {}, { send: async (_, text) => { sent3.push(text); return { queued: true }; } })).report;
+  assert.equal(sent3.some(n => n.includes('m-keep-hist')), false, 'returning to original conversation after non-receipt send must not duplicate m-keep-hist');
+  assert.equal(r3.mail.includes('m-keep-hist'), false);
+});

@@ -99,6 +99,13 @@ function validateWakeMemory(mem, fileName) {
   if (mem.at !== undefined && !Number.isFinite(mem.at)) {
     throw new Error(errName);
   }
+  if (mem.pendingLimitAccepted !== undefined
+      && (!Array.isArray(mem.pendingLimitAccepted) || !mem.pendingLimitAccepted.every(s => typeof s === 'string' && s))) {
+    throw new Error(errName);
+  }
+  if (mem.pendingLimitAcceptedAt !== undefined && (!Number.isFinite(mem.pendingLimitAcceptedAt) || mem.pendingLimitAcceptedAt <= 0)) {
+    throw new Error(errName);
+  }
   if (mem.items !== undefined) {
     if (!isPlainObject(mem.items)) throw new Error(errName);
     for (const [ack, item] of Object.entries(mem.items)) {
@@ -110,7 +117,9 @@ function validateWakeMemory(mem, fileName) {
 function validateWalRecord(rec, walName) {
   if (!isPlainObject(rec)) throw new Error(walName + ': invalid record');
   for (const k of Object.keys(rec)) {
-    if (!['gen', 'day', 'sent', 'items', 'work', 'tries', 'at'].includes(k)) throw new Error(walName + ': invalid record');
+    if (!['gen', 'day', 'sent', 'items', 'work', 'tries', 'at', 'pendingLimitAccepted', 'pendingLimitAcceptedAt'].includes(k)) {
+      throw new Error(walName + ': invalid record');
+    }
   }
   if (rec.gen !== undefined && (!Number.isSafeInteger(rec.gen) || rec.gen < 1)) {
     throw new Error(walName + ': invalid record');
@@ -119,6 +128,14 @@ function validateWalRecord(rec, walName) {
     throw new Error(walName + ': invalid record');
   }
   if (rec.sent !== undefined && (!Number.isSafeInteger(rec.sent) || rec.sent < 0)) {
+    throw new Error(walName + ': invalid record');
+  }
+  if (rec.pendingLimitAccepted !== undefined
+      && (!Array.isArray(rec.pendingLimitAccepted) || !rec.pendingLimitAccepted.length
+        || !rec.pendingLimitAccepted.every(s => typeof s === 'string' && s))) {
+    throw new Error(walName + ': invalid record');
+  }
+  if (rec.pendingLimitAcceptedAt !== undefined && (!Number.isFinite(rec.pendingLimitAcceptedAt) || rec.pendingLimitAcceptedAt <= 0)) {
     throw new Error(walName + ': invalid record');
   }
   const hasWorkTriple = rec.work !== undefined || rec.tries !== undefined || rec.at !== undefined;
@@ -195,6 +212,12 @@ export function readWakeMemory(path, fallback) {
     if (rec.items !== undefined) {
       if (!isPlainObject(base.items)) base.items = {};
       Object.assign(base.items, rec.items);
+    }
+    if (rec.pendingLimitAccepted !== undefined) {
+      base.pendingLimitAccepted = [...new Set([...(base.pendingLimitAccepted ?? []), ...rec.pendingLimitAccepted])];
+    }
+    if (rec.pendingLimitAcceptedAt !== undefined) {
+      base.pendingLimitAcceptedAt ??= rec.pendingLimitAcceptedAt;
     }
     if (rec.work !== undefined) {
       base.work = rec.work;
