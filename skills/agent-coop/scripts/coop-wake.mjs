@@ -450,14 +450,17 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
     }
   }
   const due = [];
+  const seenDueAcks = new Set();
   for (const m of all) {
     const ack = receiptAckId(target, m.kind, m.id, m.createdAt, m.from, m.to);
+    if (seenDueAcks.has(ack)) continue;
     const entry = items[ack];
     // The local worker state can disappear while the board still has the receipt.
     if (!entry && acks.has(ack) && confirm(ack, {
       id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt), session: sessionId,
     })) continue;
     if (!entry || (entry.state === 'failed' && now - entry.at >= options.retryMin * 60000)) {
+      seenDueAcks.add(ack);
       due.push({ ...m, ack });
     }
   }
@@ -471,8 +474,14 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
     return idle;
   }
   const cli = fileURLToPath(new URL('./coop.mjs', import.meta.url));
-  const last = Math.max(lastActive(board, target.agents), target.via === 'codex' ? codexActivity(target.thread) : 0);
-  const busy = board.locks.some(l => target.agents.includes(l.agent)) || now - last < options.quietSec * 1000;
+  const isBusyAt = (at, refresh = false) => {
+    const locks = refresh ? files(join(dir, 'locks')) : board.locks;
+    if (locks.some(l => target.agents.includes(l.agent))) return true;
+    const activityBoard = refresh ? { events: lines(join(dir, 'events.jsonl')), mail: lines(join(dir, 'mail.jsonl')) } : board;
+    const last = Math.max(lastActive(activityBoard, target.agents), target.via === 'codex' ? codexActivity(target.thread) : 0);
+    return at - last < options.quietSec * 1000;
+  };
+  const busy = isBusyAt(now, false);
   if (dry) {
     const plannedMail = [];
     const allOversized = [];
@@ -503,14 +512,22 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
   let offset = 0;
   try {
     while (offset < due.length) {
-      if (attempted && memory.sent >= options.maxPerDay) break;
+      const batchNow = attempted ? Math.max(now, Date.now()) : now;
+      const batchDay = new Date(batchNow).toISOString().slice(0, 10);
+      if (attempted) {
+        const effectiveSent = memory.day === batchDay ? memory.sent : 0;
+        if (effectiveSent >= options.maxPerDay) break;
+        if (isBusyAt(batchNow, true)) break;
+        if (!canDeliver(target)) break;
+        if (memory.day !== batchDay) Object.assign(memory, { day: batchDay, sent: 0 });
+      }
       const { batch, notice, oversized, nextOffset } = selectReceiptBatch(target, dir, cli, due, MAX_RECEIPT_NOTICE_CHARS, offset);
       offset = nextOffset;
       if (oversized.length) {
         const oversizedEntries = {};
         for (const m of oversized) {
           oversizedEntries[m.ack] = { id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt),
-            at: now, tries: options.maxTries, state: 'stuck', reason: 'oversized', session: sessionId };
+            at: batchNow, tries: options.maxTries, state: 'stuck', reason: 'oversized', session: sessionId };
         }
         appendWakeJournal(path, { day: memory.day, sent: memory.sent, items: oversizedEntries });
         Object.assign(items, oversizedEntries);
@@ -529,7 +546,7 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
       const sendingEntries = {};
       for (const m of batch) {
         sendingEntries[m.ack] = { id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt),
-          at: now, tries: (items[m.ack]?.tries ?? 0) + 1, state: 'sending', session: sessionId };
+          at: batchNow, tries: (items[m.ack]?.tries ?? 0) + 1, state: 'sending', session: sessionId };
       }
       const nextSent = memory.sent + 1;
       // Append O(batch) sending intent before mutating in-memory ledger or spawning, so a failed WAL append

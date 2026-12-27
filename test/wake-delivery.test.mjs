@@ -1678,3 +1678,113 @@ test('regression: WAL sending intents are fsynced before send() and compacted sn
   assert.equal(unlinkedWalOnFsyncFailure, false, 'WAL must not be unlinked when snapshot fsync fails');
   assert.equal(existsSync(walPath), true, 'WAL must remain on disk when snapshot fsync fails');
 });
+
+test('regression: duplicate board records with identical receipt identity across batch boundaries are deduplicated before sending', async (t) => {
+  const { dir, put, step } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const route = { name: 'ag-dup-boundary', via: 'antigravity', conversation: 'conv-dup-boundary', agents: ['antigravity'], directOnly: true };
+  put('wake.json', JSON.stringify({ targets: [route], options: { ...options, maxPerDay: 10 } }));
+
+  // Build enough unique items to fill one full batch, then append an exact duplicate of item 0 after the boundary.
+  const firstAt = now - 50_000;
+  const firstLine = JSON.stringify({ id: 'dup-0', to: 'antigravity', from: 'codex', kind: 'question', text: 'x'.repeat(180), at: firstAt });
+  const lines = [firstLine];
+  for (let i = 1; i < 65; i++) {
+    lines.push(JSON.stringify({ id: `fill-${i}`, to: 'antigravity', from: 'codex', kind: 'question', text: 'y'.repeat(180), at: now - (50_000 - i * 100) }));
+  }
+  // Exact duplicate of dup-0 positioned after the first batch boundary.
+  lines.push(firstLine);
+  put('mail.jsonl', lines.join('\n') + '\n');
+
+  const [dry] = (await wake.pass(dir, { 'dry-run': true }, { send: async () => { throw new Error('dry run'); } })).report;
+  assert.equal(dry.action, 'send');
+  assert.equal(dry.mail.filter(id => id === 'dup-0').length, 1, 'dry-run must deduplicate identical receipt identities');
+
+  const notices = [];
+  const row = await step(async (_, text) => { notices.push(text); return { queued: true }; });
+  assert.equal(row.action, 'queued');
+  assert.equal(row.mail.filter(id => id === 'dup-0').length, 1, 'dup-0 must be delivered at most once');
+  const dupNotices = notices.filter(n => n.includes('dup-0'));
+  assert.equal(dupNotices.length, 1, 'duplicate board record across batch boundary must never trigger a second send');
+  const mem = JSON.parse(readFileSync(join(dir, 'wake/ag-dup-boundary.json'), 'utf8'));
+  const dupEntry = Object.values(mem.items).find(i => i.id === 'dup-0');
+  assert.equal(dupEntry?.tries, 1, 'dup-0 must only be attempted once');
+  assert.equal(mem.sent, notices.length);
+  assert.equal(Object.keys(mem.items).length, 65);
+});
+
+test('regression: multi-batch drain rechecks recipient availability and stamps actual attempt time per batch', async (t) => {
+  const { dir, put, step } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  const origDateNow = Date.now;
+  let fakeNow = origDateNow();
+  Date.now = () => fakeNow;
+  t.after(() => {
+    Date.now = origDateNow;
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const t0 = fakeNow;
+  const route = { name: 'ag-mid-busy', via: 'antigravity', conversation: 'conv-mid-busy', agents: ['antigravity'], directOnly: true };
+  put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 60, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+  const total = 260;
+  const mailLines = [];
+  for (let i = 0; i < total; i++) {
+    mailLines.push(JSON.stringify({ id: `mb-${i}`, to: 'antigravity', from: 'codex', kind: 'question', text: `batch item ${i}`, at: t0 - 120_000 - (total - i) * 10 }));
+  }
+  put('mail.jsonl', mailLines.join('\n') + '\n');
+
+  const t1 = t0 + 9 * 60_000;
+  let pass1Sends = 0;
+  const first = await step(async () => {
+    pass1Sends++;
+    if (pass1Sends === 1) {
+      // Simulate slow batch 1 taking 9 minutes before batch 2 starts.
+      fakeNow = t1;
+    } else if (pass1Sends === 2) {
+      // Recipient becomes busy (acquires a lock) before batch 3 can start.
+      mkdirSync(join(dir, 'locks'), { recursive: true });
+      writeFileSync(join(dir, 'locks/heavy.lock'), JSON.stringify({ agent: 'antigravity', pid: process.pid }));
+      fakeNow = t1 + 10_000;
+    }
+    return { queued: true };
+  });
+
+  assert.equal(pass1Sends, 2, 'drain must stop before batch 3 once recipient becomes busy');
+  assert.equal(first.action, 'queued');
+  assert.ok(first.mail.length < total, 'remaining items must wait for next pass while recipient is busy');
+
+  const mem1 = JSON.parse(readFileSync(join(dir, 'wake/ag-mid-busy.json'), 'utf8'));
+  const entries1 = Object.values(mem1.items);
+  const atT0 = entries1.filter(i => i.at === t0);
+  const atT1 = entries1.filter(i => i.at === t1);
+  assert.ok(atT0.length > 0, 'batch 1 items must be stamped with t0');
+  assert.ok(atT1.length > 0, 'batch 2 items must be stamped with actual attempt time t1 (not stale pass start t0)');
+  assert.equal(atT0.length + atT1.length, entries1.length);
+
+  // Advance to t0 + 11 min (past retryMin=10m for batch 1, but only 2m after batch 2), release lock, and run next pass.
+  rmSync(join(dir, 'locks/heavy.lock'), { force: true });
+  fakeNow = t0 + 11 * 60_000;
+  let pass2Sends = 0;
+  const second = await step(async () => { pass2Sends++; return { queued: true }; });
+  assert.ok(pass2Sends >= 1, 'remaining batch 3 must be delivered once recipient is idle again');
+  assert.equal(second.action, 'queued');
+  const mem2 = JSON.parse(readFileSync(join(dir, 'wake/ag-mid-busy.json'), 'utf8'));
+  for (const item of atT0) {
+    const updated = Object.values(mem2.items).find(i => i.id === item.id);
+    assert.equal(updated?.state, 'unconfirmed', 'batch 1 (11m old) should age to unconfirmed');
+  }
+  for (const item of atT1) {
+    const updated = Object.values(mem2.items).find(i => i.id === item.id);
+    assert.equal(updated?.state, 'queued', 'batch 2 (only 2m old) must NOT prematurely age to unconfirmed');
+  }
+  assert.equal(Object.keys(mem2.items).length, total, 'all remaining batch 3 items must now be delivered');
+});
