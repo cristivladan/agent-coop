@@ -14,7 +14,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
-import { appendWakeJournal, claimWorker, commitWakeMemory, hasWakeJournal, isLegacyDeliveryMemory, loadWakeConfig, nextWakeWalGen, readJson, readWakeMemory, receiptAckId, receiptMatchesSession, receiptSessionId, wakeHealth } from './wake-state.mjs';
+import { appendWakeJournal, claimWorker, commitWakeMemory, hasWakeJournal, isLegacyDeliveryMemory, loadWakeConfig, nextWakeWalGen, readJson, readWakeMemory, receiptAckId, receiptIdentityTarget, receiptMatchesSession, receiptSessionId, wakeHealth } from './wake-state.mjs';
 import { syncState } from './coop-sync.mjs';
 import { atomicWriteJson as write } from './coop.mjs';
 import { canDeliver, codexActivity, deliver, unreachableReason } from './wake-adapters.mjs';
@@ -75,6 +75,8 @@ function parseLogBuffer(buf) {
   return { records, consumed };
 }
 
+const LOG_ANCHOR_BYTES = 64;
+
 function readAllFromFd(fd, sizeHint = 4096) {
   const chunks = [];
   let total = 0;
@@ -102,11 +104,11 @@ function hashFdRange(fd, length) {
   return { hasher, bytesHashed: pos };
 }
 
-/** Read JSONL records together with snapshot file identity (offset, inode, mtime, SHA-256 prefix digest) so rewrites are never missed. */
+/** Read JSONL records together with snapshot file identity (offset, inode, mtime, 64-byte trailing anchor). */
 function readLinesWithOffset(filePath) {
   let fd;
   try { fd = openSync(filePath, 'r'); }
-  catch { return { records: [], offset: 0, ino: null, mtimeNs: null, prefixHash: null }; }
+  catch { return { records: [], offset: 0, ino: null, mtimeNs: null, anchor: Buffer.alloc(0) }; }
   let st, buf;
   try {
     st = fstatSync(fd, { bigint: true });
@@ -115,20 +117,28 @@ function readLinesWithOffset(filePath) {
     closeSync(fd);
   }
   const { records, consumed } = parseLogBuffer(buf);
-  const prefixHash = consumed > 0 ? createHash('sha256').update(buf.subarray(0, consumed)).digest('hex') : null;
-  return { records, offset: consumed, ino: st.ino, mtimeNs: st.mtimeNs, prefixHash };
+  const anchor = Buffer.from(buf.subarray(Math.max(0, consumed - LOG_ANCHOR_BYTES), consumed));
+  return { records, offset: consumed, ino: st.ino, mtimeNs: st.mtimeNs, anchor };
 }
 
-/** Incremental byte-offset JSONL reader: reads 0 bytes when unchanged, O(delta) on pure append, and detects any atomic or in-place prefix rewrite via SHA-256. */
-function createLogTail(filePath, initialState = null) {
+/**
+ * Incremental byte-offset JSONL reader: reads 0 bytes when unchanged.
+ * - Default (`verifyFullPrefix: false`, for append-only `events.jsonl`/`mail.jsonl`): reads O(delta) + 64-byte
+ *   trailing anchor on appends, and resets to 0 on truncation, atomic rename (inode change), or anchor mismatch.
+ * - Strict (`verifyFullPrefix: true`, for `reviews.jsonl`): additionally verifies the SHA-256 digest of `[0..offset)`
+ *   on change so even same-inode growing in-place rewrites of earlier verdicts are detected.
+ */
+function createLogTail(filePath, initialState = null, { verifyFullPrefix = false } = {}) {
   let offset = 0;
   let lastIno = null;
   let lastMtimeNs = null;
+  let lastAnchor = Buffer.alloc(0);
   let prefixHash = null;
   if (initialState && typeof initialState === 'object') {
     offset = Number.isSafeInteger(initialState.offset) && initialState.offset >= 0 ? initialState.offset : 0;
     lastIno = initialState.ino ?? null;
     lastMtimeNs = initialState.mtimeNs ?? null;
+    lastAnchor = Buffer.isBuffer(initialState.anchor) ? initialState.anchor : Buffer.alloc(0);
     prefixHash = typeof initialState.prefixHash === 'string' ? initialState.prefixHash : null;
   } else if (Number.isSafeInteger(initialState) && initialState >= 0) {
     offset = initialState;
@@ -144,7 +154,10 @@ function createLogTail(filePath, initialState = null) {
     let st;
     try { st = statSync(filePath, { bigint: true }); }
     catch (e) {
-      if (e.code === 'ENOENT') { offset = 0; lastIno = null; lastMtimeNs = null; prefixHash = null; return []; }
+      if (e.code === 'ENOENT') {
+        offset = 0; lastIno = null; lastMtimeNs = null; lastAnchor = Buffer.alloc(0); prefixHash = null;
+        return [];
+      }
       throw e;
     }
     const size = Number(st.size);
@@ -152,7 +165,10 @@ function createLogTail(filePath, initialState = null) {
     let fd;
     try { fd = openSync(filePath, 'r'); }
     catch (e) {
-      if (e.code === 'ENOENT') { offset = 0; lastIno = null; lastMtimeNs = null; prefixHash = null; return []; }
+      if (e.code === 'ENOENT') {
+        offset = 0; lastIno = null; lastMtimeNs = null; lastAnchor = Buffer.alloc(0); prefixHash = null;
+        return [];
+      }
       throw e;
     }
     try {
@@ -163,15 +179,27 @@ function createLogTail(filePath, initialState = null) {
         || (fdSize === offset && lastMtimeNs !== null && fdSt.mtimeNs !== lastMtimeNs);
       let verifiedHasher = null;
       if (!rewritten && offset > 0) {
-        const { hasher, bytesHashed } = hashFdRange(fd, offset);
-        if (bytesHashed !== offset || (prefixHash !== null && hasher.copy().digest('hex') !== prefixHash)) {
-          rewritten = true;
-        } else {
-          verifiedHasher = hasher;
+        if (verifyFullPrefix) {
+          const { hasher, bytesHashed } = hashFdRange(fd, offset);
+          if (bytesHashed !== offset || (prefixHash !== null && hasher.copy().digest('hex') !== prefixHash)) {
+            rewritten = true;
+          } else {
+            verifiedHasher = hasher;
+          }
+        } else if (lastAnchor.length > 0) {
+          const checkBuf = Buffer.alloc(lastAnchor.length);
+          let anchorRead = 0;
+          while (anchorRead < lastAnchor.length) {
+            const n = readSync(fd, checkBuf, anchorRead, lastAnchor.length - anchorRead, offset - lastAnchor.length + anchorRead);
+            if (n <= 0) break;
+            anchorRead += n;
+          }
+          if (anchorRead !== lastAnchor.length || !checkBuf.equals(lastAnchor)) rewritten = true;
         }
       }
       if (rewritten) {
         offset = 0;
+        lastAnchor = Buffer.alloc(0);
         prefixHash = null;
         verifiedHasher = null;
       }
@@ -192,9 +220,15 @@ function createLogTail(filePath, initialState = null) {
       const { records, consumed } = parseLogBuffer(valid);
       if (consumed > 0) {
         const slice = valid.subarray(0, consumed);
-        const hasher = verifiedHasher ?? createHash('sha256');
-        hasher.update(slice);
-        prefixHash = hasher.digest('hex');
+        if (verifyFullPrefix) {
+          const hasher = verifiedHasher ?? createHash('sha256');
+          hasher.update(slice);
+          prefixHash = hasher.digest('hex');
+        } else {
+          lastAnchor = consumed >= LOG_ANCHOR_BYTES
+            ? Buffer.from(slice.subarray(consumed - LOG_ANCHOR_BYTES))
+            : Buffer.concat([lastAnchor, slice]).subarray(-LOG_ANCHOR_BYTES);
+        }
         offset += consumed;
       }
       lastIno = fdSt.ino;
@@ -247,8 +281,8 @@ export function readBoard(dir) {
     events: events.records,
     mail: mail.records,
     logOffsets: {
-      events: { offset: events.offset, ino: events.ino, mtimeNs: events.mtimeNs, prefixHash: events.prefixHash },
-      mail: { offset: mail.offset, ino: mail.ino, mtimeNs: mail.mtimeNs, prefixHash: mail.prefixHash },
+      events: { offset: events.offset, ino: events.ino, mtimeNs: events.mtimeNs, anchor: events.anchor },
+      mail: { offset: mail.offset, ino: mail.ino, mtimeNs: mail.mtimeNs, anchor: mail.anchor },
     },
   };
 }
@@ -512,11 +546,12 @@ function splitForDelivery(dir, board, target, now, options, openPrHeads, repo) {
   const acks = new Map(freshBoard.handoffs.filter(h => h.mode === 'ack').map(h => [h.id, h]));
   const confirmedDispatch = h => {
     const id = receiptAckId(target, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent);
-    let reply = acks.get(id);
-    if (!reply) {
-      const diskReply = json(join(dir, 'handoffs', id + '.json'), null);
-      if (diskReply?.mode === 'ack' && diskReply.id === id) reply = diskReply;
-    }
+    // Always check disk for `<ack>.json` so a previously invalid ack corrected during listPrs/earlier routes takes effect.
+    const diskReply = json(join(dir, 'handoffs', id + '.json'), null);
+    const snapReply = acks.get(id);
+    const reply = (diskReply?.mode === 'ack' && diskReply.id === id)
+      ? diskReply
+      : (snapReply && !isHandoffSnapshotStale(snapReply, freshBoard.handoffPaths) ? snapReply : null);
     const sentAt = items[id]?.at ?? Date.parse(h.createdAt);
     if (items[id]?.state === 'confirmed' || (reply?.fromAgent === h.toAgent && reply.toAgent === h.fromAgent
         && Date.parse(reply.createdAt) >= sentAt)) return sentAt;
@@ -690,7 +725,7 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
   const cli = fileURLToPath(new URL('./coop.mjs', import.meta.url));
   const readNewEvents = createLogTail(join(dir, 'events.jsonl'), board.logOffsets?.events);
   const readNewMail = createLogTail(join(dir, 'mail.jsonl'), board.logOffsets?.mail);
-  const readNewReviews = board.reviewError ? () => [] : createLogTail(join(dir, 'reviews.jsonl'), board.logOffsets?.reviews);
+  const readNewReviews = board.reviewError ? () => [] : createLogTail(join(dir, 'reviews.jsonl'), board.logOffsets?.reviews, { verifyFullPrefix: true });
   const liveReviewed = new Set(board.reviewed ?? []);
   let lastActivity = Math.max(lastActive(board, target.agents), target.via === 'codex' ? codexActivity(target.thread) : 0);
   const handoffByAck = new Map();
@@ -859,6 +894,9 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
       appendWakeJournal(path, { gen: walGen, items: settledEntries });
       if (batch.every(m => items[m.ack].state === 'stuck')) action = 'stuck';
       if (['failed', 'unknown', 'stuck'].includes(action)) {
+        if (deliveredMail.length) {
+          return { mail: [...deliveredMail, ...batchIds], deliveredMail, failedMail: batchIds, prs: [], action, attempted: true };
+        }
         return { mail: batchIds, prs: [], action, attempted: true };
       }
       deliveredMail.push(...batchIds);
@@ -980,9 +1018,37 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
       } else if (receipts) {
         const delivery = await receiptPass({ dir, path, target, board, options, now, config, dry, send });
         attempted = delivery.attempted;
-        row = { action: delivery.action, ...(delivery.why ? { why: delivery.why } : {}), mail: delivery.mail, prs: delivery.prs };
+        row = {
+          action: delivery.action,
+          ...(delivery.why ? { why: delivery.why } : {}),
+          mail: delivery.mail,
+          ...(delivery.deliveredMail ? { deliveredMail: delivery.deliveredMail } : {}),
+          ...(delivery.failedMail ? { failedMail: delivery.failedMail } : {}),
+          prs: delivery.prs,
+        };
       } else {
-        const result = decide({ target, board, prs, global: json(join(home, 'global.json'), null), memory, now, options,
+        // When a receipt-capable route is temporarily in architect mode, exclude already accepted/ambiguous
+        // same-session receipts from decide() so queued mail/handoffs are never resent alongside PR notices.
+        const receiptTarget = target.architect ? receiptIdentityTarget(target) : null;
+        let decideBoard = board;
+        if (receiptTarget && memory?.items && typeof memory.items === 'object' && !Array.isArray(memory.items)) {
+          const isRetainedDispatched = (kind, id, createdAt, from, to) => {
+            const ack = receiptAckId(receiptTarget, kind, id, createdAt, from, to);
+            const item = ack ? memory.items[ack] : null;
+            return Boolean(item && item.state !== 'failed' && !(item.state === 'stuck' && !item.queued));
+          };
+          decideBoard = {
+            ...board,
+            handoffs: board.handoffs.filter(h => !target.agents.includes(h.toAgent)
+              || !isRetainedDispatched('handoff', h.id, h.createdAt, h.fromAgent, h.toAgent)),
+            mail: board.mail.filter(m => {
+              const effTo = m.to === 'all' ? target.agents[0] : m.to;
+              if (!target.agents.includes(effTo) || !Number.isFinite(Number(m.at))) return true;
+              return !isRetainedDispatched('mail', m.id, new Date(Number(m.at)).toISOString(), m.from, effTo);
+            }),
+          };
+        }
+        const result = decide({ target, board: decideBoard, prs, global: json(join(home, 'global.json'), null), memory, now, options,
           busyAt: target.via === 'codex' ? codexActivity(target.thread) : 0 });
         let action = result.action;
         let why = result.why;

@@ -2996,7 +2996,9 @@ test('regression: temporary architect-mode send preserves receipt history so ret
   assert.equal(listPrsCalls, 1, 'architect pass must execute listPrs when repo is configured');
   assert.equal(r2.action, 'send');
   assert.deepEqual(r2.prs, [99], 'architect send must target untested PR #99');
+  assert.deepEqual(r2.mail, [], 'architect pass must exclude already-queued same-session receipt mail');
   assert.equal(sent2.length, 1);
+  assert.equal(sent2[0].includes('keep-receipt-1'), false, 'architect notice must not resend already-queued mail');
 
   // Pass 3: switch back to the original receipt route (architect: false) -> keep-receipt-1 must NOT replay!
   put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [baseRoute], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
@@ -3007,4 +3009,219 @@ test('regression: temporary architect-mode send preserves receipt history so ret
   const mem = JSON.parse(readFileSync(join(dir, 'wake/ag-arch-toggle.json'), 'utf8'));
   assert.equal(mem.work, undefined, 'temporary architect work fields must be cleaned when returning to receipt mode');
   assert.equal(Object.values(mem.items).some(i => i.id === 'keep-receipt-1' && i.state === 'queued'), true);
+
+  // Also verify a capped primary review dispatched in receipt mode is NOT relaunched in the pool when toggled to architect: true with higher cap.
+  const fPool = fixture(t);
+  const shaCap = 'f'.repeat(40);
+  const poolBase = {
+    name: 'ag-arch-pool',
+    via: 'antigravity',
+    conversation: 'conv-arch-pool',
+    agents: ['antigravity'],
+    directOnly: true,
+    reviewPool: { reviewer: 'antigravity', maxParallel: 2, base: 'origin/main', maxPerDay: 1 },
+  };
+  fPool.put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [poolBase], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+  mkdirSync(join(fPool.dir, 'wake/reviews'), { recursive: true });
+  // Exhaust daily pool quota (1/1) so pass 1 falls back to the primary receipt route.
+  writeFileSync(join(fPool.dir, 'wake/reviews/ag-arch-pool.json'), JSON.stringify({ day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} }));
+  fPool.put('handoffs/capped-rev.json', {
+    id: 'capped-rev', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: shaCap,
+    createdAt: new Date(now - 20_000).toISOString(), goal: 'capped primary review',
+  });
+  let poolLaunches = 0;
+  const [p1] = (await wake.pass(fPool.dir, {}, {
+    send: async () => ({ queued: true }),
+    session: async () => { poolLaunches++; return JSON.stringify({ sha: shaCap, verdict: 'approve', summary: 'x' }); },
+  })).report;
+  assert.equal(p1.action, 'queued');
+  assert.deepEqual(p1.mail, ['capped-rev']);
+  assert.equal(poolLaunches, 0);
+
+  // Toggle architect: true and raise reviewPool.maxPerDay to 5: retained receipt must still prevent a pool relaunch or duplicate send!
+  fPool.put('wake.json', JSON.stringify({
+    repo: 'owner/test-repo',
+    targets: [{ ...poolBase, architect: true, reviewPool: { ...poolBase.reviewPool, maxPerDay: 5 } }],
+    options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 },
+  }));
+  const archPoolNotices = [];
+  const [p2] = (await wake.pass(fPool.dir, {}, {
+    send: async (_, text) => { archPoolNotices.push(text); return { queued: true }; },
+    listPrs: async () => [{ number: 101, headRefOid: '1'.repeat(40), title: 'Architect PR', isDraft: false }],
+    session: async () => { poolLaunches++; return JSON.stringify({ sha: shaCap, verdict: 'approve', summary: 'should not launch' }); },
+  })).report;
+  assert.equal(poolLaunches, 0, 'retained same-session receipt must block pool relaunch during architect mode even if cap rises');
+  assert.deepEqual(p2.prs, [101]);
+  assert.equal(archPoolNotices.some(n => n.includes('capped-rev')), false, 'architect send must not resend already-queued review');
+});
+
+test('regression: review-pool scheduling revalidates corrected existing acknowledgement during listPrs', async (t) => {
+  const { dir, put } = fixture(t);
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const sha = 'a'.repeat(40);
+  const createdAt = new Date(now - 30_000).toISOString();
+  put('wake.json', JSON.stringify({
+    repo: 'owner/test-repo',
+    targets: [{
+      name: 'ag-corr-ack',
+      via: 'antigravity',
+      conversation: 'conv-corr-ack',
+      agents: ['antigravity'],
+      directOnly: true,
+      reviewPool: { reviewer: 'antigravity', maxParallel: 2, base: 'origin/main', maxPerDay: 5 },
+    }],
+    options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 },
+  }));
+  put('handoffs/pr204-corr.json', {
+    id: 'pr204-corr', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: sha,
+    createdAt, goal: 'Review PR #204',
+  });
+  const ackId = 'wake-ack-' + createHash('sha256')
+    .update(JSON.stringify([['antigravity', 'conv-corr-ack'], 'handoff', 'pr204-corr', createdAt, 'codex', 'antigravity']))
+    .digest('hex').slice(0, 16);
+  // Initially seed an INVALID ack (wrong sender) so it is present in initial board.handoffs / acks Map.
+  put(`handoffs/${ackId}.json`, {
+    id: ackId, fromAgent: 'wrong-sender', toAgent: 'codex', mode: 'ack',
+    createdAt: new Date(now - 10_000).toISOString(), goal: 'Invalid initial ack',
+  });
+
+  let launches = 0;
+  const [row] = (await wake.pass(dir, {}, {
+    send: async () => ({ queued: true }),
+    listPrs: async () => {
+      // Correct the existing ack file in place during listPrs (after initial readBoard, before splitForDelivery/scheduleReviews).
+      put(`handoffs/${ackId}.json`, {
+        id: ackId, fromAgent: 'antigravity', toAgent: 'codex', mode: 'ack',
+        createdAt: new Date(now + 1000).toISOString(), goal: 'Corrected valid ack',
+      });
+      return [{ number: 204, headRefOid: sha, state: 'OPEN' }];
+    },
+    session: async () => { launches++; return JSON.stringify({ sha, verdict: 'approve', summary: 'should not run' }); },
+  })).report;
+
+  assert.equal(launches, 0, 'corrected existing ack during listPrs must prevent review-pool launch');
+  assert.equal((row.reviews ?? []).length, 0);
+});
+
+test('regression: multi-batch failure preserves earlier delivered batches in report and audit log', async (t) => {
+  const { dir, put, step } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const route = { name: 'ag-partial-fail', via: 'antigravity', conversation: 'conv-partial-fail', agents: ['antigravity'], directOnly: true };
+  put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+  const total = 175;
+  const mailLines = [];
+  for (let i = 0; i < total; i++) {
+    mailLines.push(JSON.stringify({ id: `pf-${i}`, to: 'antigravity', from: 'codex', kind: 'question', text: `item ${i}`, at: now - (total - i) * 10 }));
+  }
+  put('mail.jsonl', mailLines.join('\n') + '\n');
+
+  let calls = 0;
+  const row = await step(async () => {
+    calls++;
+    if (calls === 2) {
+      const err = new Error('batch 2 launch ENOENT');
+      err.code = 'ENOENT';
+      throw err;
+    }
+    return { queued: true };
+  });
+
+  assert.equal(calls, 2);
+  assert.equal(row.action, 'failed');
+  assert.ok(Array.isArray(row.deliveredMail) && row.deliveredMail.length > 0, 'earlier successful batch must be reported in deliveredMail');
+  assert.ok(Array.isArray(row.failedMail) && row.failedMail.length > 0, 'failed batch must be reported in failedMail');
+  assert.equal(row.deliveredMail.length + row.failedMail.length, total);
+  assert.equal(row.mail.length, total, 'row.mail must preserve both delivered and failed batches');
+
+  const logEntries = readFileSync(join(dir, 'wake/log.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.equal(logEntries.length, 1);
+  assert.equal(logEntries[0].mail.length, total, 'audit log must preserve earlier delivered batches on partial failure');
+  assert.deepEqual(logEntries[0].deliveredMail, row.deliveredMail);
+  assert.deepEqual(logEntries[0].failedMail, row.failedMail);
+});
+
+test('regression: multi-batch drain stays linear in event log reads even when unrelated events are appended on every batch', async (t) => {
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const measureGrowingEventReads = async (count) => {
+    const { dir, put, step } = fixture(t);
+    const now = Date.now();
+    const name = `ag-grow-ev-${count}`;
+    put('wake.json', JSON.stringify({
+      targets: [{ name, via: 'antigravity', conversation: `conv-grow-ev-${count}`, agents: ['antigravity'], directOnly: true }],
+      options: { quietSec: 60, retryMin: 10, maxTries: 2, maxPerDay: 100 },
+    }));
+    const mailLines = [];
+    const eventLines = [];
+    for (let i = 0; i < count; i++) {
+      mailLines.push(JSON.stringify({ id: `ge-${i}`, to: 'antigravity', from: 'codex', kind: 'question', text: `payload ${i} ${'b'.repeat(60)}`, at: now - 120_000 - (count - i) * 10 }));
+      eventLines.push(JSON.stringify({ ts: new Date(now - 120_000 - (count - i) * 10).toISOString(), type: 'handoff_written', fromAgent: 'codex', toAgent: 'antigravity', id: `gev-${i}` }));
+    }
+    put('mail.jsonl', mailLines.join('\n') + '\n');
+    put('events.jsonl', eventLines.join('\n') + '\n');
+
+    const eventsPath = join(dir, 'events.jsonl');
+    const origOpen = fs.openSync;
+    const origReadSync = fs.readSync;
+    const origClose = fs.closeSync;
+    const trackedFds = new Set();
+    let eventReadBytes = 0;
+    let sendCalls = 0;
+    fs.openSync = (file, flags, mode) => {
+      const fd = origOpen(file, flags, mode);
+      if (file === eventsPath) trackedFds.add(fd);
+      return fd;
+    };
+    fs.readSync = (fd, ...rest) => {
+      const n = origReadSync(fd, ...rest);
+      if (trackedFds.has(fd) && n > 0) eventReadBytes += n;
+      return n;
+    };
+    fs.closeSync = (fd) => {
+      trackedFds.delete(fd);
+      return origClose(fd);
+    };
+    syncBuiltinESMExports();
+    try {
+      const row = await step(async () => {
+        sendCalls++;
+        // Append one unrelated event on EVERY batch send (tests growing append-only events.jsonl).
+        fs.appendFileSync(eventsPath, JSON.stringify({ ts: new Date(now - 1000).toISOString(), type: 'handoff_written', fromAgent: 'codex', toAgent: 'grok', id: `batch-${sendCalls}` }) + '\n');
+        return { queued: true };
+      });
+      assert.equal(row.action, 'queued');
+      assert.equal(row.mail.length, count);
+      assert.ok(sendCalls >= 2);
+    } finally {
+      fs.openSync = origOpen;
+      fs.readSync = origReadSync;
+      fs.closeSync = origClose;
+      syncBuiltinESMExports();
+    }
+    return eventReadBytes;
+  };
+
+  const bytes150 = await measureGrowingEventReads(150);
+  const bytes600 = await measureGrowingEventReads(600);
+  assert.ok(bytes150 > 0);
+  const ratio = bytes600 / bytes150;
+  assert.ok(ratio < 5.5, `expected linear event reads (~4x) under per-batch appends, got ${ratio.toFixed(2)}x (${bytes150} -> ${bytes600})`);
 });

@@ -211,6 +211,18 @@ export function commitWakeMemory(path, memory, writeFn = null) {
 
 export const hasWakeJournal = (path) => existsSync(path + '.wal');
 
+/** Underlying receipt-capable route identity (preserving Codex thread / Antigravity conversation even when temporarily in `architect: true` mode). */
+export function receiptIdentityTarget(target) {
+  if (!target) return null;
+  if (target.via === 'codex' && typeof target.thread === 'string' && target.thread.trim()) {
+    return target.architect ? { ...target, architect: false } : target;
+  }
+  if (target.via === 'antigravity' && typeof target.conversation === 'string' && target.conversation.trim()) {
+    return target.architect ? { ...target, architect: false } : target;
+  }
+  return null;
+}
+
 /** Durable adapter-scoped session ID for receipt routes (`codex:<thread>` or `antigravity:<conversation>`). */
 export function receiptSessionId(target) {
   if (!target || target.architect) return null;
