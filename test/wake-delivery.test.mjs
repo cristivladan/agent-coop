@@ -969,3 +969,65 @@ test('regression: changing or unverified Antigravity conversation during upgrade
     assert.equal(Object.values(mem.items).some(i => i.migrated), false, `${name} must not mark work migrated for unverified/changed conversation`);
   }
 });
+
+test('regression: switching Antigravity conversations with retained memory scopes idle action and health to current session while preserving history', async (t) => {
+  const { dir, configure, handoff, sent, step } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const baseRoute = {
+    name: 'ag-session-idle',
+    via: 'antigravity',
+    conversation: 'conv-idle-1',
+    agents: ['antigravity'],
+    directOnly: true,
+  };
+  configure([baseRoute]);
+  handoff('msg-shared', { fromAgent: 'codex', toAgent: 'antigravity', goal: 'Delivered to old then new session' });
+
+  const sendOk = async (_, text) => { sent.push(text); return { queued: true }; };
+  // Session 1 receives msg-shared and NEVER acknowledges it.
+  const s1 = await step(sendOk);
+  assert.equal(s1.action, 'queued');
+  assert.equal(sent.length, 1);
+  const oldAck = sent[0].match(/wake-ack-[a-f0-9]+/)?.[0];
+  assert.ok(oldAck);
+
+  // Switch to session 2 WITHOUT deleting wake/ag-session-idle.json.
+  configure([{ ...baseRoute, conversation: 'conv-idle-2' }]);
+  // First verify a current-session launch failure is NOT masked by session 1's queued entry on the subsequent idle pass.
+  const failOnce = await step(async () => { throw Object.assign(new Error('missing binary'), { code: 'ENOENT' }); });
+  assert.equal(failOnce.action, 'failed');
+  const maskedCheck = await step(sendOk);
+  assert.equal(maskedCheck.action, 'failed', 'old-session queued entry must not mask current-session failed status');
+  assert.deepEqual(maskedCheck.mail, ['msg-shared']);
+
+  // Age session 2's failed entry past retryMin so session 2 succeeds and receives its own wake-ack.
+  const memFile = join(dir, 'wake/ag-session-idle.json');
+  const memRetry = JSON.parse(readFileSync(memFile, 'utf8'));
+  const newAck = Object.keys(memRetry.items).find(k => k !== oldAck);
+  assert.ok(newAck);
+  memRetry.items[newAck].at -= 120_000;
+  writeFileSync(memFile, JSON.stringify(memRetry));
+
+  const s2 = await step(sendOk);
+  assert.equal(s2.action, 'queued');
+  assert.equal(sent.length, 2);
+
+  // Acknowledge ONLY session 2's delivery (session 1's delivery remains unacknowledged in memory).
+  handoff(newAck, { mode: 'ack', fromAgent: 'antigravity', toAgent: 'codex' });
+  const settled = await step(sendOk);
+  assert.equal(settled.action, 'none', 'route must report none once current session acknowledges even with unacked old-session history');
+  assert.deepEqual(settled.mail, []);
+
+  // Dry-run wakeHealth must also omit stale old-session entries while preserving historical records on disk.
+  const [dry] = (await wake.pass(dir, { 'dry-run': true }, { send: async () => { throw new Error('dry'); } })).report;
+  assert.equal(dry.action, 'none');
+  assert.equal(dry.delivery, '');
+  const finalMem = JSON.parse(readFileSync(memFile, 'utf8'));
+  assert.ok(finalMem.items[oldAck], 'historical old-session delivery record must still be preserved');
+  assert.equal(finalMem.items[newAck]?.state, 'confirmed');
+});

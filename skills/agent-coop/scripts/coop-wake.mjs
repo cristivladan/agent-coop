@@ -14,7 +14,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
-import { claimWorker, isLegacyDeliveryMemory, loadWakeConfig, readJson, receiptSessionId, wakeHealth } from './wake-state.mjs';
+import { claimWorker, isLegacyDeliveryMemory, loadWakeConfig, readJson, receiptMatchesSession, receiptSessionId, wakeHealth } from './wake-state.mjs';
 import { syncState } from './coop-sync.mjs';
 import { atomicWriteJson as write } from './coop.mjs';
 import { canDeliver, codexActivity, deliver, unreachableReason } from './wake-adapters.mjs';
@@ -506,9 +506,11 @@ async function receiptPass({ dir, path, target, board, rawBoard = board, reviews
     }
   }
   const provenLimitIdentities = {};
+  const currentSessionAcks = new Set();
   const due = [];
   for (const m of all) {
     const ack = 'wake-ack-' + hash([sessionId, m.kind, m.id, m.createdAt, m.from, m.to]);
+    currentSessionAcks.add(ack);
     const entry = items[ack];
     const identity = m.kind === 'handoff' ? JSON.stringify([sessionId, 'handoff', m.id, m.createdAt, m.from, m.to]) : null;
     const ledgerAcceptedAt = trustedLimitAccepted && identity ? trustedLimitAccepted.get(identity) : undefined;
@@ -517,7 +519,7 @@ async function receiptPass({ dir, path, target, board, rawBoard = board, reviews
       // Preserve legacy acceptance in a non-replaying, unconfirmed state; only a matching receipt confirms it.
       const state = now - acceptedAt >= options.retryMin * 60000 ? 'unconfirmed' : 'queued';
       items[ack] = { id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt),
-        at: acceptedAt, queued: true, migrated: true, state };
+        at: acceptedAt, queued: true, migrated: true, session: sessionId, state };
       if (!confirm(ack, items[ack])) dirty = true;
       if (migratedAccepted?.has(ack) && identity) {
         for (const limitId of limitFallbacksByHandoffId.get(m.id) ?? []) {
@@ -528,7 +530,7 @@ async function receiptPass({ dir, path, target, board, rawBoard = board, reviews
     }
     // The local worker state can disappear while the board still has the receipt.
     if (!entry && acks.has(ack) && confirm(ack, {
-      id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt),
+      id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt), session: sessionId,
     })) continue;
     if (!entry || (entry.state === 'failed' && now - entry.at >= options.retryMin * 60000)) {
       due.push({ ...m, ack });
@@ -547,7 +549,10 @@ async function receiptPass({ dir, path, target, board, rawBoard = board, reviews
     }
   }
   if (dirty && !dry) write(path, memory);
-  const open = Object.values(items).filter(i => !['confirmed', 'reviewed'].includes(i.state));
+  const open = Object.entries(items)
+    .filter(([ack, i]) => (currentSessionAcks.has(ack) || receiptMatchesSession(ack, i, sessionId))
+      && !['confirmed', 'reviewed'].includes(i.state))
+    .map(([, i]) => i);
   const idle = { action: open[0]?.state ?? 'none', mail: open.map(i => i.id), prs: [] };
   if (!due.length) return idle;
   const cli = fileURLToPath(new URL('./coop.mjs', import.meta.url));
@@ -555,7 +560,7 @@ async function receiptPass({ dir, path, target, board, rawBoard = board, reviews
   if (oversized.length && !dry) {
     for (const m of oversized) {
       items[m.ack] = { id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt),
-        at: now, tries: options.maxTries, state: 'stuck', reason: 'oversized' };
+        at: now, tries: options.maxTries, state: 'stuck', reason: 'oversized', session: sessionId };
     }
     write(path, memory);
   }
@@ -570,7 +575,7 @@ async function receiptPass({ dir, path, target, board, rawBoard = board, reviews
   if (dry) return { ...result, action: 'send' };
   for (const m of batch) {
     items[m.ack] = { id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt),
-      at: now, tries: (items[m.ack]?.tries ?? 0) + 1, state: 'sending' };
+      at: now, tries: (items[m.ack]?.tries ?? 0) + 1, state: 'sending', session: sessionId };
   }
   memory.sent++;
   // Persist the intent before spawning. A crash in this window must not replay a possibly accepted message.
@@ -768,7 +773,7 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
       if (board.reviewError) row.reviewError = board.reviewError;
       const attention = [reviewAttention(board, reviews, Boolean(flags['review-only'])), supersededNotice(reviews)].filter(Boolean).join(' / ');
       if (attention) row.reviewAttention = attention;
-      const reported = { target: target.name, ...row, ...(dry ? wakeHealth(dir, target.name, now) : {}) };
+      const reported = { target: target.name, ...row, ...(dry ? wakeHealth(dir, target.name, now, receiptSessionId(target)) : {}) };
       report.push(reported);
       if (!dry) {
         const heartbeat = () => {

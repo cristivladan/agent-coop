@@ -13,7 +13,7 @@ import { pathToFileURL } from 'node:url';
 
 import { getNodeId, sanitizeNodeId } from './coop-sync.mjs';
 import { readBoard } from './coop-wake.mjs';
-import { loadWakeConfig, wakeHealth } from './wake-state.mjs';
+import { loadWakeConfig, receiptSessionId, wakeHealth } from './wake-state.mjs';
 
 const MIN = 60_000;
 /** An agent is listed while it holds something or did something in this time. */
@@ -483,7 +483,7 @@ function gather(dir, flags, now = Date.now()) {
     const config = loadWakeConfig(dir);
     wakeConfig = 'wake.json · ' + config.targets.length + ' routes';
     targets = summarizeWakeTargets(config).map((t, i) => {
-      const health = wakeHealth(dir, config.targets[i].name, now);
+      const health = wakeHealth(dir, config.targets[i].name, now, receiptSessionId(config.targets[i]));
       return { ...t, service: clean(health.service, 100), delivery: clean(health.delivery, 320), receipt: clean(health.receipt, 150) };
     });
   } catch (e) { wakeConfig = e.message; }

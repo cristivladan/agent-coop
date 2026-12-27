@@ -1,5 +1,5 @@
 // Local configuration, worker ownership and sanitized dashboard diagnostics.
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, readdirSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -18,6 +18,18 @@ export function receiptSessionId(target) {
   if (target.via === 'codex' && typeof target.thread === 'string' && target.thread.trim()) return target.thread;
   if (target.via === 'antigravity' && typeof target.conversation === 'string' && target.conversation.trim()) return target.conversation;
   return null;
+}
+
+/** True when a stored receipt entry belongs to `sessionId` (explicit session field or legacy hash match). */
+export function receiptMatchesSession(ack, item, sessionId) {
+  if (!sessionId) return true;
+  if (typeof item?.session === 'string') return item.session === sessionId;
+  if (!Number.isFinite(item?.created)) return false;
+  const createdAt = new Date(item.created).toISOString();
+  const keyFor = (kind) => 'wake-ack-' + createHash('sha256')
+    .update(JSON.stringify([sessionId, kind, item.id, createdAt, item.from, item.to]))
+    .digest('hex').slice(0, 16);
+  return ack === keyFor('handoff') || ack === keyFor('mail');
 }
 
 /** True when a wake state file still holds pre-receipt activity-based delivery memory. */
@@ -121,14 +133,16 @@ export function claimWorker(home, name) {
   } catch (e) { release(stage, id); throw e; }
 }
 
-export function wakeHealth(dir, name, now) {
+export function wakeHealth(dir, name, now, sessionId = null) {
   const home = join(dir, 'wake');
   try {
     const beat = readJson(join(home, name + '.service.json'), null);
     const memory = readJson(join(home, name + '.json'), null);
     const running = beat && alive(beat.pid) && now - beat.at < 2 * beat.intervalSec * 1000 + 30000;
     const service = beat ? (running ? 'Running' : 'Stopped') + ' · ' + new Date(beat.at).toISOString() : 'No heartbeat';
-    const pending = Object.values(memory?.items ?? {}).filter(i => !['confirmed', 'reviewed'].includes(i.state));
+    const pending = Object.entries(memory?.items ?? {})
+      .filter(([ack, i]) => receiptMatchesSession(ack, i, sessionId) && !['confirmed', 'reviewed'].includes(i.state))
+      .map(([, i]) => i);
     const states = pending.slice(0, 4).map(i => (i.state === 'resume_failed' ? 'queued · ' : '') + i.state + ' · ' + i.id);
     if (pending.length > 4) states.push('+' + (pending.length - 4));
     if (running && beat.reviews) states.push(beat.reviews);
