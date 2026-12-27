@@ -725,16 +725,22 @@ test('legacy migration handles a large unmatched backlog in linear time and boun
   const WIN_CMD_LIMIT = 32_767;
   const OVERHEAD_CHARS = 512;
   const delivered = new Set();
+  const sendErrors = [];
   let failOnce = true;
   const sendBounded = async (_, text) => {
-    assert.ok(text.length + OVERHEAD_CHARS <= WIN_CMD_LIMIT, `notice length ${text.length} exceeds Windows command-line limit`);
-    assert.ok(text.length <= wake.MAX_RECEIPT_NOTICE_CHARS, `notice length ${text.length} exceeds MAX_RECEIPT_NOTICE_CHARS`);
+    if (text.length + OVERHEAD_CHARS > WIN_CMD_LIMIT) {
+      sendErrors.push(`notice length ${text.length} exceeds Windows command-line limit`);
+    }
+    if (text.length > wake.MAX_RECEIPT_NOTICE_CHARS) {
+      sendErrors.push(`notice length ${text.length} exceeds MAX_RECEIPT_NOTICE_CHARS`);
+    }
     // Fail the second batch once with ENOENT to verify independent per-batch state without harming later batches.
     if (sent.length === 1 && failOnce) {
       failOnce = false;
       throw Object.assign(new Error('transient launch failure'), { code: 'ENOENT' });
     }
     sent.push(text);
+    for (const [, id] of text.matchAll(/For (backlog-\d+) use --from/g)) delivered.add(id);
     return { queued: true };
   };
 
@@ -743,8 +749,11 @@ test('legacy migration handles a large unmatched backlog in linear time and boun
   let failedBatchSeen = false;
   while (batches < 30) {
     batches++;
+    const sentBefore = sent.length;
     const row = await step(sendBounded);
+    assert.deepEqual(sendErrors, [], 'every sent notice must stay within CLI and MAX_RECEIPT_NOTICE_CHARS bounds');
     if (row.action === 'failed') {
+      assert.equal(failedBatchSeen, false, 'only the single injected ENOENT batch should fail');
       failedBatchSeen = true;
       // Age only the failed batch past retryMin so it retries independently on a subsequent pass.
       const memFile = join(dir, 'wake/ag-large-backlog.json');
@@ -755,17 +764,13 @@ test('legacy migration handles a large unmatched backlog in linear time and boun
       writeFileSync(memFile, JSON.stringify(mem));
       continue;
     }
-    if (row.action === 'queued' && sent.length > 0 && batches > 1 && row.mail.every(id => delivered.has(id))) break;
-    let added = 0;
-    for (const id of row.mail) {
-      if (!delivered.has(id)) { delivered.add(id); added++; }
-    }
-    if (added === 0) break;
+    assert.equal(row.action, 'queued', `unexpected action ${row.action} during backlog delivery`);
+    if (sent.length === sentBefore) break;
   }
   const elapsedMs = Date.now() - started;
   assert.equal(failedBatchSeen, true);
   assert.ok(sent.length > 1, '400-item backlog must split across multiple bounded batches');
-  assert.equal(delivered.size, count, 'every single item in the 400-item backlog must eventually be delivered');
+  assert.equal(delivered.size, count, 'every single item in the 400-item backlog must be delivered by sendBounded');
   assert.ok(elapsedMs < 5000, `expected linear batched migration under 5s for ${count} items, took ${elapsedMs}ms`);
 });
 
@@ -1030,4 +1035,56 @@ test('regression: switching Antigravity conversations with retained memory scope
   const finalMem = JSON.parse(readFileSync(memFile, 'utf8'));
   assert.ok(finalMem.items[oldAck], 'historical old-session delivery record must still be preserved');
   assert.equal(finalMem.items[newAck]?.state, 'confirmed');
+});
+
+test('regression: switching a route from Codex to Antigravity with the same ID and alias uses a disjoint receipt namespace while preserving Codex keys', async (t) => {
+  const { dir, configure, handoff, sent, step } = fixture(t);
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const sharedSession = 'shared-session-id-42';
+  const createdAt = new Date(Date.now() - 2000).toISOString();
+  handoff('cross-adapter-msg', { fromAgent: 'sender', toAgent: 'peer', createdAt, goal: 'Must deliver after adapter switch' });
+
+  // Step 1: Route starts on Codex and delivers + confirms with the legacy/existing raw-thread Codex ack key.
+  configure([{
+    name: 'shared-route',
+    via: 'codex',
+    thread: sharedSession,
+    agents: ['peer'],
+    directOnly: true,
+  }]);
+  const sendOk = async (_, text) => { sent.push(text); return { queued: true }; };
+  const codexRow = await step(sendOk);
+  assert.equal(codexRow.action, 'queued');
+  assert.equal(sent.length, 1);
+  const expectedCodexAck = 'wake-ack-' + createHash('sha256')
+    .update(JSON.stringify([sharedSession, 'handoff', 'cross-adapter-msg', createdAt, 'sender', 'peer']))
+    .digest('hex').slice(0, 16);
+  assert.match(sent[0], new RegExp(expectedCodexAck), 'Codex receipt keys must remain backward-compatible');
+  handoff(expectedCodexAck, { mode: 'ack', fromAgent: 'peer', toAgent: 'sender' });
+  assert.equal((await step(sendOk)).action, 'none');
+
+  // Step 2: Switch the same route name, session ID, and alias to Antigravity while retaining route memory and board ack.
+  configure([{
+    name: 'shared-route',
+    via: 'antigravity',
+    conversation: sharedSession,
+    agents: ['peer'],
+    directOnly: true,
+  }]);
+  const agRow = await step(sendOk);
+  assert.equal(agRow.action, 'queued', 'Antigravity must not reuse Codex receipt key for the same session ID');
+  assert.deepEqual(agRow.mail, ['cross-adapter-msg']);
+  assert.equal(sent.length, 2);
+  const agAck = sent[1].match(/wake-ack-[a-f0-9]+/)?.[0];
+  assert.ok(agAck && agAck !== expectedCodexAck, 'Antigravity ack key must be namespaced separately from Codex');
+
+  handoff(agAck, { mode: 'ack', fromAgent: 'peer', toAgent: 'sender' });
+  const settled = await step(sendOk);
+  assert.equal(settled.action, 'none');
 });

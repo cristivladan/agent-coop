@@ -12,24 +12,50 @@ export function readJson(file, fallback) {
   }
 }
 
-/** Durable session ID for routes using per-ID wake-ack receipts (Codex thread or Antigravity conversation). */
+/** Durable adapter-scoped session ID for receipt routes (`codex:<thread>` or `antigravity:<conversation>`). */
 export function receiptSessionId(target) {
   if (!target || target.architect) return null;
-  if (target.via === 'codex' && typeof target.thread === 'string' && target.thread.trim()) return target.thread;
-  if (target.via === 'antigravity' && typeof target.conversation === 'string' && target.conversation.trim()) return target.conversation;
+  if (target.via === 'codex' && typeof target.thread === 'string' && target.thread.trim()) {
+    return 'codex:' + target.thread;
+  }
+  if (target.via === 'antigravity' && typeof target.conversation === 'string' && target.conversation.trim()) {
+    return 'antigravity:' + target.conversation;
+  }
   return null;
 }
 
-/** True when a stored receipt entry belongs to `sessionId` (explicit session field or legacy hash match). */
-export function receiptMatchesSession(ack, item, sessionId) {
+/** Hash namespace: raw thread string for Codex (preserving existing keys), array tuple for Antigravity (disjoint from any string). */
+export function receiptNamespace(target) {
+  if (!target || target.architect) return null;
+  if (target.via === 'codex' && typeof target.thread === 'string' && target.thread.trim()) return target.thread;
+  if (target.via === 'antigravity' && typeof target.conversation === 'string' && target.conversation.trim()) {
+    return ['antigravity', target.conversation];
+  }
+  return null;
+}
+
+/** Canonical JSON identity tuple for a receipt-tracked item on `target`. */
+export function receiptIdentity(target, kind, id, createdAt, from, to) {
+  const ns = receiptNamespace(target);
+  return ns === null ? null : JSON.stringify([ns, kind, id, createdAt, from, to]);
+}
+
+/** Canonical per-ID `wake-ack-*` receipt key for a target route and board item. */
+export function receiptAckId(target, kind, id, createdAt, from, to) {
+  const identity = receiptIdentity(target, kind, id, createdAt, from, to);
+  if (identity === null) return null;
+  return 'wake-ack-' + createHash('sha256').update(identity).digest('hex').slice(0, 16);
+}
+
+/** True when a stored receipt entry belongs to `target`'s current session (explicit session field or legacy hash match). */
+export function receiptMatchesSession(ack, item, target) {
+  const sessionId = receiptSessionId(target);
   if (!sessionId) return true;
   if (typeof item?.session === 'string') return item.session === sessionId;
   if (!Number.isFinite(item?.created)) return false;
   const createdAt = new Date(item.created).toISOString();
-  const keyFor = (kind) => 'wake-ack-' + createHash('sha256')
-    .update(JSON.stringify([sessionId, kind, item.id, createdAt, item.from, item.to]))
-    .digest('hex').slice(0, 16);
-  return ack === keyFor('handoff') || ack === keyFor('mail');
+  return ack === receiptAckId(target, 'handoff', item.id, createdAt, item.from, item.to)
+    || ack === receiptAckId(target, 'mail', item.id, createdAt, item.from, item.to);
 }
 
 /** True when a wake state file still holds pre-receipt activity-based delivery memory. */
@@ -133,7 +159,7 @@ export function claimWorker(home, name) {
   } catch (e) { release(stage, id); throw e; }
 }
 
-export function wakeHealth(dir, name, now, sessionId = null) {
+export function wakeHealth(dir, name, now, target = null) {
   const home = join(dir, 'wake');
   try {
     const beat = readJson(join(home, name + '.service.json'), null);
@@ -141,7 +167,7 @@ export function wakeHealth(dir, name, now, sessionId = null) {
     const running = beat && alive(beat.pid) && now - beat.at < 2 * beat.intervalSec * 1000 + 30000;
     const service = beat ? (running ? 'Running' : 'Stopped') + ' · ' + new Date(beat.at).toISOString() : 'No heartbeat';
     const pending = Object.entries(memory?.items ?? {})
-      .filter(([ack, i]) => receiptMatchesSession(ack, i, sessionId) && !['confirmed', 'reviewed'].includes(i.state))
+      .filter(([ack, i]) => receiptMatchesSession(ack, i, target) && !['confirmed', 'reviewed'].includes(i.state))
       .map(([, i]) => i);
     const states = pending.slice(0, 4).map(i => (i.state === 'resume_failed' ? 'queued · ' : '') + i.state + ' · ' + i.id);
     if (pending.length > 4) states.push('+' + (pending.length - 4));

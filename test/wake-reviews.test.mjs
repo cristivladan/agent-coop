@@ -2993,7 +2993,7 @@ test('regression: legacy migration preserves fallback timestamp adjustment when 
   const mem = JSON.parse(readFileSync(join(dir, 'wake/ag-adjusted-fallback.json'), 'utf8'));
   assert.deepEqual(Object.values(mem.items).filter(i => i.migrated).map(i => i.id).sort(), ['pr88-capped', 'sib-after-reply']);
   const ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/ag-adjusted-fallback.json'), 'utf8'));
-  const expectedIdentity = JSON.stringify(['conv-adjusted-1', 'handoff', 'pr88-capped', origCreatedAt, 'codex', 'antigravity']);
+  const expectedIdentity = JSON.stringify([['antigravity', 'conv-adjusted-1'], 'handoff', 'pr88-capped', origCreatedAt, 'codex', 'antigravity']);
   assert.equal(ledger.limitFallbackHandoffs?.[jobId], expectedIdentity, 'persisted identity must retain original handoff createdAt');
 
   // Deleting target memory post-migration must still recognize pr88-capped by its original identity.
@@ -3027,7 +3027,7 @@ test('regression: failed proven fallback identity write during legacy migration 
   const { createHash } = await import('node:crypto');
   const jobId = createHash('sha256').update(JSON.stringify(['codex', 'antigravity', sha]).toLowerCase()).digest('hex');
   const legacyWork = createHash('sha256').update(JSON.stringify([['pr89-retry'], null])).digest('hex').slice(0, 16);
-  const expectedIdentity = JSON.stringify(['conv-retry-1', 'handoff', 'pr89-retry', origCreatedAt, 'codex', 'antigravity']);
+  const expectedIdentity = JSON.stringify([['antigravity', 'conv-retry-1'], 'handoff', 'pr89-retry', origCreatedAt, 'codex', 'antigravity']);
   mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
   put('wake/ag-identity-retry.json', {
     work: legacyWork,

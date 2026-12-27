@@ -14,7 +14,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
-import { claimWorker, isLegacyDeliveryMemory, loadWakeConfig, readJson, receiptMatchesSession, receiptSessionId, wakeHealth } from './wake-state.mjs';
+import { claimWorker, isLegacyDeliveryMemory, loadWakeConfig, readJson, receiptAckId, receiptIdentity, receiptMatchesSession, receiptSessionId, wakeHealth } from './wake-state.mjs';
 import { syncState } from './coop-sync.mjs';
 import { atomicWriteJson as write } from './coop.mjs';
 import { canDeliver, codexActivity, deliver, unreachableReason } from './wake-adapters.mjs';
@@ -308,9 +308,9 @@ function savedSuperseded(dir, target) {
 // attributing prior acceptance to sessionId (preventing silent suppression on conversation change).
 // Reconstructs legacy pending() at memory.at in O(N) (one hash, no suffix search) against primary board items
 // and rejects any bare-ID collision across raw handoffs, mail, and handoff_written events (even if deleted).
-function legacyAcceptedAcks(target, sessionId, memory, board, rawBoard, options) {
+function legacyAcceptedAcks(target, memory, board, rawBoard, options) {
   const accepted = new Set();
-  if (typeof memory?.conversation !== 'string' || memory.conversation !== sessionId) return accepted;
+  if (target.via !== 'antigravity' || typeof memory?.conversation !== 'string' || memory.conversation !== target.conversation) return accepted;
   if (typeof memory?.work !== 'string' || !Number.isFinite(memory.at) || memory.at <= 0) return accepted;
   const legacyAt = memory.at;
   const rawHandoffs = (rawBoard.handoffs ?? []).filter(h => Date.parse(h.createdAt) <= legacyAt);
@@ -367,7 +367,8 @@ function legacyAcceptedAcks(target, sessionId, memory, board, rawBoard, options)
   for (const m of legacyPending) {
     if (countById.get(m.id) === 1) {
       const createdAt = m.kind === 'handoff' ? (originalCreatedByHandoffId.get(m.id) ?? m.createdAt) : m.createdAt;
-      accepted.add('wake-ack-' + hash([sessionId, m.kind, m.id, createdAt, m.from, m.to]));
+      const ack = receiptAckId(target, m.kind, m.id, createdAt, m.from, m.to);
+      if (ack) accepted.add(ack);
     }
   }
   return accepted;
@@ -388,7 +389,7 @@ function splitForDelivery(dir, board, target, now, options, openPrHeads, repo) {
   const items = readJson(join(dir, 'wake', target.name + '.json'), {}).items ?? {};
   const acks = new Map(board.handoffs.filter(h => h.mode === 'ack').map(h => [h.id, h]));
   const confirmedDispatch = h => {
-    const id = 'wake-ack-' + hash([sessionId, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent]);
+    const id = receiptAckId(target, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent);
     const reply = acks.get(id);
     const sentAt = items[id]?.at ?? Date.parse(h.createdAt);
     if (items[id]?.state === 'confirmed' || (reply?.fromAgent === h.toAgent && reply.toAgent === h.fromAgent
@@ -492,7 +493,7 @@ async function receiptPass({ dir, path, target, board, rawBoard = board, reviews
     if (item.created < cutoff) { delete items[id]; dirty = true; }
   }
   const all = pending(board, target.agents, now, { ...options, receipts: true, directOnly: target.directOnly, since: Date.parse(target.since) || 0 });
-  const migratedAccepted = migrating ? legacyAcceptedAcks(target, sessionId, legacySnapshot, board, rawBoard, options) : null;
+  const migratedAccepted = migrating ? legacyAcceptedAcks(target, legacySnapshot, board, rawBoard, options) : null;
   const trustedLimitAccepted = board.trustedLimitAccepted instanceof Map ? board.trustedLimitAccepted : null;
   const limitFallbacksByHandoffId = new Map();
   if (migratedAccepted?.size) {
@@ -509,10 +510,10 @@ async function receiptPass({ dir, path, target, board, rawBoard = board, reviews
   const currentSessionAcks = new Set();
   const due = [];
   for (const m of all) {
-    const ack = 'wake-ack-' + hash([sessionId, m.kind, m.id, m.createdAt, m.from, m.to]);
+    const ack = receiptAckId(target, m.kind, m.id, m.createdAt, m.from, m.to);
     currentSessionAcks.add(ack);
     const entry = items[ack];
-    const identity = m.kind === 'handoff' ? JSON.stringify([sessionId, 'handoff', m.id, m.createdAt, m.from, m.to]) : null;
+    const identity = m.kind === 'handoff' ? receiptIdentity(target, 'handoff', m.id, m.createdAt, m.from, m.to) : null;
     const ledgerAcceptedAt = trustedLimitAccepted && identity ? trustedLimitAccepted.get(identity) : undefined;
     if (!entry && (Number.isFinite(ledgerAcceptedAt) || migratedAccepted?.has(ack))) {
       const acceptedAt = Number.isFinite(ledgerAcceptedAt) ? ledgerAcceptedAt : legacyAt;
@@ -550,7 +551,7 @@ async function receiptPass({ dir, path, target, board, rawBoard = board, reviews
   }
   if (dirty && !dry) write(path, memory);
   const open = Object.entries(items)
-    .filter(([ack, i]) => (currentSessionAcks.has(ack) || receiptMatchesSession(ack, i, sessionId))
+    .filter(([ack, i]) => (currentSessionAcks.has(ack) || receiptMatchesSession(ack, i, target))
       && !['confirmed', 'reviewed'].includes(i.state))
     .map(([, i]) => i);
   const idle = { action: open[0]?.state ?? 'none', mail: open.map(i => i.id), prs: [] };
@@ -773,7 +774,7 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
       if (board.reviewError) row.reviewError = board.reviewError;
       const attention = [reviewAttention(board, reviews, Boolean(flags['review-only'])), supersededNotice(reviews)].filter(Boolean).join(' / ');
       if (attention) row.reviewAttention = attention;
-      const reported = { target: target.name, ...row, ...(dry ? wakeHealth(dir, target.name, now, receiptSessionId(target)) : {}) };
+      const reported = { target: target.name, ...row, ...(dry ? wakeHealth(dir, target.name, now, target) : {}) };
       report.push(reported);
       if (!dry) {
         const heartbeat = () => {

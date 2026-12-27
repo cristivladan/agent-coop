@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { atomicWriteJson as save, readReviewsStrict, recordReview } from './coop.mjs';
 import { spawnWithStdinTimeout } from './summon.mjs';
-import { isLegacyDeliveryMemory, readJson, receiptSessionId } from './wake-state.mjs';
+import { isLegacyDeliveryMemory, readJson, receiptAckId, receiptIdentity, receiptSessionId } from './wake-state.mjs';
 import { codexPath } from './wake-adapters.mjs';
 
 const run = promisify(execFile);
@@ -619,12 +619,8 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
   const sessionId = receiptSessionId(target);
   const previous = sessionId
     ? readJson(join(dir, 'wake', target.name + '.json'), {}) : {};
-  const legacyMemory = isLegacyDeliveryMemory(previous) && previous.conversation === sessionId;
-  const receiptAckId = (h) => sessionId
-    ? 'wake-ack-' + createHash('sha256')
-      .update(JSON.stringify([sessionId, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent]))
-      .digest('hex').slice(0, 16)
-    : null;
+  const legacyMemory = target.via === 'antigravity' && isLegacyDeliveryMemory(previous) && previous.conversation === target.conversation;
+  const handoffAckId = (h) => receiptAckId(target, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent);
   const isUndeliveredReceipt = (item) => item?.state === 'failed'
     || (item?.state === 'stuck' && !item.queued);
   const dispatchedAcks = new Set(Object.entries(previous.items ?? {})
@@ -672,7 +668,7 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
   board.trustedLimitAccepted = trustedLimitAccepted;
   const legacyFallbackAt = new Map();
   board.legacyFallbackAt = legacyFallbackAt;
-  const fallbackIdentity = (h) => JSON.stringify([sessionId, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent]);
+  const fallbackIdentity = (h) => receiptIdentity(target, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent);
   const maxPerDay = target.reviewPool.maxPerDay ?? options.maxPerDay;
   const pushFallback = (job, at, row, { limitAcceptedAt, limitAcceptedIdentity } = {}) => {
     // Receipt identity includes the original creation time. Activity-based
@@ -753,13 +749,13 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     }
     jobs.push(row);
     // Never re-run an already accepted or ambiguous parent-thread delivery for the current session.
-    if (sessionId && job.handoffs.some(h => dispatchedAcks.has(receiptAckId(h)))) {
+    if (sessionId && job.handoffs.some(h => dispatchedAcks.has(handoffAckId(h)))) {
       row.state = 'primary';
       // Queue acceptance prevents another launch. A manual wait still
       // needs the addressed request until delivery is confirmed.
       if (waitingFor) {
         const addressed = job.handoffs.filter(h => waitingFor.includes(h.toAgent));
-        const pending = addressed.find(h => dispatchedAcks.has(receiptAckId(h))) ?? addressed.at(-1);
+        const pending = addressed.find(h => dispatchedAcks.has(handoffAckId(h))) ?? addressed.at(-1);
         if (pending) {
           (board.awaitingReceipt ??= new Set()).add(pending);
           board.handoffs.push(pending);
