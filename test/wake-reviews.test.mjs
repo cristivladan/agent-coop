@@ -2726,4 +2726,21 @@ test('regression: upgrading legacy Antigravity route flushes pendingLimitAccepte
   const restoredMem = JSON.parse(readFileSync(join(dir, 'wake/ag-upgrade.json'), 'utf8'));
   const restoredLimit = Object.values(restoredMem.items).find(i => i.id === 'pr44-ag-limit');
   assert.ok(restoredLimit && ['queued', 'unconfirmed'].includes(restoredLimit.state), 'restored limit fallback must remain unconfirmed until acknowledged');
+
+  // Replacing the accepted handoff with a newer request for the same SHA (and deleting target memory)
+  // must NOT inherit the old acceptance — the new unread request must be delivered with its own wake-ack-*.
+  rmSync(join(dir, 'handoffs/pr44-ag-limit.json'));
+  rmSync(join(dir, 'wake/ag-upgrade.json'));
+  request('pr44-ag-limit-replacement', {
+    fromAgent: 'codex',
+    toAgent: 'antigravity',
+    commitSha: shaLimit,
+    goal: 'Re-review PR #44 replacement',
+    createdAt: new Date(Date.now() - 500).toISOString(),
+  });
+  const [replacement] = await step({ send }, { cwd });
+  assert.equal(replacement.action, 'queued');
+  assert.deepEqual(replacement.mail, ['pr44-ag-limit-replacement']);
+  assert.equal(sent.length, 2, 'newer replacement request for the same SHA must be delivered');
+  assert.match(sent[1], /pr44-ag-limit-replacement/);
 });
