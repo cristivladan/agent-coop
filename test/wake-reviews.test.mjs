@@ -2652,9 +2652,10 @@ test('regression: upgrading legacy Antigravity route flushes pendingLimitAccepte
   const limitId = jobIdFor(shaLimit);
   const runningId = jobIdFor(shaRunning);
   const retryId = jobIdFor(shaRetry);
+  const legacyWork = createHash('sha256').update(JSON.stringify([['pr44-ag-limit'], null])).digest('hex').slice(0, 16);
   mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
   put('wake/ag-upgrade.json', {
-    work: 'legacyhash000001',
+    work: legacyWork,
     tries: 1,
     at: legacyAt,
     day: new Date(base).toISOString().slice(0, 10),
@@ -2743,4 +2744,61 @@ test('regression: upgrading legacy Antigravity route flushes pendingLimitAccepte
   assert.deepEqual(replacement.mail, ['pr44-ag-limit-replacement']);
   assert.equal(sent.length, 2, 'newer replacement request for the same SHA must be delivered');
   assert.match(sent[1], /pr44-ag-limit-replacement/);
+});
+
+test('regression: missing legacy limit-fallback handoff identity is never inferred for a pre-migration replacement with createdAt <= acceptedAt', async t => {
+  const { dir, configure, put, request, step, sent } = fixture(t);
+  const { cwd, commits: [sha] } = repository(dir, 1);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const base = Date.now();
+  const legacyAt = base - 5000;
+  configure([{
+    name: 'ag-pre-replace',
+    via: 'antigravity',
+    conversation: 'conv-pre-replace-1',
+    agents: ['antigravity'],
+    reviewPool: { ...pool, since: new Date(base - 30_000).toISOString(), maxPerDay: 2 },
+  }]);
+  // Original "pr44-original" was accepted at legacyAt (recorded in memory.work and limitFallbackAccepted),
+  // then deleted before migration; a different unread request "pr44-survivor" for the same SHA
+  // already existed with createdAt <= legacyAt.
+  request('pr44-survivor', {
+    fromAgent: 'codex',
+    toAgent: 'antigravity',
+    commitSha: sha,
+    goal: 'Review PR #44 surviving request',
+    createdAt: new Date(legacyAt - 2000).toISOString(),
+  });
+  const { createHash } = await import('node:crypto');
+  const limitId = createHash('sha256').update(JSON.stringify(['codex', 'antigravity', sha]).toLowerCase()).digest('hex');
+  const originalWork = createHash('sha256').update(JSON.stringify([['pr44-original'], null])).digest('hex').slice(0, 16);
+  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+  put('wake/ag-pre-replace.json', {
+    work: originalWork,
+    tries: 1,
+    at: legacyAt,
+    day: new Date(base).toISOString().slice(0, 10),
+    sent: 1,
+    pendingLimitAccepted: [limitId],
+  });
+  put('wake/reviews/ag-pre-replace.json', { day: '2020-01-01', sent: 0, items: {} });
+
+  let poolLaunches = 0;
+  const send = async (_, text) => { sent.push(text); return { queued: true }; };
+  const [row] = await step({
+    send,
+    session: async () => { poolLaunches++; throw new Error('must not re-launch'); },
+  }, { cwd });
+  // Pool stays blocked by limitFallbackAccepted, but pr44-survivor has NO proven delivery identity so it MUST be delivered.
+  assert.equal(poolLaunches, 0);
+  assert.equal(row.reviews.find(r => r.sha === sha)?.state, 'primary');
+  assert.equal(row.action, 'queued');
+  assert.deepEqual(row.mail, ['pr44-survivor']);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], /pr44-survivor/);
 });

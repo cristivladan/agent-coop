@@ -290,16 +290,21 @@ function savedSuperseded(dir, target) {
 }
 
 // Identify items with concrete evidence of prior legacy delivery by full receipt identity.
-// Reconstructs legacy pending() at memory.at in O(N) (one hash, no suffix search) and rejects
-// any bare-ID collision across raw handoffs, mail, and handoff_written events (even if deleted).
-function legacyAcceptedAcks(target, sessionId, memory, rawBoard, options) {
+// Reconstructs legacy pending() at memory.at in O(N) (one hash, no suffix search) against primary board items
+// and rejects any bare-ID collision across raw handoffs, mail, and handoff_written events (even if deleted).
+function legacyAcceptedAcks(target, sessionId, memory, board, rawBoard, options) {
   const accepted = new Set();
   if (typeof memory?.work !== 'string' || !Number.isFinite(memory.at) || memory.at <= 0) return accepted;
   const legacyAt = memory.at;
   const rawHandoffs = (rawBoard.handoffs ?? []).filter(h => Date.parse(h.createdAt) <= legacyAt);
   const rawMail = (rawBoard.mail ?? []).filter(m => Number.isFinite(Number(m.at)) && Number(m.at) <= legacyAt);
   const rawEvents = (rawBoard.events ?? []).filter(e => Date.parse(e.ts) <= legacyAt);
-  const boardAtLegacy = { handoffs: rawHandoffs, mail: rawMail, events: rawEvents, locks: [] };
+  const boardAtLegacy = {
+    handoffs: (board.handoffs ?? []).filter(h => Date.parse(h.createdAt) <= legacyAt),
+    mail: (board.mail ?? []).filter(m => Number.isFinite(Number(m.at)) && Number(m.at) <= legacyAt),
+    events: rawEvents,
+    locks: [],
+  };
   const legacyPending = pending(boardAtLegacy, target.agents, legacyAt, {
     ...options,
     directOnly: target.directOnly,
@@ -409,7 +414,7 @@ function selectReceiptBatch(target, dir, cli, due, maxChars = MAX_RECEIPT_NOTICE
 
 // A queue/message acceptance is durable. Never re-deliver it to recover a missing receipt.
 // Only a matching ack from the addressed alias to the original sender confirms an item.
-async function receiptPass({ dir, path, target, board, rawBoard = board, options, now, config, dry, send }) {
+async function receiptPass({ dir, path, target, board, rawBoard = board, reviews = [], options, now, config, dry, send }) {
   const sessionId = receiptSessionId(target);
   const day = new Date(now).toISOString().slice(0, 10);
   const memory = readJson(path, {});
@@ -452,14 +457,15 @@ async function receiptPass({ dir, path, target, board, rawBoard = board, options
     if (item.created < cutoff) { delete items[id]; dirty = true; }
   }
   const all = pending(board, target.agents, now, { ...options, receipts: true, directOnly: target.directOnly, since: Date.parse(target.since) || 0 });
-  const migratedAccepted = migrating ? legacyAcceptedAcks(target, sessionId, legacySnapshot, rawBoard, options) : null;
+  const migratedAccepted = migrating ? legacyAcceptedAcks(target, sessionId, legacySnapshot, board, rawBoard, options) : null;
   const trustedLimitAccepted = board.trustedLimitAccepted instanceof Map ? board.trustedLimitAccepted : null;
+  const provenLimitIdentities = {};
   const due = [];
   for (const m of all) {
     const ack = 'wake-ack-' + hash([sessionId, m.kind, m.id, m.createdAt, m.from, m.to]);
     const entry = items[ack];
-    const ledgerAcceptedAt = trustedLimitAccepted && m.kind === 'handoff'
-      ? trustedLimitAccepted.get(JSON.stringify(['handoff', m.id, m.createdAt, m.from, m.to])) : undefined;
+    const identity = m.kind === 'handoff' ? JSON.stringify(['handoff', m.id, m.createdAt, m.from, m.to]) : null;
+    const ledgerAcceptedAt = trustedLimitAccepted && identity ? trustedLimitAccepted.get(identity) : undefined;
     if (!entry && (Number.isFinite(ledgerAcceptedAt) || migratedAccepted?.has(ack))) {
       const acceptedAt = Number.isFinite(ledgerAcceptedAt) ? ledgerAcceptedAt : legacyAt;
       // Preserve legacy acceptance in a non-replaying, unconfirmed state; only a matching receipt confirms it.
@@ -467,6 +473,13 @@ async function receiptPass({ dir, path, target, board, rawBoard = board, options
       items[ack] = { id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt),
         at: acceptedAt, queued: true, migrated: true, state };
       if (!confirm(ack, items[ack])) dirty = true;
+      if (migratedAccepted?.has(ack) && identity) {
+        for (const r of reviews) {
+          if (r.state === 'primary' && r.limitFallbackId && r.ids?.includes(m.id)) {
+            provenLimitIdentities[r.limitFallbackId] = identity;
+          }
+        }
+      }
       continue;
     }
     // The local worker state can disappear while the board still has the receipt.
@@ -476,6 +489,11 @@ async function receiptPass({ dir, path, target, board, rawBoard = board, options
     if (!entry || (entry.state === 'failed' && now - entry.at >= options.retryMin * 60000)) {
       due.push({ ...m, ack });
     }
+  }
+  const provenLimitIds = Object.keys(provenLimitIdentities);
+  if (provenLimitIds.length && !dry) {
+    try { recordLimitFallbackAccepted(dir, target.name, provenLimitIds, legacyAt, provenLimitIdentities); }
+    catch { /* Target memory still retains the migrated receipt entry. */ }
   }
   if (dirty && !dry) write(path, memory);
   const open = Object.values(items).filter(i => !['confirmed', 'reviewed'].includes(i.state));
@@ -625,7 +643,7 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
           prs: [],
         };
       } else if (receipts) {
-        const delivery = await receiptPass({ dir, path, target, board, rawBoard: snapshot, options, now, config, dry, send });
+        const delivery = await receiptPass({ dir, path, target, board, rawBoard: snapshot, reviews, options, now, config, dry, send });
         attempted = delivery.attempted;
         row = { action: delivery.action, ...(delivery.why ? { why: delivery.why } : {}), mail: delivery.mail, prs: delivery.prs };
       } else {
