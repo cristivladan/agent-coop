@@ -90,6 +90,15 @@ function validateWakeMemory(mem, fileName) {
   if (mem.sent !== undefined && (!Number.isSafeInteger(mem.sent) || mem.sent < 0)) {
     throw new Error(errName);
   }
+  if (mem.work !== undefined && (typeof mem.work !== 'string' || !mem.work)) {
+    throw new Error(errName);
+  }
+  if (mem.tries !== undefined && (!Number.isSafeInteger(mem.tries) || mem.tries < 0)) {
+    throw new Error(errName);
+  }
+  if (mem.at !== undefined && !Number.isFinite(mem.at)) {
+    throw new Error(errName);
+  }
   if (mem.items !== undefined) {
     if (!isPlainObject(mem.items)) throw new Error(errName);
     for (const [ack, item] of Object.entries(mem.items)) {
@@ -101,7 +110,7 @@ function validateWakeMemory(mem, fileName) {
 function validateWalRecord(rec, walName) {
   if (!isPlainObject(rec)) throw new Error(walName + ': invalid record');
   for (const k of Object.keys(rec)) {
-    if (!['gen', 'day', 'sent', 'items'].includes(k)) throw new Error(walName + ': invalid record');
+    if (!['gen', 'day', 'sent', 'items', 'work', 'tries', 'at'].includes(k)) throw new Error(walName + ': invalid record');
   }
   if (rec.gen !== undefined && (!Number.isSafeInteger(rec.gen) || rec.gen < 1)) {
     throw new Error(walName + ': invalid record');
@@ -112,11 +121,23 @@ function validateWalRecord(rec, walName) {
   if (rec.sent !== undefined && (!Number.isSafeInteger(rec.sent) || rec.sent < 0)) {
     throw new Error(walName + ': invalid record');
   }
-  if (!isPlainObject(rec.items)) throw new Error(walName + ': invalid record');
-  const entries = Object.entries(rec.items);
-  if (!entries.length) throw new Error(walName + ': invalid record');
-  for (const [ack, item] of entries) {
-    validateReceiptItem(ack, item, walName + ': invalid record', { requireAt: true });
+  const hasWorkTriple = rec.work !== undefined || rec.tries !== undefined || rec.at !== undefined;
+  if (hasWorkTriple) {
+    if (typeof rec.work !== 'string' || !rec.work
+        || !Number.isSafeInteger(rec.tries) || rec.tries < 1
+        || !Number.isFinite(rec.at)) {
+      throw new Error(walName + ': invalid record');
+    }
+  }
+  if (rec.items !== undefined) {
+    if (!isPlainObject(rec.items)) throw new Error(walName + ': invalid record');
+    const entries = Object.entries(rec.items);
+    if (!entries.length) throw new Error(walName + ': invalid record');
+    for (const [ack, item] of entries) {
+      validateReceiptItem(ack, item, walName + ': invalid record', { requireAt: true });
+    }
+  } else if (!hasWorkTriple) {
+    throw new Error(walName + ': invalid record');
   }
 }
 
@@ -149,6 +170,7 @@ export function readWakeMemory(path, fallback) {
   if (!rawWal) return base ?? fallback;
   const walName = path.split(/[\\/]/).pop() + '.wal';
   const baseGen = Number.isSafeInteger(base?.walGen) && base.walGen >= 0 ? base.walGen : 0;
+  let hadLegacyBase = isLegacyDeliveryMemory(base);
   let maxReplayedGen = 0;
   const lines = rawWal.split('\n');
   let applied = false;
@@ -170,14 +192,24 @@ export function readWakeMemory(path, fallback) {
     if (!isPlainObject(base)) base = {};
     if (rec.day !== undefined) base.day = rec.day;
     if (rec.sent !== undefined) base.sent = rec.sent;
-    if (!isPlainObject(base.items)) base.items = {};
-    Object.assign(base.items, rec.items);
-    if (base.pendingLimitAccepted?.length && Number.isFinite(base.at) && base.at > 0) {
-      base.pendingLimitAcceptedAt ??= base.at;
+    if (rec.items !== undefined) {
+      if (!isPlainObject(base.items)) base.items = {};
+      Object.assign(base.items, rec.items);
     }
-    delete base.work;
-    delete base.tries;
-    delete base.at;
+    if (rec.work !== undefined) {
+      base.work = rec.work;
+      base.tries = rec.tries;
+      base.at = rec.at;
+      hadLegacyBase = false;
+    } else if (hadLegacyBase) {
+      if (base.pendingLimitAccepted?.length && Number.isFinite(base.at) && base.at > 0) {
+        base.pendingLimitAcceptedAt ??= base.at;
+      }
+      delete base.work;
+      delete base.tries;
+      delete base.at;
+      hadLegacyBase = false;
+    }
     applied = true;
   }
   if (maxReplayedGen > baseGen && isPlainObject(base)) base.walGen = maxReplayedGen;

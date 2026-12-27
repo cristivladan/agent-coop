@@ -4247,3 +4247,211 @@ test('regression: architect mode keeps PR work hash stable after filtering queue
   assert.equal(p4.action, 'stuck');
   assert.equal(sent.length, 2);
 });
+
+test('regression: architect mode splits 400 receipt-tracked messages into bounded <=16000-char notices and attaches PR notice only once', async (t) => {
+  const { dir, put } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const route = { name: 'ag-arch-400', via: 'antigravity', conversation: 'conv-arch-400', agents: ['antigravity'], directOnly: true, architect: true };
+  put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 20 } }));
+  const mailLines = [];
+  for (let i = 0; i < 400; i++) {
+    mailLines.push(JSON.stringify({ id: `arch-big-${i}`, to: 'antigravity', from: 'codex', kind: 'question', text: `item ${i}`, at: now - (400 - i) * 10 }));
+  }
+  put('mail.jsonl', mailLines.join('\n') + '\n');
+  const prs = [{ number: 401, headRefOid: 'a'.repeat(40), title: 'Global PR 401', isDraft: false }];
+
+  const notices = [];
+  const [row] = (await wake.pass(dir, {}, {
+    send: async (_, text) => { notices.push(text); return { queued: true }; },
+    listPrs: async () => prs,
+  })).report;
+  assert.equal(row.action, 'send');
+  assert.equal(row.mail.length, 400);
+  assert.deepEqual(row.prs, [401]);
+  assert.ok(notices.length >= 4, `expected 400 items to split across >=4 batches, got ${notices.length}`);
+  for (let i = 0; i < notices.length; i++) {
+    assert.ok(notices[i].length <= 16_000, `batch ${i} length ${notices[i].length} must not exceed 16000`);
+  }
+  const prNoticeCount = notices.filter(n => n.includes('#401')).length;
+  assert.equal(prNoticeCount, 1, 'architect PR notice must be attached only to the first batch');
+});
+
+test('regression: architect mode deduplicates duplicate mail identities so one ENOENT counts as a single try under maxTries=2', async (t) => {
+  const { dir, put } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const ts = now - 5_000;
+  const route = { name: 'ag-arch-dup-id', via: 'antigravity', conversation: 'conv-arch-dup-id', agents: ['antigravity'], directOnly: true, architect: true };
+  put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+  // Duplicate identical mail record in mail.jsonl.
+  const line = JSON.stringify({ id: 'dup-mail', to: 'antigravity', from: 'codex', kind: 'question', text: 'same', at: ts });
+  put('mail.jsonl', line + '\n' + line + '\n');
+
+  const [row] = (await wake.pass(dir, {}, {
+    send: async () => { const e = new Error('enoent'); e.code = 'ENOENT'; throw e; },
+    listPrs: async () => [],
+  })).report;
+  assert.equal(row.action, 'failed', 'single ENOENT under maxTries=2 must leave item failed, not stuck');
+  const mem = JSON.parse(readFileSync(join(dir, 'wake/ag-arch-dup-id.json'), 'utf8'));
+  const entries = Object.values(mem.items);
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].tries, 1, 'duplicate identity must count as 1 try, not 2');
+  assert.equal(entries[0].state, 'failed');
+});
+
+test('regression: architect mode WAL recovery preserves PR throttling after snapshot rename EIO so maxTries=1 does not resend PR', async (t) => {
+  const { dir, put } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const route = { name: 'ag-arch-pr-wal', via: 'antigravity', conversation: 'conv-arch-pr-wal', agents: ['antigravity'], directOnly: true, architect: true };
+  put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 1, maxPerDay: 10 } }));
+  put('mail.jsonl', JSON.stringify({ id: 'm-pr-wal', to: 'antigravity', from: 'codex', kind: 'question', text: 'with pr', at: now - 5_000 }) + '\n');
+  const prs = [{ number: 402, headRefOid: 'b'.repeat(40), title: 'PR 402', isDraft: false }];
+
+  const memPath = join(dir, 'wake/ag-arch-pr-wal.json');
+  const origRename = fs.renameSync;
+  let sends = 0;
+  fs.renameSync = (from, to) => {
+    if (to === memPath) {
+      const err = new Error('simulated rename EIO');
+      err.code = 'EIO';
+      throw err;
+    }
+    return origRename(from, to);
+  };
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(
+      () => wake.pass(dir, {}, {
+        send: async () => { sends++; return { queued: true }; },
+        listPrs: async () => prs,
+      }),
+      /simulated rename EIO/,
+    );
+  } finally {
+    fs.renameSync = origRename;
+    syncBuiltinESMExports();
+  }
+  assert.equal(sends, 1);
+
+  // Recovery with healthy disk must recover PR work/tries/at from WAL and NOT resend PR #402 despite maxTries=1!
+  const [after] = (await wake.pass(dir, {}, {
+    send: async () => { sends++; return { queued: true }; },
+    listPrs: async () => prs,
+  })).report;
+  assert.equal(sends, 1, 'WAL recovery must preserve PR throttling so PR #402 is not resent under maxTries=1');
+  assert.equal(after.action, 'stuck');
+});
+
+test('regression: PR-only architect send does not misreport accepted send as failed on snapshot rename EIO and preserves PR throttle', async (t) => {
+  const { dir, put } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const route = { name: 'ag-arch-pr-only-eio', via: 'antigravity', conversation: 'conv-arch-pr-only-eio', agents: ['antigravity'], directOnly: true, architect: true };
+  put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 1, maxPerDay: 10 } }));
+  const prs = [{ number: 403, headRefOid: 'c'.repeat(40), title: 'PR 403', isDraft: false }];
+
+  const memPath = join(dir, 'wake/ag-arch-pr-only-eio.json');
+  const origRename = fs.renameSync;
+  let sends = 0;
+  fs.renameSync = (from, to) => {
+    if (to === memPath) {
+      const err = new Error('simulated PR-only rename EIO');
+      err.code = 'EIO';
+      throw err;
+    }
+    return origRename(from, to);
+  };
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(
+      () => wake.pass(dir, {}, {
+        send: async () => { sends++; return { queued: true }; },
+        listPrs: async () => prs,
+      }),
+      /simulated PR-only rename EIO/,
+    );
+  } finally {
+    fs.renameSync = origRename;
+    syncBuiltinESMExports();
+  }
+  assert.equal(sends, 1);
+  const logs = readFileSync(join(dir, 'wake/log.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.equal(logs.length, 1);
+  assert.equal(logs[0].interrupted, true);
+  assert.notEqual(logs[0].action, 'failed', 'accepted PR-only send followed by rename EIO must not log as failed');
+  assert.deepEqual(logs[0].prs, [403]);
+
+  // Recovery must not resend PR #403 under maxTries=1.
+  const [after] = (await wake.pass(dir, {}, {
+    send: async () => { sends++; return { queued: true }; },
+    listPrs: async () => prs,
+  })).report;
+  assert.equal(sends, 1, 'PR-only WAL recovery must prevent duplicate PR send under maxTries=1');
+  assert.equal(after.action, 'stuck');
+});
+
+test('regression: outgoing wake-ack in architect mode does not suppress unrelated incoming mail arriving before the ACK', async (t) => {
+  const { dir, put } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const route = { name: 'ag-arch-ack-swallow', via: 'antigravity', conversation: 'conv-arch-ack-swallow', agents: ['antigravity'], directOnly: true, architect: true };
+  put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+  put('mail.jsonl', JSON.stringify({ id: 'm1', to: 'antigravity', from: 'codex', kind: 'question', text: 'first', at: now - 30_000 }) + '\n');
+
+  const sent = [];
+  const [p1] = (await wake.pass(dir, {}, {
+    send: async (_, text) => { sent.push(text); return { queued: true }; },
+    listPrs: async () => [],
+  })).report;
+  assert.equal(p1.action, 'send');
+  assert.deepEqual(p1.mail, ['m1']);
+  const ackMatch = sent[0].match(/--mode ack --id (wake-ack-[a-f0-9]{16})/);
+  assert.ok(ackMatch);
+
+  // Unrelated incoming mail m2 arrives at T-5s, THEN agent writes outgoing wake-ack for m1 at T-2s (logging event in events.jsonl).
+  put('mail.jsonl', [
+    JSON.stringify({ id: 'm1', to: 'antigravity', from: 'codex', kind: 'question', text: 'first', at: now - 30_000 }),
+    JSON.stringify({ id: 'm2', to: 'antigravity', from: 'codex', kind: 'question', text: 'unrelated arriving before ACK', at: now - 5_000 }),
+  ].join('\n') + '\n');
+  put(`handoffs/${ackMatch[1]}.json`, {
+    id: ackMatch[1], fromAgent: 'antigravity', toAgent: 'codex', mode: 'ack', createdAt: new Date(now - 2_000).toISOString(), goal: 'Received m1',
+  });
+  put('events.jsonl', JSON.stringify({
+    ts: new Date(now - 2_000).toISOString(), type: 'handoff_written', fromAgent: 'antigravity', toAgent: 'codex', handoffId: ackMatch[1], mode: 'ack',
+  }) + '\n');
+
+  const [p2] = (await wake.pass(dir, {}, {
+    send: async (_, text) => { sent.push(text); return { queued: true }; },
+    listPrs: async () => [],
+  })).report;
+  assert.equal(p2.action, 'send', 'outgoing wake-ack must not suppress unrelated incoming mail m2 in architect mode');
+  assert.deepEqual(p2.mail, ['m2']);
+  assert.equal(sent.length, 2);
+  assert.match(sent[1], /m2/);
+});
