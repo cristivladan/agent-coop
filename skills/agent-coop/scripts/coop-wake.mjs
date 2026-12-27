@@ -99,7 +99,6 @@ export function pending(board, agents, now, options = DEFAULTS) {
       failed: h.failed ?? '',
       verify: h.verify ?? '',
       createdAt: h.createdAt,
-      ...(Number.isFinite(h.limitFallbackAcceptedAt) ? { limitFallbackAcceptedAt: h.limitFallbackAcceptedAt } : {}),
     }));
   const mail = (board.mail ?? []).filter((m) => (agents.includes(m.to) || (!options.directOnly && m.to === 'all')) && !agents.includes(m.from)
     && !QUIET_MAIL_KINDS.has(m.kind) && Number.isFinite(Number(m.at)) && Number(m.at) > since(m.to))
@@ -407,12 +406,15 @@ async function receiptPass({ dir, path, target, board, rawBoard = board, options
   }
   const all = pending(board, target.agents, now, { ...options, receipts: true, directOnly: target.directOnly, since: Date.parse(target.since) || 0 });
   const migratedAccepted = migrating ? legacyAcceptedAcks(target, sessionId, legacySnapshot, rawBoard, options) : null;
+  const trustedLimitAccepted = board.trustedLimitAccepted instanceof Map ? board.trustedLimitAccepted : null;
   const due = [];
   for (const m of all) {
     const ack = 'wake-ack-' + hash([sessionId, m.kind, m.id, m.createdAt, m.from, m.to]);
     const entry = items[ack];
-    if (!entry && (Number.isFinite(m.limitFallbackAcceptedAt) || migratedAccepted?.has(ack))) {
-      const acceptedAt = Number.isFinite(m.limitFallbackAcceptedAt) ? m.limitFallbackAcceptedAt : legacyAt;
+    const ledgerAcceptedAt = trustedLimitAccepted && m.kind === 'handoff'
+      ? trustedLimitAccepted.get(JSON.stringify(['handoff', m.id, m.createdAt, m.from, m.to])) : undefined;
+    if (!entry && (Number.isFinite(ledgerAcceptedAt) || migratedAccepted?.has(ack))) {
+      const acceptedAt = Number.isFinite(ledgerAcceptedAt) ? ledgerAcceptedAt : legacyAt;
       // Preserve legacy acceptance in a non-replaying, unconfirmed state; only a matching receipt confirms it.
       const state = now - acceptedAt >= options.retryMin * 60000 ? 'unconfirmed' : 'queued';
       items[ack] = { id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt),

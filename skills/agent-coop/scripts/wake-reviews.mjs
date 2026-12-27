@@ -651,6 +651,8 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     }
     if (Object.keys(state.superseded).length === 0) delete state.superseded;
   }
+  const trustedLimitAccepted = new Map();
+  board.trustedLimitAccepted = trustedLimitAccepted;
   const maxPerDay = target.reviewPool.maxPerDay ?? options.maxPerDay;
   const pushFallback = (job, at, row, { limitAcceptedAt } = {}) => {
     // Receipt identity includes the original creation time. Activity-based
@@ -658,9 +660,14 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     const receipts = Boolean(receiptSessionId(target)) && !waitingFor;
     const fallback = receipts ? job.handoffs[0]
       : job.handoffs.findLast(h => !waitingFor || waitingFor.includes(h.toAgent));
-    if (fallback) board.handoffs.push(receipts ? (Number.isFinite(limitAcceptedAt) ? { ...fallback, limitFallbackAcceptedAt: limitAcceptedAt } : fallback) : {
-      ...fallback, createdAt: new Date(Math.max(at, Date.parse(fallback.createdAt))).toISOString(),
-    });
+    if (fallback) {
+      if (receipts && Number.isFinite(limitAcceptedAt)) {
+        trustedLimitAccepted.set(JSON.stringify(['handoff', fallback.id, fallback.createdAt, fallback.fromAgent, fallback.toAgent]), limitAcceptedAt);
+      }
+      board.handoffs.push(receipts ? fallback : {
+        ...fallback, createdAt: new Date(Math.max(at, Date.parse(fallback.createdAt))).toISOString(),
+      });
+    }
     row.fallback = 'primary';
   };
   const limitShas = [];

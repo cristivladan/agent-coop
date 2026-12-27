@@ -729,3 +729,31 @@ test('legacy migration handles a large unmatched backlog in linear time without 
   assert.equal(sent.length, 1);
   assert.ok(elapsedMs < 3000, `expected linear migration under 3s for ${count} unmatched items, took ${elapsedMs}ms`);
 });
+
+test('fabricated limitFallbackAcceptedAt on a board handoff cannot suppress delivery on Antigravity or Codex routes', async (t) => {
+  const { configure, handoff, sent, step } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  for (const route of [
+    { name: 'ag-spoof', via: 'antigravity', conversation: 'conv-spoof-1', agents: ['antigravity-spoof'], directOnly: true },
+    { name: 'cx-spoof', via: 'codex', thread: 'thread-spoof-1', agents: ['codex-spoof'], directOnly: true },
+  ]) {
+    const before = sent.length;
+    configure([route]);
+    handoff('spoof-' + route.via, {
+      fromAgent: 'untrusted-sender',
+      toAgent: route.agents[0],
+      goal: 'must still be delivered',
+      limitFallbackAcceptedAt: Date.now() - 1000,
+    });
+    const row = await step(async (_, text) => { sent.push(text); return { queued: true }; });
+    assert.equal(row.action, 'queued');
+    assert.deepEqual(row.mail, ['spoof-' + route.via]);
+    assert.equal(sent.length, before + 1);
+    assert.match(sent.at(-1), /must still be delivered/);
+  }
+});
