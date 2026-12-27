@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { atomicWriteJson as save, readReviewsStrict, recordReview } from './coop.mjs';
 import { spawnWithStdinTimeout } from './summon.mjs';
-import { readJson, receiptAckId, receiptSessionId } from './wake-state.mjs';
+import { readJson, readWakeMemory, receiptAckId, receiptSessionId } from './wake-state.mjs';
 import { codexPath } from './wake-adapters.mjs';
 
 const run = promisify(execFile);
@@ -618,7 +618,7 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
   if (state.day !== day) Object.assign(state, { day, sent: 0 });
   const sessionId = receiptSessionId(target);
   const previous = sessionId
-    ? readJson(join(dir, 'wake', target.name + '.json'), {}) : {};
+    ? readWakeMemory(join(dir, 'wake', target.name + '.json'), {}) : {};
   const handoffAckId = (h) => receiptAckId(target, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent);
   const isUndeliveredReceipt = (item) => item?.state === 'failed'
     || (item?.state === 'stuck' && !item.queued);

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -1084,4 +1085,142 @@ test('regression: receiptPass drains multi-batch backlogs in a single pass with 
   const large = await runDrain(600);
   const ratio = large.sendCalls / small.sendCalls;
   assert.ok(ratio >= 3 && ratio <= 5, `expected ~4x sends for 4x backlog, got ${ratio.toFixed(2)}x (${small.sendCalls} -> ${large.sendCalls})`);
+});
+
+test('regression: incremental durable persistence keeps cumulative serialized bytes linear while preserving crash-safe sending state', async (t) => {
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const measureDrainBytes = async (count) => {
+    const { dir, put, step } = fixture(t);
+    const now = Date.now();
+    const name = `ag-wal-scale-${count}`;
+    put('wake.json', JSON.stringify({
+      targets: [{ name, via: 'antigravity', conversation: `conv-wal-${count}`, agents: ['antigravity'], directOnly: true }],
+      options: { ...options, maxPerDay: 100 },
+    }));
+    const mailLines = [];
+    for (let i = 0; i < count; i++) {
+      mailLines.push(JSON.stringify({ id: `wal-${i}`, to: 'antigravity', from: 'codex', kind: 'question', text: `item ${i}`, at: now - (count - i) * 10 }));
+    }
+    put('mail.jsonl', mailLines.join('\n') + '\n');
+
+    const memPrefix = join(dir, 'wake', name + '.json');
+    const origWrite = fs.writeFileSync;
+    const origAppend = fs.appendFileSync;
+    let totalBytes = 0;
+    let sawDurableSendingDuringSend = false;
+    try {
+      fs.writeFileSync = (file, data, opts) => {
+        if (typeof file === 'string' && file.startsWith(memPrefix)) totalBytes += Buffer.byteLength(String(data), 'utf8');
+        return origWrite(file, data, opts);
+      };
+      fs.appendFileSync = (file, data, opts) => {
+        if (typeof file === 'string' && file.startsWith(memPrefix)) totalBytes += Buffer.byteLength(String(data), 'utf8');
+        return origAppend(file, data, opts);
+      };
+      syncBuiltinESMExports();
+
+      const row = await step(async () => {
+        if (!sawDurableSendingDuringSend) {
+          const walExists = existsSync(memPrefix + '.wal');
+          const walRaw = walExists ? readFileSync(memPrefix + '.wal', 'utf8') : (existsSync(memPrefix) ? readFileSync(memPrefix, 'utf8') : '');
+          sawDurableSendingDuringSend = walRaw.includes('"state":"sending"') || walRaw.includes('"state": "sending"');
+        }
+        return { queued: true };
+      });
+      assert.equal(row.action, 'queued');
+      assert.equal(sawDurableSendingDuringSend, true, 'sending intent must be durably persisted before send() completes');
+      assert.equal(existsSync(memPrefix + '.wal'), false, 'WAL journal must be compacted and removed at end of pass');
+      const finalMem = JSON.parse(readFileSync(memPrefix, 'utf8'));
+      assert.equal(Object.keys(finalMem.items).length, count);
+    } finally {
+      fs.writeFileSync = origWrite;
+      fs.appendFileSync = origAppend;
+      syncBuiltinESMExports();
+    }
+    return totalBytes;
+  };
+
+  const bytes150 = await measureDrainBytes(150);
+  const bytes600 = await measureDrainBytes(600);
+  // With incremental WAL + one final snapshot, 4x backlog writes ~4x bytes (quadratic whole-ledger writes are ~10x-16x).
+  const ratio = bytes600 / bytes150;
+  assert.ok(ratio < 5.5, `expected linear cumulative serialized bytes (~4x for 4x backlog), got ${ratio.toFixed(2)}x (${bytes150} -> ${bytes600})`);
+
+  // Crash recovery: an uncompacted .wal with state:"sending" prevents replaying the interrupted batch on restart.
+  const { dir, put, step } = fixture(t);
+  const now = Date.now();
+  put('wake.json', JSON.stringify({
+    targets: [{ name: 'ag-wal-crash', via: 'antigravity', conversation: 'conv-wal-crash', agents: ['antigravity'], directOnly: true }],
+    options: { ...options, maxPerDay: 10 },
+  }));
+  const ts1 = now - 5000;
+  const ts2 = now - 2000;
+  put('mail.jsonl', [
+    JSON.stringify({ id: 'crash-1', to: 'antigravity', from: 'codex', kind: 'question', text: 'in flight', at: ts1 }),
+    JSON.stringify({ id: 'crash-2', to: 'antigravity', from: 'codex', kind: 'question', text: 'not yet sent', at: ts2 }),
+  ].join('\n') + '\n');
+  const { createHash } = await import('node:crypto');
+  const ack1 = 'wake-ack-' + createHash('sha256')
+    .update(JSON.stringify([['antigravity', 'conv-wal-crash'], 'mail', 'crash-1', new Date(ts1).toISOString(), 'codex', 'antigravity']))
+    .digest('hex').slice(0, 16);
+  mkdirSync(join(dir, 'wake'), { recursive: true });
+  // Simulate crash right after appending sending intent on first run (before wake/ag-wal-crash.json exists).
+  writeFileSync(join(dir, 'wake/ag-wal-crash.json.wal'), JSON.stringify({
+    day: new Date(now).toISOString().slice(0, 10),
+    sent: 1,
+    items: { [ack1]: { id: 'crash-1', from: 'codex', to: 'antigravity', created: ts1, at: now - 1000, tries: 1, state: 'sending', session: 'antigravity:conv-wal-crash' } },
+  }) + '\n');
+  const sentAfterCrash = [];
+  const recovered = await step(async (_, text) => { sentAfterCrash.push(text); return { queued: true }; });
+  assert.equal(recovered.action, 'queued');
+  assert.deepEqual(recovered.mail, ['crash-2'], 'WAL sending record must block replaying crash-1 while delivering crash-2');
+  assert.equal(sentAfterCrash.length, 1);
+  assert.doesNotMatch(sentAfterCrash[0], /crash-1/);
+  assert.equal(existsSync(join(dir, 'wake/ag-wal-crash.json.wal')), false, 'WAL must be compacted after recovery');
+  const recoveredMem = JSON.parse(readFileSync(join(dir, 'wake/ag-wal-crash.json'), 'utf8'));
+  assert.equal(recoveredMem.items[ack1]?.state, 'sending');
+});
+
+test('regression: multi-batch dry-run reports the exact delivery plan up to daily quota without mutating state', async (t) => {
+  const { dir, put, step } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const route = {
+    name: 'ag-dry-multi',
+    via: 'antigravity',
+    conversation: 'conv-dry-multi',
+    agents: ['antigravity'],
+    directOnly: true,
+  };
+  // 260 items need >=3 batches, while maxPerDay: 2 caps delivery at 2 batches.
+  put('wake.json', JSON.stringify({ targets: [route], options: { ...options, maxPerDay: 2 } }));
+  const mailLines = [];
+  for (let i = 0; i < 260; i++) {
+    mailLines.push(JSON.stringify({ id: `dry-${i}`, to: 'antigravity', from: 'codex', kind: 'question', text: `planned ${i}`, at: now - (260 - i) * 10 }));
+  }
+  put('mail.jsonl', mailLines.join('\n') + '\n');
+
+  const memPath = join(dir, 'wake/ag-dry-multi.json');
+  const [dry] = (await wake.pass(dir, { 'dry-run': true }, { send: async () => { throw new Error('dry run must not send'); } })).report;
+  assert.equal(dry.action, 'send');
+  assert.equal(existsSync(memPath), false, 'dry-run must not create target memory');
+  assert.equal(existsSync(memPath + '.wal'), false, 'dry-run must not create WAL file');
+
+  let sendCalls = 0;
+  const live = await step(async () => { sendCalls++; return { queued: true }; });
+  assert.equal(sendCalls, 2, 'live pass must send exactly maxPerDay (2) batches');
+  assert.equal(live.action, 'queued');
+  assert.ok(live.mail.length > 90 && live.mail.length < 260, `expected 2 partial batches, got ${live.mail.length} items`);
+  assert.deepEqual(dry.mail, live.mail, 'multi-batch dry-run must report the exact same planned IDs as live execution up to maxPerDay');
 });

@@ -1,6 +1,6 @@
 // Local configuration, worker ownership and sanitized dashboard diagnostics.
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, readdirSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 export function readJson(file, fallback) {
@@ -11,6 +11,59 @@ export function readJson(file, fallback) {
     throw new Error(file.split(/[\\/]/).pop() + ': ' + why);
   }
 }
+
+/** Read target wake memory, replaying any uncompacted incremental WAL entries after a mid-batch crash. */
+export function readWakeMemory(path, fallback) {
+  const hasFallback = arguments.length > 1;
+  let base = hasFallback ? readJson(path, null) : readJson(path);
+  let rawWal = '';
+  try {
+    rawWal = readFileSync(path + '.wal', 'utf8');
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e;
+  }
+  if (!rawWal) return base ?? fallback;
+  const lines = rawWal.split('\n');
+  let applied = false;
+  for (let idx = 0; idx < lines.length; idx++) {
+    const line = lines[idx].trim();
+    if (!line) continue;
+    let rec;
+    try { rec = JSON.parse(line); }
+    catch {
+      // Ignore only a torn trailing line from a crash mid-append before send(); fail closed on mid-file corruption.
+      if (idx === lines.length - 1 || lines.slice(idx + 1).every(l => !l.trim())) break;
+      throw new Error(path.split(/[\\/]/).pop() + '.wal: invalid JSON');
+    }
+    if (!rec || typeof rec !== 'object') continue;
+    if (!base || typeof base !== 'object') base = {};
+    if (typeof rec.day === 'string') base.day = rec.day;
+    if (Number.isSafeInteger(rec.sent)) base.sent = rec.sent;
+    if (rec.items && typeof rec.items === 'object' && !Array.isArray(rec.items)) {
+      base.items ??= {};
+      Object.assign(base.items, rec.items);
+      delete base.work;
+      delete base.tries;
+      delete base.at;
+    }
+    applied = true;
+  }
+  return applied ? base : (base ?? fallback);
+}
+
+/** Append an O(batch) durable record to the per-target WAL journal before or after send(). */
+export function appendWakeJournal(path, record) {
+  appendFileSync(path + '.wal', JSON.stringify(record) + '\n', 'utf8');
+}
+
+/** Atomically compact target wake memory and remove the superseded WAL journal. */
+export function commitWakeMemory(path, memory, writeFn) {
+  writeFn(path, memory);
+  try { unlinkSync(path + '.wal'); }
+  catch (e) { if (e.code !== 'ENOENT') throw e; }
+}
+
+export const hasWakeJournal = (path) => existsSync(path + '.wal');
 
 /** Durable adapter-scoped session ID for receipt routes (`codex:<thread>` or `antigravity:<conversation>`). */
 export function receiptSessionId(target) {
@@ -166,7 +219,7 @@ export function wakeHealth(dir, name, now, target = null) {
   const home = join(dir, 'wake');
   try {
     const beat = readJson(join(home, name + '.service.json'), null);
-    const memory = readJson(join(home, name + '.json'), null);
+    const memory = readWakeMemory(join(home, name + '.json'), null);
     const running = beat && alive(beat.pid) && now - beat.at < 2 * beat.intervalSec * 1000 + 30000;
     const service = beat ? (running ? 'Running' : 'Stopped') + ' · ' + new Date(beat.at).toISOString() : 'No heartbeat';
     const pending = Object.entries(memory?.items ?? {})
