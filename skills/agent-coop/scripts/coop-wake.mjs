@@ -470,7 +470,8 @@ async function receiptPass({ dir, path, target, board, rawBoard = board, reviews
     if (!reply || reply.fromAgent !== item.to || reply.toAgent !== item.from) return false;
     const at = Date.parse(reply.createdAt);
     if (!Number.isFinite(at) || at < (item.at ?? item.created)) return false;
-    items[id] = { ...item, state: 'confirmed', confirmedAt: at };
+    const { reason: _reason, ...rest } = item;
+    items[id] = { ...rest, state: 'confirmed', confirmedAt: at };
     if (at >= (memory.lastReceipt?.at ?? 0)) memory.lastReceipt = { id: item.id, at };
     dirty = true;
     return true;
@@ -479,6 +480,7 @@ async function receiptPass({ dir, path, target, board, rawBoard = board, reviews
     if (item.state !== 'confirmed' && !confirm(id, item)) {
       if (item.state !== 'reviewed' && board.resolved.has(deliveryKey(item))) {
         item.state = 'reviewed';
+        delete item.reason;
         dirty = true;
       } else if (['queued', 'resumed', 'sending'].includes(item.state) && now - item.at >= options.retryMin * 60000) {
         // A pool may already own the underlying handoff. Age every receipt
@@ -584,7 +586,13 @@ async function receiptPass({ dir, path, target, board, rawBoard = board, reviews
   for (const m of batch) {
     const item = items[m.ack];
     if (outcome?.queued) Object.assign(item, { queued: true, ...(outcome.resume !== undefined ? { resume: outcome.resume } : {}) });
-    item.state = action === 'failed' && item.tries >= options.maxTries ? 'stuck' : action;
+    if (action === 'failed') {
+      item.reason = 'launch-failed';
+      item.state = item.tries >= options.maxTries ? 'stuck' : 'failed';
+    } else {
+      delete item.reason;
+      item.state = action;
+    }
   }
   write(path, memory);
   if (batch.every(m => items[m.ack].state === 'stuck')) action = 'stuck';

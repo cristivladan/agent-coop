@@ -620,9 +620,16 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
   const previous = sessionId
     ? readJson(join(dir, 'wake', target.name + '.json'), {}) : {};
   const legacyMemory = isLegacyDeliveryMemory(previous) && previous.conversation === sessionId;
-  const dispatched = new Set(Object.values(previous.items ?? {})
-    .filter(i => i.state !== 'failed' && !(i.state === 'stuck' && i.reason === 'oversized'))
-    .map(deliveryKey));
+  const receiptAckId = (h) => sessionId
+    ? 'wake-ack-' + createHash('sha256')
+      .update(JSON.stringify([sessionId, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent]))
+      .digest('hex').slice(0, 16)
+    : null;
+  const isUndeliveredReceipt = (item) => item?.state === 'failed'
+    || (item?.state === 'stuck' && !item.queued && ['oversized', 'launch-failed'].includes(item.reason));
+  const dispatchedAcks = new Set(Object.entries(previous.items ?? {})
+    .filter(([, i]) => !isUndeliveredReceipt(i))
+    .map(([ack]) => ack));
   const jobs = [];
   const jobId = job => createHash('sha256').update(job.id).digest('hex');
   const requested = new Set(board.requests.map(jobId));
@@ -745,14 +752,14 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
       continue;
     }
     jobs.push(row);
-    // Never re-run an already accepted or ambiguous parent-thread delivery.
-    if (job.handoffs.some(h => dispatched.has(handoffKey(h)))) {
+    // Never re-run an already accepted or ambiguous parent-thread delivery for the current session.
+    if (sessionId && job.handoffs.some(h => dispatchedAcks.has(receiptAckId(h)))) {
       row.state = 'primary';
       // Queue acceptance prevents another launch. A manual wait still
-      // needs the addressed request until Codex confirms delivery.
+      // needs the addressed request until delivery is confirmed.
       if (waitingFor) {
         const addressed = job.handoffs.filter(h => waitingFor.includes(h.toAgent));
-        const pending = addressed.find(h => dispatched.has(handoffKey(h))) ?? addressed.at(-1);
+        const pending = addressed.find(h => dispatchedAcks.has(receiptAckId(h))) ?? addressed.at(-1);
         if (pending) {
           (board.awaitingReceipt ??= new Set()).add(pending);
           board.handoffs.push(pending);

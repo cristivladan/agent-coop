@@ -3149,3 +3149,112 @@ test('regression: oversized review fallback marked stuck without sending is not 
   const mem2 = JSON.parse(readFileSync(join(dir, 'wake/ag-oversized-review.json'), 'utf8'));
   assert.equal(Object.values(mem2.items).find(i => i.id === 'pr90-oversized')?.state, 'reviewed');
 });
+
+test('regression: changing Antigravity conversation while retaining route memory does not carry old-session dispatch into new session', async t => {
+  const { dir, configure, put, request, step, sent } = fixture(t);
+  const { cwd, commits: [sha] } = repository(dir, 1);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const base = Date.now();
+  const today = new Date(base).toISOString().slice(0, 10);
+  const baseRoute = {
+    name: 'ag-conv-retain',
+    via: 'antigravity',
+    conversation: 'conv-retain-1',
+    agents: ['antigravity'],
+    reviewPool: { ...pool, since: new Date(base - 30_000).toISOString(), maxPerDay: 1 },
+  };
+  configure([baseRoute]);
+  request('pr91-retain', { fromAgent: 'codex', toAgent: 'antigravity', commitSha: sha, goal: 'Review PR #91', createdAt: new Date(base - 2000).toISOString() });
+  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+  // Exhaust pool cap so pr91-retain is dispatched to primary conv-retain-1 and recorded in wake/ag-conv-retain.json.
+  put('wake/reviews/ag-conv-retain.json', { day: today, sent: 1, items: {} });
+
+  const send = async (_, text) => { sent.push(text); return { queued: true }; };
+  let launches = 0;
+  const session = async () => { launches++; return { sha, verdict: 'approve', summary: 'Reviewed in pool after session change.' }; };
+
+  const [first] = await step({ send, session }, { cwd });
+  assert.equal(launches, 0);
+  assert.equal(first.action, 'queued');
+  assert.equal(sent.length, 1);
+
+  // Switch conversation to conv-retain-2 WITHOUT deleting wake/ag-conv-retain.json, and roll over pool quota.
+  // Old-session dispatch from conv-retain-1 must NOT block conv-retain-2's pool or primary handling.
+  configure([{ ...baseRoute, conversation: 'conv-retain-2' }]);
+  const ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/ag-conv-retain.json'), 'utf8'));
+  ledger.day = '2020-01-01';
+  put('wake/reviews/ag-conv-retain.json', ledger);
+
+  const [second] = await step({ send, session }, { cwd });
+  assert.equal(launches, 1, 'old-session dispatch in retained route memory must not block new session');
+  assert.equal(second.reviews.find(r => r.sha === sha)?.state, 'reviewed');
+});
+
+test('regression: repeated ENOENT launch failures reaching stuck do not count as dispatched and recover in pool after quota rollover', async t => {
+  const { dir, configure, put, request, step, sent } = fixture(t);
+  const { cwd, commits: [sha] } = repository(dir, 1);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const base = Date.now();
+  const today = new Date(base).toISOString().slice(0, 10);
+  configure([{
+    name: 'ag-enoent-stuck',
+    via: 'antigravity',
+    conversation: 'conv-enoent-1',
+    agents: ['antigravity'],
+    reviewPool: { ...pool, since: new Date(base - 30_000).toISOString(), maxPerDay: 1 },
+  }], { maxTries: 2, retryMin: 1 });
+  request('pr92-enoent', { fromAgent: 'codex', toAgent: 'antigravity', commitSha: sha, goal: 'Review PR #92', createdAt: new Date(base - 2000).toISOString() });
+  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+  put('wake/reviews/ag-enoent-stuck.json', { day: today, sent: 1, items: {} });
+
+  const failEnoent = async () => { throw Object.assign(new Error('language_server.exe missing'), { code: 'ENOENT' }); };
+  let launches = 0;
+  const session = async () => { launches++; return { sha, verdict: 'approve', summary: 'Pool recovered after ENOENT stuck.' }; };
+
+  // Attempt 1: ENOENT -> failed.
+  const [try1] = await step({ send: failEnoent, session }, { cwd });
+  assert.equal(try1.action, 'failed');
+  assert.equal(launches, 0);
+
+  // Age past retryMin so Attempt 2 hits maxTries (2) -> stuck with reason 'launch-failed'.
+  const memPath = join(dir, 'wake/ag-enoent-stuck.json');
+  const mem1 = JSON.parse(readFileSync(memPath, 'utf8'));
+  for (const item of Object.values(mem1.items)) item.at -= 120_000;
+  put('wake/ag-enoent-stuck.json', mem1);
+
+  const [try2] = await step({ send: failEnoent, session }, { cwd });
+  assert.equal(try2.action, 'stuck');
+  assert.equal(launches, 0);
+  const mem2 = JSON.parse(readFileSync(memPath, 'utf8'));
+  const stuckItem = Object.values(mem2.items).find(i => i.id === 'pr92-enoent');
+  assert.equal(stuckItem?.state, 'stuck');
+  assert.equal(stuckItem?.reason, 'launch-failed');
+  assert.equal(stuckItem?.queued, undefined);
+
+  // Quota rolls over: definitively undelivered launch-failed item must NOT count as dispatched so pool recovers it.
+  const ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/ag-enoent-stuck.json'), 'utf8'));
+  ledger.day = '2020-01-01';
+  put('wake/reviews/ag-enoent-stuck.json', ledger);
+
+  const [recovered] = await step({ send: async (_, text) => { sent.push(text); return { queued: true }; }, session }, { cwd });
+  assert.equal(launches, 1, 'pool must recover review after repeated ENOENT stuck + daily rollover');
+  assert.equal(recovered.reviews.find(r => r.sha === sha)?.state, 'reviewed');
+  assert.equal(sent.length, 0);
+
+  const [settled] = await step({ send: async () => { throw new Error('should not send'); }, session }, { cwd });
+  assert.equal(settled.action, 'none');
+  const mem3 = JSON.parse(readFileSync(memPath, 'utf8'));
+  const resolvedItem = Object.values(mem3.items).find(i => i.id === 'pr92-enoent');
+  assert.equal(resolvedItem?.state, 'reviewed');
+  assert.equal(resolvedItem?.reason, undefined);
+});
