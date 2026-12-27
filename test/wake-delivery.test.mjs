@@ -2460,6 +2460,16 @@ test('regression: same-path handoff replacement between batches or routes preven
       createdAt: taskCreated,
       goal: 'Original assignment to antigravity',
     });
+    put('handoffs/verify-replaced.json', {
+      id: 'verify-replaced',
+      fromAgent: 'codex',
+      toAgent: 'antigravity',
+      mode: 'handoff',
+      createdAt: new Date(baseAt + 71_500).toISOString(),
+      goal: 'Same metadata, changed verifyCmd/files',
+      verifyCmd: 'npm test -- old',
+      files: ['src/old.mjs'],
+    });
     put('handoffs/keep-unchanged.json', {
       id: 'keep-unchanged',
       fromAgent: 'codex',
@@ -2473,7 +2483,7 @@ test('regression: same-path handoff replacement between batches or routes preven
     const row = await step(async (_, text) => {
       notices.push(text);
       if (notices.length === 1) {
-        // Replace both handoffs IN PLACE at their exact original file paths during batch 1 send.
+        // Replace all three handoffs IN PLACE at their exact original file paths during batch 1 send.
         put('handoffs/rev-samepath.json', {
           id: 'rev-samepath',
           fromAgent: 'codex',
@@ -2491,6 +2501,16 @@ test('regression: same-path handoff replacement between batches or routes preven
           createdAt: taskCreated,
           goal: 'Reassigned to grok',
         });
+        put('handoffs/verify-replaced.json', {
+          id: 'verify-replaced',
+          fromAgent: 'codex',
+          toAgent: 'antigravity',
+          mode: 'handoff',
+          createdAt: new Date(baseAt + 71_500).toISOString(),
+          goal: 'Same metadata, changed verifyCmd/files',
+          verifyCmd: 'npm test -- new',
+          files: ['src/new.mjs'],
+        });
       }
       return { queued: true };
     });
@@ -2499,13 +2519,14 @@ test('regression: same-path handoff replacement between batches or routes preven
     assert.equal(row.mail.includes('keep-unchanged'), true, 'unchanged handoff must still be delivered');
     assert.equal(row.mail.includes('rev-samepath'), false, 'stale review handoff replaced at same path must NOT be delivered');
     assert.equal(row.mail.includes('task-reassigned'), false, 'handoff reassigned at same path must NOT be delivered');
+    assert.equal(row.mail.includes('verify-replaced'), false, 'handoff with replaced verifyCmd/files at same path must NOT deliver stale snapshot');
     assert.equal(notices.some(n => n.includes(shaOld)), false, 'obsolete review SHA must never appear in sent notices');
     assert.equal(notices.some(n => n.includes('Original assignment to antigravity')), false, 'stale reassigned handoff body must not be sent');
 
-    // Next pass reads fresh disk state: dispatches the new rev-samepath (shaNew) and skips task-reassigned (now for grok).
+    // Next pass reads fresh disk state: dispatches the new rev-samepath (shaNew) and updated verify-replaced, skipping task-reassigned (now for grok).
     const nextNotices = [];
     const nextRow = await step(async (_, text) => { nextNotices.push(text); return { queued: true }; });
-    assert.deepEqual(nextRow.mail, ['rev-samepath'], 'next pass must deliver only the freshly replaced handoff for antigravity');
+    assert.deepEqual(nextRow.mail, ['verify-replaced', 'rev-samepath'], 'next pass must deliver freshly replaced handoffs for antigravity');
     assert.equal(nextNotices.length, 1);
     assert.equal(nextNotices[0].includes(shaNew), true, 'next pass must deliver the updated review SHA');
     assert.equal(nextNotices[0].includes(shaOld), false);
@@ -2697,6 +2718,52 @@ test('regression: failed first-intent WAL fsync rolls back uncommitted WAL so un
   assert.deepEqual(recovered.mail, ['fsync-rollback-1']);
   const finalMem = JSON.parse(readFileSync(memPath, 'utf8'));
   assert.equal(finalMem.sent, 1, 'failed first-intent WAL fsync must not charge daily quota');
+
+  // Directory fsync failure after file fsync on new WAL creation must ALSO roll back the uncommitted WAL.
+  const dirF = fixture(t);
+  const dirRoute = { name: 'ag-dir-fsync-eio', via: 'antigravity', conversation: 'conv-dir-fsync-eio', agents: ['antigravity'], directOnly: true };
+  dirF.put('wake.json', JSON.stringify({ targets: [dirRoute], options: { ...options, maxPerDay: 5 } }));
+  dirF.put('mail.jsonl', JSON.stringify({ id: 'dir-fsync-rollback-1', to: 'antigravity', from: 'codex', kind: 'question', text: 'must survive dir fsync EIO', at: now - 3000 }) + '\n');
+  const wakeDir = join(dirF.dir, 'wake');
+  const dirMemPath = join(wakeDir, 'ag-dir-fsync-eio.json');
+  const dirWalPath = dirMemPath + '.wal';
+  const FAKE_DIR_FD = 987654;
+  fs.openSync = (file, flags, mode) => {
+    if (file === wakeDir && flags === 'r') return FAKE_DIR_FD;
+    return origOpen(file, flags, mode);
+  };
+  fs.fsyncSync = (fd) => {
+    if (fd === FAKE_DIR_FD) {
+      const err = new Error('simulated directory fsync EIO');
+      err.code = 'EIO';
+      throw err;
+    }
+    return origFsync(fd);
+  };
+  fs.closeSync = (fd) => {
+    if (fd === FAKE_DIR_FD) return;
+    return origClose(fd);
+  };
+  syncBuiltinESMExports();
+  let dirFirstSends = 0;
+  try {
+    await assert.rejects(
+      () => dirF.step(async () => { dirFirstSends++; return { queued: true }; }),
+      /simulated directory fsync EIO/,
+    );
+  } finally {
+    fs.openSync = origOpen;
+    fs.fsyncSync = origFsync;
+    fs.closeSync = origClose;
+    syncBuiltinESMExports();
+  }
+  assert.equal(dirFirstSends, 0, 'send() must not run when WAL directory fsync fails');
+  assert.equal(existsSync(dirWalPath), false, 'uncommitted WAL must be rolled back when directory fsync fails');
+  let dirSecondSends = 0;
+  const dirRecovered = await dirF.step(async () => { dirSecondSends++; return { queued: true }; });
+  assert.equal(dirSecondSends, 1);
+  assert.deepEqual(dirRecovered.mail, ['dir-fsync-rollback-1']);
+  assert.equal(JSON.parse(readFileSync(dirMemPath, 'utf8')).sent, 1);
 });
 
 test('regression: incremental log tail detects timestamp-sorted atomic sync rewrites and suppresses already-reviewed work', async (t) => {
@@ -2770,6 +2837,76 @@ test('regression: incremental log tail detects timestamp-sorted atomic sync rewr
   assert.ok(row.mail.includes('sr-still-pending'));
   assert.equal(row.mail.includes('rev-synced-earlier'), false, 'timestamp-sorted sync rewrite must be detected and suppress already-reviewed handoff');
   assert.equal(notices.some(n => n.includes('rev-synced-earlier')), false);
+
+  // Also test same-inode growing in-place rewrite that preserves the trailing 64-byte anchor before oldOffset.
+  {
+    const f2 = fixture(t);
+    const route2 = { name: 'ag-inplace-anchor', via: 'antigravity', conversation: 'conv-inplace-anchor', agents: ['antigravity'], directOnly: true };
+    f2.put('wake.json', JSON.stringify({ targets: [route2], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+    for (let i = 0; i < 120; i++) {
+      f2.put(`handoffs/ia-${i}.json`, {
+        id: `ia-${i}`,
+        fromAgent: 'codex',
+        toAgent: 'antigravity',
+        mode: 'handoff',
+        createdAt: new Date(baseAt + i * 100).toISOString(),
+        goal: `batch 1 item ${i}`,
+      });
+    }
+    const shaTarget = '7'.repeat(40);
+    const shaFiller = '8'.repeat(40);
+    const shaTail = '9'.repeat(40);
+    f2.put('handoffs/rev-inplace-anchor.json', {
+      id: 'rev-inplace-anchor',
+      fromAgent: 'codex',
+      toAgent: 'antigravity',
+      mode: 'review',
+      commitSha: shaTarget,
+      createdAt: new Date(baseAt + 70_000).toISOString(),
+      goal: 'reviewed via anchor-preserving in-place rewrite',
+    });
+    f2.put('handoffs/ia-pending.json', {
+      id: 'ia-pending',
+      fromAgent: 'codex',
+      toAgent: 'antigravity',
+      mode: 'handoff',
+      createdAt: new Date(baseAt + 71_000).toISOString(),
+      goal: 'pending item',
+    });
+    const revPath2 = join(f2.dir, 'reviews.jsonl');
+    // Line 1 is mutated in place with identical byte length; Line 2 (>64 bytes) stays byte-for-byte identical right before oldOffset!
+    const line1Old = JSON.stringify({
+      schemaVersion: 1, reviewId: 'r-pre', ts: new Date(now - 90_000).toISOString(),
+      author: 'codex', reviewer: 'grokxxxxxxx', commitSha: shaTarget, verdict: 'approve', summary: 'pre',
+    });
+    const line1New = JSON.stringify({
+      schemaVersion: 1, reviewId: 'r-pre', ts: new Date(now - 90_000).toISOString(),
+      author: 'codex', reviewer: 'antigravity', commitSha: shaTarget, verdict: 'approve', summary: 'pre',
+    });
+    assert.equal(Buffer.byteLength(line1Old, 'utf8'), Buffer.byteLength(line1New, 'utf8'));
+    const anchorLine = JSON.stringify({
+      schemaVersion: 1, reviewId: 'r-anchor', ts: new Date(now - 30_000).toISOString(),
+      author: 'codex', reviewer: 'grok', commitSha: shaFiller, verdict: 'approve', summary: 'unchanged trailing anchor > 64 bytes',
+    });
+    const appendedLine = JSON.stringify({
+      schemaVersion: 1, reviewId: 'r-tail', ts: new Date(now - 10_000).toISOString(),
+      author: 'codex', reviewer: 'grok', commitSha: shaTail, verdict: 'approve', summary: 'appended after oldOffset',
+    });
+    writeFileSync(revPath2, line1Old + '\n' + anchorLine + '\n');
+
+    const notices2 = [];
+    const row2 = await f2.step(async (_, text) => {
+      notices2.push(text);
+      if (notices2.length === 1) {
+        // In-place writeFileSync (same inode), grows size > oldOffset, AND keeps exact 64 bytes before oldOffset identical!
+        writeFileSync(revPath2, line1New + '\n' + anchorLine + '\n' + appendedLine + '\n');
+      }
+      return { queued: true };
+    });
+    assert.ok(notices2.length >= 2);
+    assert.ok(row2.mail.includes('ia-pending'));
+    assert.equal(row2.mail.includes('rev-inplace-anchor'), false, 'anchor-preserving growing in-place rewrite must still detect modified verdict');
+  }
 });
 
 test('regression: review-pool scheduling skips handoffs deleted or acknowledged after shared board snapshot', async (t) => {
@@ -2838,7 +2975,7 @@ test('regression: temporary architect-mode send preserves receipt history so ret
   });
   const now = Date.now();
   const baseRoute = { name: 'ag-arch-toggle', via: 'antigravity', conversation: 'conv-arch-toggle', agents: ['antigravity'], directOnly: true };
-  put('wake.json', JSON.stringify({ targets: [baseRoute], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+  put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [baseRoute], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
   put('mail.jsonl', JSON.stringify({ id: 'keep-receipt-1', to: 'antigravity', from: 'codex', kind: 'question', text: 'already delivered once', at: now - 30_000 }) + '\n');
 
   // Pass 1: normal receipt route delivers keep-receipt-1 once.
@@ -2848,18 +2985,21 @@ test('regression: temporary architect-mode send preserves receipt history so ret
   assert.deepEqual(r1.mail, ['keep-receipt-1']);
   assert.equal(sent1.length, 1);
 
-  // Pass 2: temporarily toggle architect: true on same route name and trigger an architect send (untested PR).
-  put('wake.json', JSON.stringify({ targets: [{ ...baseRoute, architect: true }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+  // Pass 2: temporarily toggle architect: true on same route name (with repo configured so listPrs runs) and trigger an architect PR send.
+  put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [{ ...baseRoute, architect: true }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
   const sent2 = [];
+  let listPrsCalls = 0;
   const [r2] = (await wake.pass(dir, {}, {
     send: async (_, text) => { sent2.push(text); return { queued: true }; },
-    listPrs: async () => [{ number: 99, headRefOid: '9'.repeat(40), title: 'Needs global test', isDraft: false }],
+    listPrs: async () => { listPrsCalls++; return [{ number: 99, headRefOid: '9'.repeat(40), title: 'Needs global test', isDraft: false }]; },
   })).report;
+  assert.equal(listPrsCalls, 1, 'architect pass must execute listPrs when repo is configured');
   assert.equal(r2.action, 'send');
+  assert.deepEqual(r2.prs, [99], 'architect send must target untested PR #99');
   assert.equal(sent2.length, 1);
 
   // Pass 3: switch back to the original receipt route (architect: false) -> keep-receipt-1 must NOT replay!
-  put('wake.json', JSON.stringify({ targets: [baseRoute], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+  put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [baseRoute], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
   const sent3 = [];
   const [r3] = (await wake.pass(dir, {}, { send: async (_, text) => { sent3.push(text); return { queued: true }; } })).report;
   assert.equal(sent3.length, 0, 'returning from architect mode must preserve receipt history and never replay keep-receipt-1');

@@ -193,13 +193,13 @@ export function reviewKeys(dir) {
   return new Set(readReviewsStrict(join(dir, 'reviews.jsonl')).map(r => key(r.author, r.reviewer, r.commitSha)));
 }
 
-/** Read and strictly validate reviews.jsonl along with its exact snapshot byte offset, inode, mtime, and tail anchor. */
+/** Read and strictly validate reviews.jsonl along with its exact snapshot byte offset, inode, mtime, and SHA-256 prefix digest. */
 export function reviewKeysWithOffset(dir) {
   const filePath = join(dir, 'reviews.jsonl');
   let fd;
   try { fd = openSync(filePath, 'r'); }
   catch (e) {
-    if (e.code === 'ENOENT') return { reviewed: new Set(), offset: 0, ino: null, mtimeNs: null, anchor: Buffer.alloc(0) };
+    if (e.code === 'ENOENT') return { reviewed: new Set(), offset: 0, ino: null, mtimeNs: null, prefixHash: null };
     throw e;
   }
   let st, buf;
@@ -218,8 +218,8 @@ export function reviewKeysWithOffset(dir) {
     reviewed.add(key(ev.author, ev.reviewer, ev.commitSha));
   }
   const offset = buf.length;
-  const anchor = Buffer.from(buf.subarray(Math.max(0, offset - 64), offset));
-  return { reviewed, offset, ino: st.ino, mtimeNs: st.mtimeNs, anchor };
+  const prefixHash = offset > 0 ? createHash('sha256').update(buf).digest('hex') : null;
+  return { reviewed, offset, ino: st.ino, mtimeNs: st.mtimeNs, prefixHash };
 }
 
 /** Return the canonical review key if `record` satisfies `validateReviewEvent`, otherwise null. */

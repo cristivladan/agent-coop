@@ -164,23 +164,27 @@ export function appendWakeJournal(path, record) {
   let priorSize = 0;
   try { priorSize = statSync(walPath).size; existed = true; }
   catch (e) { if (e.code !== 'ENOENT') throw e; }
-  const fd = openSync(walPath, 'a');
   let synced = false;
   try {
-    writeAllSync(fd, JSON.stringify(record) + '\n');
-    fsyncSync(fd);
+    const fd = openSync(walPath, 'a');
+    try {
+      writeAllSync(fd, JSON.stringify(record) + '\n');
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    if (!existed) syncDirectory(dir);
     synced = true;
   } finally {
-    closeSync(fd);
     if (!synced) {
-      // Roll back uncommitted bytes if write or fsync failed before send() so restart cannot treat unsent work as sending.
+      // Roll back uncommitted bytes if write, file fsync, or directory fsync failed before send()
+      // so restart cannot treat unsent work as sending or consume quota.
       try {
         if (!existed && priorSize === 0) retryFs(() => unlinkSync(walPath));
         else retryFs(() => truncateSync(walPath, priorSize));
       } catch {}
     }
   }
-  if (!existed) syncDirectory(dir);
 }
 
 /** Atomically write and fsync target wake memory with an incremented `walGen` checkpoint, then remove the superseded WAL. */

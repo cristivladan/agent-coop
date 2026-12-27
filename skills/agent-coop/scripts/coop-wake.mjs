@@ -75,8 +75,6 @@ function parseLogBuffer(buf) {
   return { records, consumed };
 }
 
-const LOG_ANCHOR_BYTES = 64;
-
 function readAllFromFd(fd, sizeHint = 4096) {
   const chunks = [];
   let total = 0;
@@ -91,11 +89,24 @@ function readAllFromFd(fd, sizeHint = 4096) {
   return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total);
 }
 
-/** Read JSONL records together with snapshot file identity (offset, inode, mtime, trailing anchor) so rewrites are never missed. */
+function hashFdRange(fd, length) {
+  const hasher = createHash('sha256');
+  const buf = Buffer.allocUnsafe(Math.min(length, 65536));
+  let pos = 0;
+  while (pos < length) {
+    const n = readSync(fd, buf, 0, Math.min(buf.length, length - pos), pos);
+    if (n <= 0) break;
+    hasher.update(n === buf.length ? buf : buf.subarray(0, n));
+    pos += n;
+  }
+  return { hasher, bytesHashed: pos };
+}
+
+/** Read JSONL records together with snapshot file identity (offset, inode, mtime, SHA-256 prefix digest) so rewrites are never missed. */
 function readLinesWithOffset(filePath) {
   let fd;
   try { fd = openSync(filePath, 'r'); }
-  catch { return { records: [], offset: 0, ino: null, mtimeNs: null, anchor: Buffer.alloc(0) }; }
+  catch { return { records: [], offset: 0, ino: null, mtimeNs: null, prefixHash: null }; }
   let st, buf;
   try {
     st = fstatSync(fd, { bigint: true });
@@ -104,21 +115,21 @@ function readLinesWithOffset(filePath) {
     closeSync(fd);
   }
   const { records, consumed } = parseLogBuffer(buf);
-  const anchor = Buffer.from(buf.subarray(Math.max(0, consumed - LOG_ANCHOR_BYTES), consumed));
-  return { records, offset: consumed, ino: st.ino, mtimeNs: st.mtimeNs, anchor };
+  const prefixHash = consumed > 0 ? createHash('sha256').update(buf.subarray(0, consumed)).digest('hex') : null;
+  return { records, offset: consumed, ino: st.ino, mtimeNs: st.mtimeNs, prefixHash };
 }
 
-/** Incremental byte-offset JSONL reader: reads 0 bytes when unchanged, O(delta) on pure append, and resets to 0 on atomic/in-place rewrite. */
+/** Incremental byte-offset JSONL reader: reads 0 bytes when unchanged, O(delta) on pure append, and detects any atomic or in-place prefix rewrite via SHA-256. */
 function createLogTail(filePath, initialState = null) {
   let offset = 0;
   let lastIno = null;
   let lastMtimeNs = null;
-  let lastAnchor = Buffer.alloc(0);
+  let prefixHash = null;
   if (initialState && typeof initialState === 'object') {
     offset = Number.isSafeInteger(initialState.offset) && initialState.offset >= 0 ? initialState.offset : 0;
     lastIno = initialState.ino ?? null;
     lastMtimeNs = initialState.mtimeNs ?? null;
-    lastAnchor = Buffer.isBuffer(initialState.anchor) ? initialState.anchor : Buffer.alloc(0);
+    prefixHash = typeof initialState.prefixHash === 'string' ? initialState.prefixHash : null;
   } else if (Number.isSafeInteger(initialState) && initialState >= 0) {
     offset = initialState;
   } else {
@@ -133,7 +144,7 @@ function createLogTail(filePath, initialState = null) {
     let st;
     try { st = statSync(filePath, { bigint: true }); }
     catch (e) {
-      if (e.code === 'ENOENT') { offset = 0; lastIno = null; lastMtimeNs = null; lastAnchor = Buffer.alloc(0); return []; }
+      if (e.code === 'ENOENT') { offset = 0; lastIno = null; lastMtimeNs = null; prefixHash = null; return []; }
       throw e;
     }
     const size = Number(st.size);
@@ -141,7 +152,7 @@ function createLogTail(filePath, initialState = null) {
     let fd;
     try { fd = openSync(filePath, 'r'); }
     catch (e) {
-      if (e.code === 'ENOENT') { offset = 0; lastIno = null; lastMtimeNs = null; lastAnchor = Buffer.alloc(0); return []; }
+      if (e.code === 'ENOENT') { offset = 0; lastIno = null; lastMtimeNs = null; prefixHash = null; return []; }
       throw e;
     }
     try {
@@ -150,19 +161,19 @@ function createLogTail(filePath, initialState = null) {
       let rewritten = fdSize < offset
         || (lastIno !== null && fdSt.ino !== lastIno)
         || (fdSize === offset && lastMtimeNs !== null && fdSt.mtimeNs !== lastMtimeNs);
-      if (!rewritten && offset > 0 && lastAnchor.length > 0) {
-        const checkBuf = Buffer.alloc(lastAnchor.length);
-        let anchorRead = 0;
-        while (anchorRead < lastAnchor.length) {
-          const n = readSync(fd, checkBuf, anchorRead, lastAnchor.length - anchorRead, offset - lastAnchor.length + anchorRead);
-          if (n <= 0) break;
-          anchorRead += n;
+      let verifiedHasher = null;
+      if (!rewritten && offset > 0) {
+        const { hasher, bytesHashed } = hashFdRange(fd, offset);
+        if (bytesHashed !== offset || (prefixHash !== null && hasher.copy().digest('hex') !== prefixHash)) {
+          rewritten = true;
+        } else {
+          verifiedHasher = hasher;
         }
-        if (anchorRead !== lastAnchor.length || !checkBuf.equals(lastAnchor)) rewritten = true;
       }
       if (rewritten) {
         offset = 0;
-        lastAnchor = Buffer.alloc(0);
+        prefixHash = null;
+        verifiedHasher = null;
       }
       if (fdSize <= offset) {
         lastIno = fdSt.ino;
@@ -181,9 +192,9 @@ function createLogTail(filePath, initialState = null) {
       const { records, consumed } = parseLogBuffer(valid);
       if (consumed > 0) {
         const slice = valid.subarray(0, consumed);
-        lastAnchor = consumed >= LOG_ANCHOR_BYTES
-          ? Buffer.from(slice.subarray(consumed - LOG_ANCHOR_BYTES))
-          : Buffer.concat([lastAnchor, slice]).subarray(-LOG_ANCHOR_BYTES);
+        const hasher = verifiedHasher ?? createHash('sha256');
+        hasher.update(slice);
+        prefixHash = hasher.digest('hex');
         offset += consumed;
       }
       lastIno = fdSt.ino;
@@ -202,28 +213,27 @@ function readHandoffsWithPaths(dir) {
   try { names = readdirSync(dir).filter((f) => /\.(json|lock)$/.test(f)); } catch {}
   for (const name of names) {
     const fullPath = join(dir, name);
-    const data = json(fullPath, null);
+    let raw, data;
+    try {
+      raw = readFileSync(fullPath, 'utf8');
+      data = JSON.parse(raw);
+    } catch {
+      continue;
+    }
     if (!data) continue;
     handoffs.push(data);
-    handoffPaths.set(data, fullPath);
+    handoffPaths.set(data, { path: fullPath, raw });
   }
   return { handoffs, handoffPaths };
 }
 
 function isHandoffSnapshotStale(h, handoffPaths) {
-  const hPath = h ? handoffPaths?.get(h) : null;
-  if (!hPath) return false;
-  const current = json(hPath, null);
-  if (!current || typeof current !== 'object' || Array.isArray(current)) return true;
-  return current.id !== h.id
-    || current.fromAgent !== h.fromAgent
-    || current.toAgent !== h.toAgent
-    || current.createdAt !== h.createdAt
-    || current.mode !== h.mode
-    || current.commitSha !== h.commitSha
-    || current.goal !== h.goal
-    || current.notes !== h.notes
-    || current.prNumber !== h.prNumber;
+  const snap = h ? handoffPaths?.get(h) : null;
+  if (!snap) return false;
+  let currentRaw;
+  try { currentRaw = readFileSync(snap.path, 'utf8'); }
+  catch { return true; }
+  return currentRaw !== snap.raw;
 }
 
 export function readBoard(dir) {
@@ -237,8 +247,8 @@ export function readBoard(dir) {
     events: events.records,
     mail: mail.records,
     logOffsets: {
-      events: { offset: events.offset, ino: events.ino, mtimeNs: events.mtimeNs, anchor: events.anchor },
-      mail: { offset: mail.offset, ino: mail.ino, mtimeNs: mail.mtimeNs, anchor: mail.anchor },
+      events: { offset: events.offset, ino: events.ino, mtimeNs: events.mtimeNs, prefixHash: events.prefixHash },
+      mail: { offset: mail.offset, ino: mail.ino, mtimeNs: mail.mtimeNs, prefixHash: mail.prefixHash },
     },
   };
 }
@@ -247,8 +257,8 @@ export function readBoard(dir) {
 // and manual wait must still reach their recipients.
 function wakeSnapshot(dir, board = readBoard(dir)) {
   try {
-    const { reviewed, offset, ino, mtimeNs, anchor } = reviewKeysWithOffset(dir);
-    return { ...board, reviewed, reviewError: undefined, logOffsets: { ...board.logOffsets, reviews: { offset, ino, mtimeNs, anchor } } };
+    const { reviewed, offset, ino, mtimeNs, prefixHash } = reviewKeysWithOffset(dir);
+    return { ...board, reviewed, reviewError: undefined, logOffsets: { ...board.logOffsets, reviews: { offset, ino, mtimeNs, prefixHash } } };
   } catch {
     return { ...board, reviewed: new Set(), reviewError: 'Review log unavailable', logOffsets: { ...board.logOffsets, reviews: null } };
   }
