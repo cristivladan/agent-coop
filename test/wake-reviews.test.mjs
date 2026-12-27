@@ -1758,3 +1758,606 @@ for (const ageHours of [1, 999]) {
     if (ageHours > 48) assert.equal(ledger().items[id], undefined, 'resolved evidence can expire');
   });
 }
+
+test('a pending diff retry is not a withheld fallback and still respects pool limits and supersession', async t => {
+  const { createHash } = await import('node:crypto');
+  const { dir, put, request, step, sent } = fixture(t);
+  const now = Date.now();
+  const id = createHash('sha256').update(JSON.stringify(['alice', 'codex', sha])).digest('hex');
+  const file = 'wake/reviews/audit.json';
+  const day = new Date(now).toISOString().slice(0, 10);
+  const retry = { state: 'diff-unavailable', at: now - 1000, reason: 'missing-commit', attempts: 1, nextRetryAt: now + 60000 };
+  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+  put('wake.json', { repo: 'example/repo', options: { quietSec: 0 },
+    targets: [{ ...route, reviewPool: { ...pool, maxParallel: 1, maxPerDay: 1 } }] });
+  request('pr17-old', { createdAt: new Date(now - 3000).toISOString() });
+  const deps = { listPrs: async () => [{ number: 17, headRefOid: other }] };
+  const flags = { cwd: dir, 'review-only': true, 'dry-run': true };
+  put(file, { day, sent: 0, items: { [id]: retry } });
+  const [pending] = await step(deps, flags);
+  assert.doesNotMatch(pending.reviewAttention ?? '', /fallback withheld/);
+  assert.equal(pending.reviews[0].retryAt, retry.nextRetryAt);
+
+  retry.nextRetryAt = now - 1;
+  put(file, { day, sent: 1, items: { [id]: retry } });
+  const [limited] = await step(deps, flags);
+  assert.equal(limited.reviews[0].state, 'limit');
+  assert.equal(limited.reviews[0].fallback, undefined);
+  put(file, { day, sent: 0, items: { [id]: retry, ['d'.repeat(64)]: { state: 'running', at: now } } });
+  assert.equal((await step(deps, flags))[0].reviews[0].state, 'waiting');
+  put(file, { day, sent: 0, items: { [id]: retry } });
+  assert.equal((await step(deps, flags))[0].reviews[0].state, 'ready');
+
+  request('pr17-head', { commitSha: other, createdAt: new Date(now - 2000).toISOString() });
+  const [superseded] = await step(deps, flags);
+  assert.equal(superseded.reviews[0].currentSha, other);
+  assert.equal(superseded.reviews[1].state, 'ready');
+  assert.equal(sent.length, 0);
+});
+
+test('a late diff failure cannot refund a reservation from another day', async t => {
+  const { dir, configure, put, request, step } = fixture(t);
+  const tasks = new Map();
+  configure([{ ...route, reviewPool: pool }]);
+  request('cross-day');
+  const [row] = await step({ tasks }, { cwd: dir });
+  const file = 'wake/reviews/audit.json';
+  const ledger = () => JSON.parse(readFileSync(join(dir, file), 'utf8'));
+  assert.equal(row.reviews[0].state, 'running');
+  put(file, { ...ledger(), day: '2099-12-31', sent: 2 });
+  await Promise.all(tasks.values());
+  assert.equal(row.reviews[0].state, 'diff-unavailable');
+  assert.equal(ledger().sent, 2);
+});
+
+function remoteFixture(dir) {
+  const origin = join(dir, 'origin.git');
+  const author = join(dir, 'author');
+  const worker = join(dir, 'worker');
+  mkdirSync(origin);
+  mkdirSync(author);
+  const runGit = (cwd, ...args) => execFileSync('git', ['-c', 'user.name=Tests', '-c', 'user.email=a@example.invalid',
+    '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', ...args], { cwd, encoding: 'utf8', windowsHide: true }).trim();
+  runGit(origin, 'init', '-q', '--bare', '-b', 'main');
+  runGit(author, 'init', '-q', '-b', 'main');
+  runGit(author, 'remote', 'add', 'origin', origin);
+  runGit(author, 'commit', '-q', '--allow-empty', '-m', 'base');
+  runGit(author, 'push', '-q', '-u', 'origin', 'main');
+  runGit(dir, 'clone', '-q', origin, worker);
+  const pushCommit = (branch, content, msg) => {
+    runGit(author, 'switch', '-qC', branch, 'main');
+    writeFileSync(join(author, 'app.js'), content);
+    runGit(author, 'add', 'app.js');
+    runGit(author, 'commit', '-qm', msg);
+    runGit(author, 'push', '-q', 'origin', branch);
+    return runGit(author, 'rev-parse', 'HEAD');
+  };
+  return { origin, author, worker, runGit, pushCommit };
+}
+
+test('missing commit is fetched directly from configured remote without falling back or spending quota', async t => {
+  const { dir, configure, request, step, sent } = fixture(t);
+  const { worker, pushCommit } = remoteFixture(dir);
+  const commitSha = pushCommit('feature-remote', 'export const ok = true;\n', 'remote feature');
+  configure([{ ...route, reviewPool: { maxParallel: 2, base: 'origin/main' } }], { maxPerDay: 1 });
+  request('remote-review', { commitSha });
+  const [row] = await step({
+    session: async (_, __, prompt) => {
+      assert.match(prompt, /app\.js/);
+      return { sha: commitSha, verdict: 'approve', summary: 'fetched and reviewed' };
+    },
+  }, { cwd: worker });
+  assert.equal(row.reviews[0].state, 'reviewed');
+  assert.equal(sent.length, 0);
+  const ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/audit.json'), 'utf8'));
+  assert.equal(ledger.sent, 1);
+  assert.deepEqual(records(dir).map(r => [r.commitSha, r.verdict]), [[commitSha, 'approve']]);
+});
+
+test('missing commit retries with backoff without premature fallback or burning maxPerDay, then reviews once pushed', async t => {
+  const { dir, configure, put, request, step, sent } = fixture(t);
+  const { worker, author, runGit } = remoteFixture(dir);
+  runGit(author, 'switch', '-qC', 'pending', 'main');
+  writeFileSync(join(author, 'pending.js'), 'export const later = 1;\n');
+  runGit(author, 'add', 'pending.js');
+  runGit(author, 'commit', '-qm', 'unpushed commit');
+  const commitSha = runGit(author, 'rev-parse', 'HEAD');
+  configure([{ ...route, reviewPool: { maxParallel: 2, base: 'origin/main' } }], { maxPerDay: 1 });
+  request('delayed', { commitSha });
+  const ledgerPath = join(dir, 'wake/reviews/audit.json');
+  const [first] = await step({ session: async () => { throw new Error('must not invoke'); } }, { cwd: worker });
+  assert.equal(first.reviews[0].state, 'diff-unavailable');
+  assert.equal(first.reviews[0].fallback, undefined);
+  assert.ok(Number.isFinite(first.reviews[0].retryAt));
+  let ledger = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+  const [jobKey] = Object.keys(ledger.items);
+  assert.equal(ledger.sent, 0, 'diff-unavailable must refund daily cap');
+  assert.equal(ledger.items[jobKey].reason, 'missing-commit');
+  assert.equal(ledger.items[jobKey].attempts, 1);
+
+  // Before nextRetryAt elapses, stays withheld without fallback or re-running.
+  const [waiting] = await step({ session: async () => { throw new Error('must not invoke'); } }, { cwd: worker });
+  assert.equal(waiting.reviews[0].state, 'diff-unavailable');
+  assert.equal(waiting.reviews[0].fallback, undefined);
+  assert.deepEqual(waiting.mail, []);
+  assert.equal(sent.length, 0);
+
+  // Push the commit and advance nextRetryAt into the past: retry fetches and reviews cleanly.
+  runGit(author, 'push', '-q', 'origin', 'pending');
+  ledger.items[jobKey].nextRetryAt = Date.now() - 1000;
+  put('wake/reviews/audit.json', ledger);
+  const [preview] = await step({}, { cwd: worker, 'dry-run': true });
+  assert.equal(preview.reviews[0].state, 'ready');
+  const [recovered] = await step({
+    session: async (_, __, prompt) => {
+      assert.match(prompt, /pending\.js/);
+      return { sha: commitSha, verdict: 'request-changes', summary: 'reviewed after retry' };
+    },
+  }, { cwd: worker });
+  assert.equal(recovered.reviews[0].state, 'reviewed');
+  ledger = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+  assert.equal(ledger.sent, 1);
+  assert.deepEqual(records(dir).map(r => [r.commitSha, r.verdict]), [[commitSha, 'request-changes']]);
+
+  // Verify permanent exhaustion stops retrying after 5 attempts and falls back to primary with sent still refunded.
+  const neverPushed = 'd'.repeat(40);
+  configure([{ ...route, reviewPool: { maxParallel: 2, base: 'origin/main' } }], { maxPerDay: 2 });
+  request('never', { commitSha: neverPushed });
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    const cur = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+    const entry = Object.values(cur.items).find(v => v.reason === 'missing-commit' && v.nextRetryAt);
+    if (entry) { entry.nextRetryAt = Date.now() - 1000; put('wake/reviews/audit.json', cur); }
+    const [r] = await step({ session: async () => { throw new Error('must not invoke'); } }, { cwd: worker });
+    const row = r.reviews.find(j => j.ids.includes('never'));
+    assert.equal(row.state, 'diff-unavailable');
+    assert.equal(row.fallback, undefined);
+    const after = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+    assert.equal(after.sent, 1, 'missing commits must never consume daily cap');
+    const neverEntry = Object.values(after.items).find(v => v.reason === 'missing-commit');
+    assert.equal(neverEntry.attempts, attempt);
+    if (attempt < 5) assert.ok(Number.isFinite(neverEntry.nextRetryAt));
+    else assert.equal(neverEntry.nextRetryAt, undefined);
+  }
+  const [exhausted] = await step({ session: async () => { throw new Error('must not invoke'); } }, { cwd: worker });
+  const neverRow = exhausted.reviews.find(j => j.ids.includes('never'));
+  assert.equal(neverRow.fallback, 'primary');
+  assert.deepEqual(exhausted.mail, ['never']);
+});
+
+test('permanent diff-unavailable (binary/empty) refunds daily cap and falls back immediately without retry', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { worker, pushCommit } = remoteFixture(dir);
+  const binarySha = pushCommit('binary-branch', Buffer.from([0, 1, 2, 0]), 'binary change');
+  configure([{ ...route, reviewPool: { maxParallel: 2, base: 'origin/main' } }], { maxPerDay: 1 });
+  request('bin', { commitSha: binarySha });
+  let launches = 0;
+  const [first] = await step({ session: async () => { launches++; } }, { cwd: worker });
+  assert.equal(first.reviews[0].state, 'diff-unavailable');
+  assert.equal(first.reviews[0].retryAt, undefined);
+  const ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/audit.json'), 'utf8'));
+  assert.equal(ledger.sent, 0);
+  const [second] = await step({ session: async () => { launches++; } }, { cwd: worker });
+  assert.equal(second.reviews[0].fallback, 'primary');
+  assert.deepEqual(second.mail, ['bin']);
+  assert.equal(launches, 0);
+});
+
+test('missing commit recovery refreshes stale origin/main before diffing so upstream commits are excluded', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { worker, author, runGit } = remoteFixture(dir);
+  // Advance main on origin AFTER the worker cloned.
+  runGit(author, 'switch', '-q', 'main');
+  writeFileSync(join(author, 'upstream.js'), 'export const upstream = true;\n');
+  runGit(author, 'add', 'upstream.js');
+  runGit(author, 'commit', '-qm', 'upstream advance');
+  runGit(author, 'push', '-q', 'origin', 'main');
+  // Branch the feature from the newer main tip.
+  runGit(author, 'switch', '-qc', 'feat-after-main', 'main');
+  writeFileSync(join(author, 'feature.js'), 'export const feature = true;\n');
+  runGit(author, 'add', 'feature.js');
+  runGit(author, 'commit', '-qm', 'feature only');
+  runGit(author, 'push', '-q', 'origin', 'feat-after-main');
+  const commitSha = runGit(author, 'rev-parse', 'HEAD');
+  configure([{ ...route, reviewPool: { maxParallel: 2, base: 'origin/main' } }], { maxPerDay: 2 });
+  request('fresh-base', { commitSha });
+  const [row] = await step({
+    session: async (_, __, prompt) => {
+      assert.match(prompt, /feature\.js/);
+      assert.doesNotMatch(prompt, /upstream\.js/);
+      return { sha: commitSha, verdict: 'approve', summary: 'clean diff against refreshed origin/main' };
+    },
+  }, { cwd: worker });
+  assert.equal(row.reviews[0].state, 'reviewed');
+});
+
+test('retryable missing-commit entry without a finite nextRetryAt falls back to primary instead of stalling', async t => {
+  const { dir, configure, put, request, step } = fixture(t);
+  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+  configure([{ ...route, reviewPool: { maxParallel: 2, base: 'origin/main' } }], { maxPerDay: 2 });
+  const missingSha = 'e'.repeat(40);
+  request('corrupt-retry', { commitSha: missingSha });
+  const jobHash = (await import('node:crypto')).createHash('sha256')
+    .update(JSON.stringify(['alice', 'codex', missingSha]).toLowerCase()).digest('hex');
+  put('wake/reviews/audit.json', {
+    day: new Date().toISOString().slice(0, 10),
+    sent: 0,
+    items: { [jobHash]: { state: 'diff-unavailable', at: Date.now() - 1000, reason: 'missing-commit', attempts: 1 } },
+  });
+  const [row] = await step({ session: async () => { throw new Error('must not invoke'); } }, { cwd: dir });
+  assert.equal(row.reviews[0].state, 'diff-unavailable');
+  assert.equal(row.reviews[0].fallback, 'primary');
+  assert.deepEqual(row.mail, ['corrupt-retry']);
+});
+
+test('already-local head still refreshes stale or missing origin/main before diffing', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { worker, author, runGit } = remoteFixture(dir);
+  runGit(author, 'switch', '-q', 'main');
+  writeFileSync(join(author, 'upstream-only.js'), 'export const upstreamOnly = true;\n');
+  runGit(author, 'add', 'upstream-only.js');
+  runGit(author, 'commit', '-qm', 'upstream advance');
+  runGit(author, 'push', '-q', 'origin', 'main');
+  runGit(author, 'switch', '-qc', 'feat-local-head', 'main');
+  writeFileSync(join(author, 'pr-only.js'), 'export const prOnly = true;\n');
+  runGit(author, 'add', 'pr-only.js');
+  runGit(author, 'commit', '-qm', 'pr commit');
+  runGit(author, 'push', '-q', 'origin', 'feat-local-head');
+  const commitSha = runGit(author, 'rev-parse', 'HEAD');
+  // Fetch ONLY the feature commit so HEAD is locally present while origin/main stays stale.
+  runGit(worker, 'fetch', '--no-tags', '--no-write-fetch-head', 'origin', commitSha);
+  configure([{ ...route, reviewPool: { maxParallel: 2, base: 'origin/main' } }], { maxPerDay: 2 });
+  request('stale-base-local-head', { commitSha });
+  const [staleRow] = await step({
+    session: async (_, __, prompt) => {
+      assert.match(prompt, /pr-only\.js/);
+      assert.doesNotMatch(prompt, /upstream-only\.js/);
+      return { sha: commitSha, verdict: 'approve', summary: 'refreshed stale base for local head' };
+    },
+  }, { cwd: worker });
+  assert.equal(staleRow.reviews[0].state, 'reviewed');
+
+  // Remove refs/remotes/origin/main while keeping commitSha local: base is recovered before diffing.
+  runGit(worker, 'update-ref', '-d', 'refs/remotes/origin/main');
+  request('missing-base-local-head', { commitSha, fromAgent: 'bob' });
+  const [missingRow] = await step({
+    session: async (_, __, prompt) => {
+      assert.match(prompt, /pr-only\.js/);
+      assert.doesNotMatch(prompt, /upstream-only\.js/);
+      return { sha: commitSha, verdict: 'approve', summary: 'recovered missing base for local head' };
+    },
+  }, { cwd: worker });
+  assert.equal(missingRow.reviews.find(r => r.ids.includes('missing-base-local-head')).state, 'reviewed');
+});
+
+test('local-only base with missing commit skips fetch and falls back immediately without retry', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { cwd } = repository(dir, 1);
+  configure([{ ...route, reviewPool: { maxParallel: 2, base: 'main' } }], { maxPerDay: 1 });
+  const missingSha = 'f'.repeat(40);
+  request('local-missing', { commitSha: missingSha });
+  const [first] = await step({ session: async () => { throw new Error('must not invoke'); } }, { cwd });
+  assert.equal(first.reviews[0].state, 'diff-unavailable');
+  assert.equal(first.reviews[0].retryAt, undefined);
+  const ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/audit.json'), 'utf8'));
+  assert.equal(ledger.sent, 0);
+  const [second] = await step({ session: async () => { throw new Error('must not invoke'); } }, { cwd });
+  assert.equal(second.reviews[0].fallback, 'primary');
+  assert.deepEqual(second.mail, ['local-missing']);
+});
+
+test('conflicting local branch named origin/main cannot shadow refreshed refs/remotes/origin/main', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { worker, author, runGit } = remoteFixture(dir);
+  const initialMain = runGit(worker, 'rev-parse', 'refs/remotes/origin/main');
+  // Create a conflicting local branch named origin/main pinned to the old commit.
+  runGit(worker, 'branch', 'origin/main', initialMain);
+  // Advance main on origin, then branch feature from the new tip.
+  runGit(author, 'switch', '-q', 'main');
+  writeFileSync(join(author, 'upstream-collision.js'), 'export const upstream = true;\n');
+  runGit(author, 'add', 'upstream-collision.js');
+  runGit(author, 'commit', '-qm', 'upstream advance');
+  runGit(author, 'push', '-q', 'origin', 'main');
+  runGit(author, 'switch', '-qc', 'feat-collision', 'main');
+  writeFileSync(join(author, 'feature-collision.js'), 'export const feature = true;\n');
+  runGit(author, 'add', 'feature-collision.js');
+  runGit(author, 'commit', '-qm', 'feature commit');
+  runGit(author, 'push', '-q', 'origin', 'feat-collision');
+  const commitSha = runGit(author, 'rev-parse', 'HEAD');
+  configure([{ ...route, reviewPool: { maxParallel: 2, base: 'origin/main' } }], { maxPerDay: 2 });
+  request('collision-safe', { commitSha });
+  const [row] = await step({
+    session: async (_, __, prompt) => {
+      assert.match(prompt, /feature-collision\.js/);
+      assert.doesNotMatch(prompt, /upstream-collision\.js/);
+      return { sha: commitSha, verdict: 'approve', summary: 'diffed against full remote ref SHA' };
+    },
+  }, { cwd: worker });
+  assert.equal(row.reviews[0].state, 'reviewed');
+});
+
+test('stale cached base with unreachable remote or deleted remote branch fails closed as base-fetch-failed', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { worker, author, origin, runGit } = remoteFixture(dir);
+  // Advance main on origin, branch feature from it, and fetch only the feature commit so worker's cached base is stale.
+  runGit(author, 'switch', '-q', 'main');
+  writeFileSync(join(author, 'upstream-stale.js'), 'export const stale = true;\n');
+  runGit(author, 'add', 'upstream-stale.js');
+  runGit(author, 'commit', '-qm', 'upstream advance');
+  runGit(author, 'push', '-q', 'origin', 'main');
+  runGit(author, 'switch', '-qc', 'feat-offline', 'main');
+  writeFileSync(join(author, 'feat-offline.js'), 'export const feat = true;\n');
+  runGit(author, 'add', 'feat-offline.js');
+  runGit(author, 'commit', '-qm', 'feature commit');
+  runGit(author, 'push', '-q', 'origin', 'feat-offline');
+  const commitSha = runGit(author, 'rev-parse', 'HEAD');
+  runGit(worker, 'fetch', '--no-tags', '--no-write-fetch-head', 'origin', commitSha);
+
+  // Case 1: remote unreachable while head and stale cached base are local.
+  runGit(worker, 'remote', 'set-url', 'origin', join(dir, 'does-not-exist.git'));
+  configure([{ ...route, reviewPool: { maxParallel: 2, base: 'origin/main' } }], { maxPerDay: 2 });
+  request('offline-stale-base', { commitSha });
+  let launches = 0;
+  const [offlineRow] = await step({ session: async () => { launches++; } }, { cwd: worker });
+  assert.equal(offlineRow.reviews[0].state, 'diff-unavailable');
+  assert.equal(offlineRow.reviews[0].fallback, undefined);
+  assert.ok(Number.isFinite(offlineRow.reviews[0].retryAt));
+  let ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/audit.json'), 'utf8'));
+  assert.equal(ledger.sent, 0);
+  assert.equal(Object.values(ledger.items)[0].reason, 'base-fetch-failed');
+
+  // Case 2: remote branch main deleted while cached ref still exists locally.
+  runGit(worker, 'remote', 'set-url', 'origin', origin);
+  runGit(origin, 'branch', '-D', 'main');
+  request('deleted-base', { commitSha, fromAgent: 'bob' });
+  const [deletedRes] = await step({ session: async () => { launches++; } }, { cwd: worker });
+  const deletedRow = deletedRes.reviews.find(r => r.ids.includes('deleted-base'));
+  assert.equal(deletedRow.state, 'diff-unavailable');
+  assert.equal(deletedRow.fallback, undefined);
+  assert.ok(Number.isFinite(deletedRow.retryAt));
+  ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/audit.json'), 'utf8'));
+  assert.equal(ledger.sent, 0);
+  assert.ok(Object.values(ledger.items).every(e => e.reason === 'base-fetch-failed'));
+
+  // Case 3: remote configuration removed while a stale tracking ref explicitly survives and HEAD is local.
+  const staleTrackingSha = runGit(worker, 'rev-parse', 'refs/remotes/origin/main');
+  runGit(worker, 'remote', 'remove', 'origin');
+  runGit(worker, 'update-ref', 'refs/remotes/origin/main', staleTrackingSha);
+  request('removed-remote', { commitSha, fromAgent: 'carol' });
+  const [removedRes] = await step({ session: async () => { launches++; } }, { cwd: worker });
+  const removedRow = removedRes.reviews.find(r => r.ids.includes('removed-remote'));
+  assert.equal(removedRow.state, 'diff-unavailable');
+  assert.equal(removedRow.fallback, undefined);
+  assert.ok(Number.isFinite(removedRow.retryAt));
+  ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/audit.json'), 'utf8'));
+  assert.equal(ledger.sent, 0);
+  assert.ok(Object.values(ledger.items).every(e => e.reason === 'base-fetch-failed'));
+  assert.equal(launches, 0);
+});
+
+test('origin/HEAD follows remote default-branch change and refs/remotes/origin/main resolves cleanly', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { worker, author, origin, runGit } = remoteFixture(dir);
+  runGit(worker, 'remote', 'set-head', 'origin', 'main');
+  // Advance a new branch 'trunk' from main and switch origin's default HEAD from main -> trunk while main still exists.
+  runGit(author, 'switch', '-qc', 'trunk', 'main');
+  writeFileSync(join(author, 'upstream-trunk.js'), 'export const trunk = true;\n');
+  runGit(author, 'add', 'upstream-trunk.js');
+  runGit(author, 'commit', '-qm', 'trunk advance');
+  runGit(author, 'push', '-q', 'origin', 'trunk');
+  runGit(origin, 'symbolic-ref', 'HEAD', 'refs/heads/trunk');
+  // Branch feature from trunk: diff against old main would wrongly include upstream-trunk.js.
+  runGit(author, 'switch', '-qc', 'feat-sym', 'trunk');
+  writeFileSync(join(author, 'feature-sym.js'), 'export const featureSym = true;\n');
+  runGit(author, 'add', 'feature-sym.js');
+  runGit(author, 'commit', '-qm', 'feature commit');
+  runGit(author, 'push', '-q', 'origin', 'feat-sym');
+  const commitSha = runGit(author, 'rev-parse', 'HEAD');
+  configure([{ ...route, reviewPool: { maxParallel: 2, base: 'origin/HEAD' } }], { maxPerDay: 2 });
+  request('sym-head', { commitSha });
+  const [symRow] = await step({
+    session: async (_, __, prompt) => {
+      assert.match(prompt, /feature-sym\.js/);
+      assert.doesNotMatch(prompt, /upstream-trunk\.js/);
+      return { sha: commitSha, verdict: 'approve', summary: 'followed live origin/HEAD to trunk' };
+    },
+  }, { cwd: worker });
+  assert.equal(symRow.reviews[0].state, 'reviewed');
+
+  configure([{ ...route, reviewPool: { maxParallel: 2, base: 'refs/remotes/origin/trunk' } }], { maxPerDay: 2 });
+  request('full-ref-base', { commitSha, fromAgent: 'bob' });
+  const [fullRefRow] = await step({
+    session: async (_, __, prompt) => {
+      assert.match(prompt, /feature-sym\.js/);
+      assert.doesNotMatch(prompt, /upstream-trunk\.js/);
+      return { sha: commitSha, verdict: 'approve', summary: 'refreshed refs/remotes/origin/trunk' };
+    },
+  }, { cwd: worker });
+  assert.equal(fullRefRow.reviews.find(r => r.ids.includes('full-ref-base')).state, 'reviewed');
+});
+
+test('qualified local refs (refs/heads, refs/tags) and slash local branches stay local without remote refresh', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { cwd, commits: [commitSha], git } = repository(dir, 1);
+  git('branch', 'release/1.0', 'main');
+  git('tag', 'v1', 'main');
+  for (const [id, base] of [['qual-branch', 'refs/heads/main'], ['qual-tag', 'refs/tags/v1'], ['slash-local', 'release/1.0']]) {
+    configure([{ ...route, reviewPool: { maxParallel: 2, base } }], { maxPerDay: 3 });
+    request(id, { commitSha, fromAgent: 'author-' + id });
+    const [res] = await step({
+      session: async (_, __, prompt) => {
+        assert.match(prompt, /example\.js/);
+        return { sha: commitSha, verdict: 'approve', summary: 'local base ' + base };
+      },
+    }, { cwd });
+    assert.equal(res.reviews.find(r => r.ids.includes(id)).state, 'reviewed', base);
+  }
+});
+
+test('remote branch containing + refreshes properly and fails closed when unreachable', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { worker, author, runGit } = remoteFixture(dir);
+  // Seed branch 'release+hotfix' on origin and cache a stale tracking ref on worker.
+  runGit(author, 'switch', '-qc', 'release+hotfix', 'main');
+  runGit(author, 'push', '-q', 'origin', 'release+hotfix');
+  runGit(worker, 'fetch', '-q', 'origin', '+refs/heads/release+hotfix:refs/remotes/origin/release+hotfix');
+  // Advance release+hotfix on origin and branch the feature from the newer tip.
+  writeFileSync(join(author, 'upstream-plus.js'), 'export const upstreamPlus = true;\n');
+  runGit(author, 'add', 'upstream-plus.js');
+  runGit(author, 'commit', '-qm', 'upstream plus advance');
+  runGit(author, 'push', '-q', 'origin', 'release+hotfix');
+  runGit(author, 'switch', '-qc', 'feat-plus', 'release+hotfix');
+  writeFileSync(join(author, 'feature-plus.js'), 'export const featurePlus = true;\n');
+  runGit(author, 'add', 'feature-plus.js');
+  runGit(author, 'commit', '-qm', 'feature plus commit');
+  runGit(author, 'push', '-q', 'origin', 'feat-plus');
+  const commitSha = runGit(author, 'rev-parse', 'HEAD');
+  // Make the feature commit locally available while refs/remotes/origin/release+hotfix stays stale.
+  runGit(worker, 'fetch', '--no-tags', '--no-write-fetch-head', 'origin', commitSha);
+
+  configure([{ ...route, reviewPool: { maxParallel: 2, base: 'refs/remotes/origin/release+hotfix' } }], { maxPerDay: 2 });
+  request('plus-base-ok', { commitSha });
+  const [okRow] = await step({
+    session: async (_, __, prompt) => {
+      assert.match(prompt, /feature-plus\.js/);
+      assert.doesNotMatch(prompt, /upstream-plus\.js/);
+      return { sha: commitSha, verdict: 'approve', summary: 'refreshed release+hotfix' };
+    },
+  }, { cwd: worker });
+  assert.equal(okRow.reviews[0].state, 'reviewed');
+
+  // Unreachable remote with explicit + ref must fail closed instead of using cached tracking ref.
+  runGit(worker, 'remote', 'set-url', 'origin', join(dir, 'missing-plus-remote.git'));
+  request('plus-base-offline', { commitSha, fromAgent: 'bob' });
+  let launches = 0;
+  const [offRes] = await step({ session: async () => { launches++; } }, { cwd: worker });
+  const offRow = offRes.reviews.find(r => r.ids.includes('plus-base-offline'));
+  assert.equal(offRow.state, 'diff-unavailable');
+  assert.equal(offRow.fallback, undefined);
+  assert.equal(launches, 0);
+  const ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/audit.json'), 'utf8'));
+  assert.ok(Object.values(ledger.items).some(e => e.reason === 'base-fetch-failed'));
+  assert.equal(Object.values(ledger.items).filter(e => e.state === 'diff-unavailable').every(e => e.reason === 'base-fetch-failed'), true);
+});
+
+test('bare remote base (origin) refreshes origin/HEAD, fails closed offline, and respects higher-priority local ref', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { worker, author, runGit } = remoteFixture(dir);
+  runGit(worker, 'remote', 'set-head', 'origin', 'main');
+  runGit(author, 'switch', '-q', 'main');
+  writeFileSync(join(author, 'upstream-bare.js'), 'export const up = true;\n');
+  runGit(author, 'add', 'upstream-bare.js');
+  runGit(author, 'commit', '-qm', 'upstream advance');
+  runGit(author, 'push', '-q', 'origin', 'main');
+  runGit(author, 'switch', '-qc', 'feat-bare', 'main');
+  writeFileSync(join(author, 'feat-bare.js'), 'export const featBare = true;\n');
+  runGit(author, 'add', 'feat-bare.js');
+  runGit(author, 'commit', '-qm', 'feature commit');
+  runGit(author, 'push', '-q', 'origin', 'feat-bare');
+  const commitSha = runGit(author, 'rev-parse', 'HEAD');
+  configure([{ ...route, reviewPool: { maxParallel: 2, base: 'origin' } }], { maxPerDay: 3 });
+  request('bare-ok', { commitSha });
+  const [okRow] = await step({
+    session: async (_, __, prompt) => {
+      assert.match(prompt, /feat-bare\.js/);
+      assert.doesNotMatch(prompt, /upstream-bare\.js/);
+      return { sha: commitSha, verdict: 'approve', summary: 'bare origin refreshed' };
+    },
+  }, { cwd: worker });
+  assert.equal(okRow.reviews[0].state, 'reviewed');
+
+  // Unreachable remote with bare 'origin' and cached origin/HEAD must fail closed.
+  runGit(worker, 'remote', 'set-url', 'origin', join(dir, 'missing-bare.git'));
+  request('bare-offline', { commitSha, fromAgent: 'bob' });
+  let launches = 0;
+  const [offRes] = await step({ session: async () => { launches++; } }, { cwd: worker });
+  assert.equal(offRes.reviews.find(r => r.ids.includes('bare-offline')).state, 'diff-unavailable');
+  assert.equal(launches, 0);
+
+  // Higher-priority local branch named 'origin' wins over remote shorthand per Git precedence.
+  const newMain = runGit(worker, 'rev-parse', 'refs/remotes/origin/main');
+  runGit(worker, 'branch', 'origin', newMain);
+  request('bare-local-branch', { commitSha, fromAgent: 'carol' });
+  const [localRes] = await step({
+    session: async (_, __, prompt) => {
+      assert.match(prompt, /feat-bare\.js/);
+      return { sha: commitSha, verdict: 'approve', summary: 'local branch origin used' };
+    },
+  }, { cwd: worker });
+  assert.equal(localRes.reviews.find(r => r.ids.includes('bare-local-branch')).state, 'reviewed');
+
+  // Removed remote configuration while cached refs/remotes/origin/HEAD and its target survive (and no local 'origin' branch) must fail closed.
+  runGit(worker, 'branch', '-D', 'origin');
+  runGit(worker, 'remote', 'remove', 'origin');
+  runGit(worker, 'update-ref', 'refs/remotes/origin/main', newMain);
+  runGit(worker, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+  request('bare-removed-remote', { commitSha, fromAgent: 'dave' });
+  const [removedRes] = await step({ session: async () => { launches++; } }, { cwd: worker });
+  const removedRow = removedRes.reviews.find(r => r.ids.includes('bare-removed-remote'));
+  assert.equal(removedRow.state, 'diff-unavailable');
+  assert.equal(removedRow.fallback, undefined);
+  assert.equal(launches, 0);
+  const ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/audit.json'), 'utf8'));
+  assert.ok(Object.values(ledger.items).some(e => e.reason === 'base-fetch-failed'));
+});
+
+test('slash remote shorthand cannot use a cached HEAD after remote removal', async t => {
+  const { dir, configure, request, step, sent } = fixture(t);
+  const { cwd, commits: [commitSha], git } = repository(dir, 1);
+  git('update-ref', 'refs/remotes/team/fork/main', 'main');
+  git('symbolic-ref', 'refs/remotes/team/fork/HEAD', 'refs/remotes/team/fork/main');
+  assert.equal(git('rev-parse', 'team/fork'), git('rev-parse', 'main'));
+  configure([{ ...route, reviewPool: { ...pool, base: 'team/fork' } }]);
+  request('cached-only', { commitSha });
+  let launches = 0;
+  const [row] = await step({ session: async () => { launches++; } }, { cwd });
+  assert.equal(launches, 0);
+  assert.equal(row.reviews[0].state, 'diff-unavailable');
+  assert.ok(Number.isFinite(row.reviews[0].retryAt));
+  assert.equal(sent.length, 0);
+  const ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/audit.json'), 'utf8'));
+  assert.equal(ledger.sent, 0);
+  assert.equal(Object.values(ledger.items)[0].reason, 'base-fetch-failed');
+});
+
+for (const kind of ['branch', 'tag']) {
+  test('slash local ' + kind + ' with a remote prefix stays local when no tracking branch exists', async t => {
+    const { dir, configure, request, step } = fixture(t);
+    const { cwd, commits: [commitSha], git } = repository(dir, 1);
+    git('remote', 'add', 'upstream', join(dir, 'offline.git'));
+    git(kind, 'upstream/stable', 'main');
+    configure([{ ...route, reviewPool: { ...pool, base: 'upstream/stable' } }]);
+    request('local-prefixed', { commitSha });
+    const [row] = await step({ session: async (_, __, prompt) => {
+      assert.match(prompt, /example\.js/);
+      return { sha: commitSha, verdict: 'approve', summary: 'local base' };
+    } }, { cwd });
+    assert.equal(row.reviews[0].state, 'reviewed');
+  });
+}
+
+test('remote name containing / (team/fork/main) resolves via longest remote prefix', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { worker, author, origin, runGit } = remoteFixture(dir);
+  runGit(worker, 'remote', 'add', 'team/fork', origin);
+  runGit(author, 'switch', '-q', 'main');
+  writeFileSync(join(author, 'upstream-slash-remote.js'), 'export const up = true;\n');
+  runGit(author, 'add', 'upstream-slash-remote.js');
+  runGit(author, 'commit', '-qm', 'upstream advance');
+  runGit(author, 'push', '-q', 'origin', 'main');
+  runGit(author, 'switch', '-qc', 'feat-slash-remote', 'main');
+  writeFileSync(join(author, 'feat-slash-remote.js'), 'export const feat = true;\n');
+  runGit(author, 'add', 'feat-slash-remote.js');
+  runGit(author, 'commit', '-qm', 'feature commit');
+  runGit(author, 'push', '-q', 'origin', 'feat-slash-remote');
+  const commitSha = runGit(author, 'rev-parse', 'HEAD');
+  configure([{ ...route, reviewPool: { maxParallel: 2, base: 'team/fork/main' } }], { maxPerDay: 2 });
+  request('slash-remote-ok', { commitSha });
+  const [row] = await step({
+    session: async (_, __, prompt) => {
+      assert.match(prompt, /feat-slash-remote\.js/);
+      assert.doesNotMatch(prompt, /upstream-slash-remote\.js/);
+      return { sha: commitSha, verdict: 'approve', summary: 'team/fork/main resolved' };
+    },
+  }, { cwd: worker });
+  assert.equal(row.reviews[0].state, 'reviewed');
+});

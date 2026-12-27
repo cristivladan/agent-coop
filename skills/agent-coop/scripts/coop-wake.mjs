@@ -336,7 +336,8 @@ function reviewAttention(board, jobs, reviewOnly = false) {
   const unknown = jobs.filter(j => j.state === 'unknown').map(j => j.sha.slice(0, 8));
   if (unknown.length) messages.push('Interrupted review needs manual inspection · ' + unknown.join(', '));
   if (reviewOnly) {
-    const withheld = jobs.filter(j => !j.currentSha && ['failed', 'needs-review', 'diff-unavailable'].includes(j.state)).map(j => j.sha.slice(0, 8));
+    const withheld = jobs.filter(j => !j.currentSha && !Number.isFinite(j.retryAt)
+      && ['failed', 'needs-review', 'diff-unavailable'].includes(j.state)).map(j => j.sha.slice(0, 8));
     if (withheld.length) messages.push('Review needs attention (fallback withheld under --review-only) · ' + withheld.join(', '));
   }
   if (board.reviewLimit) {
