@@ -2660,6 +2660,7 @@ test('regression: upgrading legacy Antigravity route flushes pendingLimitAccepte
     at: legacyAt,
     day: new Date(base).toISOString().slice(0, 10),
     sent: 1,
+    conversation: 'conv-upgrade-1',
     pendingLimitAccepted: [limitId],
   });
   put('wake/reviews/ag-upgrade.json', {
@@ -2794,6 +2795,7 @@ test('regression: missing legacy limit-fallback handoff identity is never inferr
     at: legacyAt,
     day: new Date(base).toISOString().slice(0, 10),
     sent: 1,
+    conversation: 'conv-pre-replace-1',
     pendingLimitAccepted: [limitId],
   });
   put('wake/reviews/ag-pre-replace.json', { day: '2020-01-01', sent: 0, items: {} });
@@ -2857,6 +2859,7 @@ test('regression: matching legacy review fallback backlog migrates in linear tim
     at: legacyAt,
     day: new Date(base).toISOString().slice(0, 10),
     sent: 1,
+    conversation: 'conv-rev-backlog-1',
   });
   put('wake/reviews/ag-review-backlog.json', {
     day: '2020-01-01',
@@ -2908,6 +2911,7 @@ test('regression: legacy migration preserves last-handoff fallback selection for
     at: legacyAt,
     day: new Date(base).toISOString().slice(0, 10),
     sent: 1,
+    conversation: 'conv-multi-1',
     pendingLimitAccepted: [jobId],
   });
   put('wake/reviews/ag-multi-handoff.json', { day: '2020-01-01', sent: 0, items: {} });
@@ -2972,6 +2976,7 @@ test('regression: legacy migration preserves fallback timestamp adjustment when 
     at: legacyAt,
     day: new Date(base).toISOString().slice(0, 10),
     sent: 1,
+    conversation: 'conv-adjusted-1',
   });
   put('wake/reviews/ag-adjusted-fallback.json', {
     day: '2020-01-01',
@@ -3030,6 +3035,7 @@ test('regression: failed proven fallback identity write during legacy migration 
     at: legacyAt,
     day: new Date(base).toISOString().slice(0, 10),
     sent: 1,
+    conversation: 'conv-retry-1',
   });
   // Ledger already uses today's day so scheduleReviews does not save; only recordLimitFallbackAccepted writes to it.
   const today = new Date(base).toISOString().slice(0, 10);
@@ -3086,4 +3092,60 @@ test('regression: failed proven fallback identity write during legacy migration 
   const [pass3] = await step({ send }, { cwd });
   assert.equal(sent.length, 0, 'recovered persisted identity must prevent replay after target memory deletion');
   assert.equal(pass3.reviews.find(r => r.sha === sha)?.state, 'primary');
+});
+
+test('regression: oversized review fallback marked stuck without sending is not treated as dispatched and recovers in review pool after cap rollover', async t => {
+  const { dir, configure, put, request, step, sent } = fixture(t);
+  const { cwd, commits: [sha] } = repository(dir, 1);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const base = Date.now();
+  const today = new Date(base).toISOString().slice(0, 10);
+  // Enough aliases to push even the compact receipt notice above MAX_RECEIPT_NOTICE_CHARS (16,000 chars)
+  // while keeping handoff filenames short and cross-platform.
+  const manyAgents = ['antigravity', ...Array.from({ length: 1200 }, (_, i) => `ag-alias-${String(i).padStart(6, '0')}`)];
+  configure([{
+    name: 'ag-oversized-review',
+    via: 'antigravity',
+    conversation: 'conv-oversized-rev-1',
+    agents: manyAgents,
+    reviewPool: { ...pool, since: new Date(base - 30_000).toISOString(), maxPerDay: 1 },
+  }]);
+  request('pr90-oversized', { fromAgent: 'codex', toAgent: 'antigravity', commitSha: sha, goal: 'Review PR #90', createdAt: new Date(base - 2000).toISOString() });
+  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+  // Pool daily cap is exhausted today, forcing primary fallback.
+  put('wake/reviews/ag-oversized-review.json', { day: today, sent: 1, items: {} });
+
+  const send = async (_, text) => { sent.push(text); return { queued: true }; };
+  let launches = 0;
+  const session = async () => { launches++; return { sha, verdict: 'approve', summary: 'Pool recovered oversized fallback.' }; };
+
+  const [capped] = await step({ send, session }, { cwd });
+  assert.equal(launches, 0);
+  assert.equal(sent.length, 0, 'oversized fallback must not be sent');
+  assert.equal(capped.action, 'stuck');
+  assert.deepEqual(capped.mail, ['pr90-oversized']);
+  const mem1 = JSON.parse(readFileSync(join(dir, 'wake/ag-oversized-review.json'), 'utf8'));
+  const stuckEntry = Object.values(mem1.items).find(i => i.id === 'pr90-oversized');
+  assert.equal(stuckEntry?.state, 'stuck');
+  assert.equal(stuckEntry?.reason, 'oversized');
+
+  // Next day rollover resets pool quota; oversized undelivered entry must NOT count as dispatched so pool recovers it.
+  const ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/ag-oversized-review.json'), 'utf8'));
+  ledger.day = '2020-01-01';
+  put('wake/reviews/ag-oversized-review.json', ledger);
+  const [recovered] = await step({ send, session }, { cwd });
+  assert.equal(launches, 1, 'pool must recover oversized review fallback after daily cap rollover');
+  assert.equal(recovered.reviews.find(r => r.sha === sha)?.state, 'reviewed');
+  assert.equal(sent.length, 0);
+
+  // Subsequent pass marks the stuck ledger item as reviewed once the verdict is recorded.
+  const [settled] = await step({ send, session }, { cwd });
+  assert.equal(settled.action, 'none');
+  const mem2 = JSON.parse(readFileSync(join(dir, 'wake/ag-oversized-review.json'), 'utf8'));
+  assert.equal(Object.values(mem2.items).find(i => i.id === 'pr90-oversized')?.state, 'reviewed');
 });

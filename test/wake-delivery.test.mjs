@@ -394,8 +394,8 @@ test('upgrading legacy Antigravity delivery memory skips only proven delivered i
     JSON.stringify({ ts: new Date(legacyAt + 2000).toISOString(), type: 'handoff_written', fromAgent: 'antigravity', toAgent: 'codex', id: 'later-unrelated-reply' }),
   ].join('\n') + '\n');
   const legacyWork = createHash('sha256').update(JSON.stringify([['delivered-before-upgrade'], null])).digest('hex').slice(0, 16);
-  // Pre-upgrade activity-based delivery memory written by decide() (no items map).
-  put('wake/ag-legacy.json', { work: legacyWork, tries: 1, at: legacyAt, day, sent: 2 });
+  // Pre-upgrade activity-based delivery memory written by decide() for this conversation (no items map).
+  put('wake/ag-legacy.json', { work: legacyWork, tries: 1, at: legacyAt, day, sent: 2, conversation: 'conv-legacy-1' });
 
   // Dry-run status must preview post-migration behavior without mutating wake/ag-legacy.json.
   const dryRow = (await wake.pass(dir, { 'dry-run': true }, { send: async () => { throw new Error('dry run'); } })).report[0];
@@ -513,7 +513,7 @@ test('legacy migration keys acceptance by full identity so a delivered handoff n
   }) + '\n');
   put('wake/log.jsonl', JSON.stringify({ ts: new Date(legacyAt).toISOString(), target: 'ag-shared-id', action: 'send', mail: ['shared-1'], prs: [] }) + '\n');
   const legacyWork = createHash('sha256').update(JSON.stringify([['shared-1'], null])).digest('hex').slice(0, 16);
-  put('wake/ag-shared-id.json', { work: legacyWork, tries: 1, at: legacyAt, day, sent: 1 });
+  put('wake/ag-shared-id.json', { work: legacyWork, tries: 1, at: legacyAt, day, sent: 1, conversation: 'conv-shared-1' });
 
   const sendAg = async (_, text) => { sent.push(text); return { queued: true }; };
   const first = await step(sendAg);
@@ -553,7 +553,7 @@ test('legacy migration does not accept an ambiguous ID collision when both items
   put('events.jsonl', JSON.stringify({ ts: new Date(legacyAt - 4000).toISOString(), type: 'handoff_written', fromAgent: 'antigravity', toAgent: 'codex', id: 'reply' }) + '\n');
   put('mail.jsonl', JSON.stringify({ id: 'dup-1', to: 'antigravity', from: 'codex', kind: 'question', text: 'unread mail before legacyAt', at: legacyAt - 2000 }) + '\n');
   const legacyWork = createHash('sha256').update(JSON.stringify([['dup-1'], null])).digest('hex').slice(0, 16);
-  put('wake/ag-pre-collision.json', { work: legacyWork, tries: 1, at: legacyAt, day, sent: 1 });
+  put('wake/ag-pre-collision.json', { work: legacyWork, tries: 1, at: legacyAt, day, sent: 1, conversation: 'conv-pre-col-1' });
 
   const sendAg = async (_, text) => { sent.push(text); return { queued: true }; };
   const row = await step(sendAg);
@@ -583,7 +583,7 @@ test('work-only legacy memory without valid delivery timestamp never suppresses 
   mkdirSync(join(dir, 'wake'), { recursive: true });
   // Work-only legacy memory (no valid `at` timestamp) cannot prove a newer replacement with the same ID was delivered.
   const staleWork = createHash('sha256').update(JSON.stringify([['reused-id'], null])).digest('hex').slice(0, 16);
-  put('wake/ag-work-only.json', { work: staleWork, tries: 1, day: new Date().toISOString().slice(0, 10), sent: 1 });
+  put('wake/ag-work-only.json', { work: staleWork, tries: 1, day: new Date().toISOString().slice(0, 10), sent: 1, conversation: 'conv-work-only-1' });
   handoff('reused-id', { fromAgent: 'codex', toAgent: 'antigravity', goal: 'unread replacement with reused id' });
 
   const sendAg = async (_, text) => { sent.push(text); return { queued: true }; };
@@ -632,7 +632,7 @@ test('legacy migration does not drop an unread mail when a delivered handoff sha
   }) + '\n');
   put('wake/log.jsonl', JSON.stringify({ ts: new Date(legacyAt).toISOString(), target: 'ag-absent-handoff', action: 'send', mail: ['same-1'], prs: [] }) + '\n');
   const legacyWork = createHash('sha256').update(JSON.stringify([['same-1'], null])).digest('hex').slice(0, 16);
-  put('wake/ag-absent-handoff.json', { work: legacyWork, tries: 1, at: legacyAt, day, sent: 1 });
+  put('wake/ag-absent-handoff.json', { work: legacyWork, tries: 1, at: legacyAt, day, sent: 1, conversation: 'conv-absent-1' });
 
   const sendAg = async (_, text) => { sent.push(text); return { queued: true }; };
   const row = await step(sendAg);
@@ -674,7 +674,7 @@ test('legacy migration rejects ID reuse when a deleted handoff and its surviving
     JSON.stringify({ ts: replacementTs, type: 'handoff_written', id: 'reuse-1', fromAgent: 'codex', toAgent: 'antigravity' }),
   ].join('\n') + '\n');
   const legacyWork = createHash('sha256').update(JSON.stringify([['reuse-1'], null])).digest('hex').slice(0, 16);
-  put('wake/ag-reused-handoff.json', { work: legacyWork, tries: 1, at: legacyAt, day, sent: 1 });
+  put('wake/ag-reused-handoff.json', { work: legacyWork, tries: 1, at: legacyAt, day, sent: 1, conversation: 'conv-reused-h-1' });
 
   const sendAg = async (_, text) => { sent.push(text); return { queued: true }; };
   const row = await step(sendAg);
@@ -719,7 +719,7 @@ test('legacy migration handles a large unmatched backlog in linear time and boun
     }));
   }
   put('mail.jsonl', mailLines.join('\n') + '\n');
-  put('wake/ag-large-backlog.json', { work: '0000000000000000', tries: 1, at: legacyAt, day, sent: 1 });
+  put('wake/ag-large-backlog.json', { work: '0000000000000000', tries: 1, at: legacyAt, day, sent: 1, conversation: 'conv-large-1' });
 
   // Simulate realistic Windows CreateProcessW 32,767-char command-line ceiling (exe + flags + escaped notice).
   const WIN_CMD_LIMIT = 32_767;
@@ -871,7 +871,7 @@ test('legacy migration does not treat an approximate timestamp match within five
     goal: 'replacement created 2s after original write event',
   });
   const legacyWork = createHash('sha256').update(JSON.stringify([['near-1'], null])).digest('hex').slice(0, 16);
-  put('wake/ag-near-ts.json', { work: legacyWork, tries: 1, at: legacyAt, day, sent: 1 });
+  put('wake/ag-near-ts.json', { work: legacyWork, tries: 1, at: legacyAt, day, sent: 1, conversation: 'conv-near-ts-1' });
 
   const sendAg = async (_, text) => { sent.push(text); return { queued: true }; };
   const row = await step(sendAg);
@@ -915,7 +915,7 @@ test('mixed legacy batch preserves uniquely identified delivered handoff while d
     toAgent: 'antigravity',
   }) + '\n');
   const legacyWork = createHash('sha256').update(JSON.stringify([['unique-1', 'collide-1'], null])).digest('hex').slice(0, 16);
-  put('wake/ag-mixed-batch.json', { work: legacyWork, tries: 1, at: legacyAt, day, sent: 1 });
+  put('wake/ag-mixed-batch.json', { work: legacyWork, tries: 1, at: legacyAt, day, sent: 1, conversation: 'conv-mixed-1' });
 
   const sendAg = async (_, text) => { sent.push(text); return { queued: true }; };
   const row = await step(sendAg);
@@ -926,4 +926,46 @@ test('mixed legacy batch preserves uniquely identified delivered handoff while d
   const mem = JSON.parse(readFileSync(join(dir, 'wake/ag-mixed-batch.json'), 'utf8'));
   const migratedIds = Object.values(mem.items).filter(i => i.migrated).map(i => i.id);
   assert.deepEqual(migratedIds, ['unique-1']);
+});
+
+test('regression: changing or unverified Antigravity conversation during upgrade never silently suppresses delivery', async (t) => {
+  const { dir, configure, handoff, put, sent, step } = fixture(t);
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const legacyAt = now - 10_000;
+  const day = new Date(now).toISOString().slice(0, 10);
+  const legacyWork = createHash('sha256').update(JSON.stringify([['pending-work'], null])).digest('hex').slice(0, 16);
+  handoff('pending-work', { fromAgent: 'codex', toAgent: 'antigravity', createdAt: new Date(legacyAt - 2000).toISOString(), goal: 'Must reach new conversation' });
+
+  for (const [name, legacyMemory] of [
+    ['ag-conv-changed', { work: legacyWork, tries: 1, at: legacyAt, day, sent: 1, conversation: 'conv-old' }],
+    ['ag-conv-unverified', { work: legacyWork, tries: 1, at: legacyAt, day, sent: 1 }],
+  ]) {
+    const before = sent.length;
+    configure([{
+      name,
+      via: 'antigravity',
+      conversation: 'conv-new',
+      agents: ['antigravity'],
+      directOnly: true,
+    }]);
+    mkdirSync(join(dir, 'wake'), { recursive: true });
+    put(`wake/${name}.json`, legacyMemory);
+
+    const row = await step(async (_, text) => { sent.push(text); return { queued: true }; });
+    assert.equal(row.action, 'queued', `${name} must deliver instead of suppressing`);
+    assert.deepEqual(row.mail, ['pending-work']);
+    assert.equal(sent.length, before + 1);
+    assert.match(sent.at(-1), /Must reach new conversation/);
+    const mem = JSON.parse(readFileSync(join(dir, `wake/${name}.json`), 'utf8'));
+    assert.equal(mem.work, undefined);
+    assert.equal(mem.conversation, undefined);
+    assert.equal(Object.values(mem.items).some(i => i.migrated), false, `${name} must not mark work migrated for unverified/changed conversation`);
+  }
 });

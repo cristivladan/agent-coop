@@ -616,10 +616,13 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
   const state = loadJobs(file);
   const day = new Date(now).toISOString().slice(0, 10);
   if (state.day !== day) Object.assign(state, { day, sent: 0 });
-  const previous = receiptSessionId(target)
+  const sessionId = receiptSessionId(target);
+  const previous = sessionId
     ? readJson(join(dir, 'wake', target.name + '.json'), {}) : {};
-  const legacyMemory = isLegacyDeliveryMemory(previous);
-  const dispatched = new Set(Object.values(previous.items ?? {}).filter(i => i.state !== 'failed').map(deliveryKey));
+  const legacyMemory = isLegacyDeliveryMemory(previous) && previous.conversation === sessionId;
+  const dispatched = new Set(Object.values(previous.items ?? {})
+    .filter(i => i.state !== 'failed' && !(i.state === 'stuck' && i.reason === 'oversized'))
+    .map(deliveryKey));
   const jobs = [];
   const jobId = job => createHash('sha256').update(job.id).digest('hex');
   const requested = new Set(board.requests.map(jobId));
@@ -662,7 +665,6 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
   board.trustedLimitAccepted = trustedLimitAccepted;
   const legacyFallbackAt = new Map();
   board.legacyFallbackAt = legacyFallbackAt;
-  const sessionId = receiptSessionId(target);
   const fallbackIdentity = (h) => JSON.stringify([sessionId, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent]);
   const maxPerDay = target.reviewPool.maxPerDay ?? options.maxPerDay;
   const pushFallback = (job, at, row, { limitAcceptedAt, limitAcceptedIdentity } = {}) => {

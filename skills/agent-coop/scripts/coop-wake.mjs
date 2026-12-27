@@ -131,13 +131,27 @@ export function decide({ target, board, prs, global, memory, now, options = DEFA
   const active = Math.max(lastActive(board, target.agents), busyAt);
   if (now - active < options.quietSec * 1000) return { action: 'busy', why: 'active', mail, untested };
   const work = hash([mail.map((m) => m.id), untested.length ? key : null]);
-  const same = memory?.work === work;
+  const same = memory?.work === work
+    && (target.via !== 'antigravity' || !target.conversation || !memory?.conversation || memory.conversation === target.conversation);
   if (same && memory.tries >= options.maxTries) return { action: 'stuck', mail, untested };
   if (same && now - memory.at < options.retryMin * 60_000) return { action: 'waiting', mail, untested };
   const day = new Date(now).toISOString().slice(0, 10);
   const sent = memory?.day === day ? memory.sent : 0;
   if (sent >= options.maxPerDay) return { action: 'limit', mail, untested };
-  return { action: 'send', mail, untested, memory: { work, tries: same ? memory.tries + 1 : 1, at: now, day, sent: sent + 1 } };
+  return {
+    action: 'send',
+    mail,
+    untested,
+    memory: {
+      work,
+      tries: same ? memory.tries + 1 : 1,
+      at: now,
+      day,
+      sent: sent + 1,
+      ...(target.via === 'antigravity' && typeof target.conversation === 'string' && target.conversation.trim()
+        ? { conversation: target.conversation } : {}),
+    },
+  };
 }
 
 function truncateUtf8(text, maxBytes) {
@@ -290,10 +304,13 @@ function savedSuperseded(dir, target) {
 }
 
 // Identify items with concrete evidence of prior legacy delivery by full receipt identity.
+// Legacy delivery memory is route-name-scoped, so require a matching recorded conversation before
+// attributing prior acceptance to sessionId (preventing silent suppression on conversation change).
 // Reconstructs legacy pending() at memory.at in O(N) (one hash, no suffix search) against primary board items
 // and rejects any bare-ID collision across raw handoffs, mail, and handoff_written events (even if deleted).
 function legacyAcceptedAcks(target, sessionId, memory, board, rawBoard, options) {
   const accepted = new Set();
+  if (typeof memory?.conversation !== 'string' || memory.conversation !== sessionId) return accepted;
   if (typeof memory?.work !== 'string' || !Number.isFinite(memory.at) || memory.at <= 0) return accepted;
   const legacyAt = memory.at;
   const rawHandoffs = (rawBoard.handoffs ?? []).filter(h => Date.parse(h.createdAt) <= legacyAt);
@@ -432,7 +449,7 @@ async function receiptPass({ dir, path, target, board, rawBoard = board, reviews
   const memory = readJson(path, {});
   const migrating = isLegacyDeliveryMemory(memory);
   const legacyAt = Number.isFinite(memory.at) && memory.at > 0 ? memory.at : now;
-  const legacySnapshot = migrating ? { work: memory.work, at: memory.at } : null;
+  const legacySnapshot = migrating ? { work: memory.work, at: memory.at, conversation: memory.conversation } : null;
   let dirty = false;
   if (migrating) {
     if (memory.pendingLimitAccepted?.length && Number.isFinite(memory.at) && memory.at > 0) {
@@ -441,6 +458,7 @@ async function receiptPass({ dir, path, target, board, rawBoard = board, reviews
     delete memory.work;
     delete memory.tries;
     delete memory.at;
+    delete memory.conversation;
     dirty = true;
   }
   const items = memory.items ??= {};
