@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { atomicWriteJson as save, readReviewsStrict, recordReview } from './coop.mjs';
 import { spawnWithStdinTimeout } from './summon.mjs';
-import { isLegacyDeliveryMemory, readJson, receiptAckId, receiptIdentity, receiptSessionId } from './wake-state.mjs';
+import { readJson, receiptAckId, receiptSessionId } from './wake-state.mjs';
 import { codexPath } from './wake-adapters.mjs';
 
 const run = promisify(execFile);
@@ -610,7 +610,7 @@ export function scheduleReviews(args) {
   }
 }
 
-function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, tasks, session = reviewSession, waitingFor, reviewOnly = false, primaryReachable = true, confirmedLimitIds = null, confirmedLimitAt = null, confirmedLimitHandoffs = null }) {
+function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, tasks, session = reviewSession, waitingFor, reviewOnly = false, primaryReachable = true, confirmedLimitIds = null, confirmedLimitAt = null }) {
   const home = join(dir, 'wake', 'reviews');
   const file = join(home, target.name + '.json');
   const state = loadJobs(file);
@@ -619,7 +619,6 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
   const sessionId = receiptSessionId(target);
   const previous = sessionId
     ? readJson(join(dir, 'wake', target.name + '.json'), {}) : {};
-  const legacyMemory = target.via === 'antigravity' && isLegacyDeliveryMemory(previous) && previous.conversation === target.conversation;
   const handoffAckId = (h) => receiptAckId(target, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent);
   const isUndeliveredReceipt = (item) => item?.state === 'failed'
     || (item?.state === 'stuck' && !item.queued);
@@ -648,12 +647,6 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     }
     if (Object.keys(state[mapName]).length === 0) delete state[mapName];
   }
-  if (state.limitFallbackHandoffs) {
-    for (const id of Object.keys(state.limitFallbackHandoffs)) {
-      if (!state.limitFallbackAccepted?.[id]) { delete state.limitFallbackHandoffs[id]; changed = true; }
-    }
-    if (Object.keys(state.limitFallbackHandoffs).length === 0) delete state.limitFallbackHandoffs;
-  }
   if (state.superseded) {
     for (const [id, info] of Object.entries(state.superseded)) {
       const seenAt = Number.isFinite(info?.at) ? info.at : 0;
@@ -664,37 +657,18 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     }
     if (Object.keys(state.superseded).length === 0) delete state.superseded;
   }
-  const trustedLimitAccepted = new Map();
-  board.trustedLimitAccepted = trustedLimitAccepted;
-  const legacyFallbackAt = new Map();
-  board.legacyFallbackAt = legacyFallbackAt;
   const previousItems = previous.items ?? {};
-  const fallbackIdentity = (h) => receiptIdentity(target, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent);
   const maxPerDay = target.reviewPool.maxPerDay ?? options.maxPerDay;
-  const pushFallback = (job, at, row, { limitAcceptedAt, limitAcceptedIdentity } = {}) => {
+  const pushFallback = (job, at, row) => {
     // Receipt identity includes the original creation time. Activity-based
     // delivery instead becomes actionable when the session hands work back.
-    const receipts = Boolean(receiptSessionId(target)) && !waitingFor;
+    const receipts = Boolean(sessionId) && !waitingFor;
     const fallback = receipts
-      ? ((typeof limitAcceptedIdentity === 'string' && job.handoffs.find(h => fallbackIdentity(h) === limitAcceptedIdentity))
-        || job.handoffs.find(h => Object.hasOwn(previousItems, handoffAckId(h)))
-        || (legacyMemory ? job.handoffs.at(-1) : job.handoffs[0]))
+      ? (job.handoffs.find(h => Object.hasOwn(previousItems, handoffAckId(h))) || job.handoffs[0])
       : job.handoffs.findLast(h => !waitingFor || waitingFor.includes(h.toAgent));
     if (fallback) {
-      const created = Date.parse(fallback.createdAt);
-      if (receipts) {
-        if (legacyMemory && Number.isFinite(at) && Number.isFinite(created)) {
-          legacyFallbackAt.set(fallback, Math.max(at, created));
-        }
-        if (Number.isFinite(limitAcceptedAt) && typeof limitAcceptedIdentity === 'string') {
-          const identity = fallbackIdentity(fallback);
-          if (Number.isFinite(created) && created <= limitAcceptedAt && limitAcceptedIdentity === identity) {
-            trustedLimitAccepted.set(identity, limitAcceptedAt);
-          }
-        }
-      }
       board.handoffs.push(receipts ? fallback : {
-        ...fallback, createdAt: new Date(Math.max(at, created)).toISOString(),
+        ...fallback, createdAt: new Date(Math.max(at, Date.parse(fallback.createdAt))).toISOString(),
       });
     }
     row.fallback = 'primary';
@@ -794,18 +768,11 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     }
     if (state.limitFallbackAccepted?.[id] || confirmedLimitIds?.has(id)) {
       row.state = 'primary';
-      row.limitFallbackId = id;
       // Keep the fallback visible to decide() until consumed or reviewed (retries are bounded by decide()'s maxTries),
       // while blocking any pool re-run after rollover or cap raise. Check before maxParallel so a full pool never hides it.
       // Prefer the original cap-fallback timestamp so delayed acceptance never shifts createdAt forward.
-      const pendingInfo = confirmedLimitHandoffs?.[id];
-      const acceptedAt = state.limitFallbackAccepted?.[id]
-        ?? (Number.isFinite(pendingInfo?.at) && pendingInfo.at > 0 ? pendingInfo.at : null)
-        ?? confirmedLimitAt ?? now;
-      const acceptedIdentity = typeof state.limitFallbackHandoffs?.[id] === 'string'
-        ? state.limitFallbackHandoffs[id]
-        : (typeof pendingInfo === 'string' ? pendingInfo : typeof pendingInfo?.identity === 'string' ? pendingInfo.identity : null);
-      if (!reviewOnly) pushFallback(job, state.limitFallbackAt?.[id] ?? acceptedAt, row, { limitAcceptedAt: acceptedAt, limitAcceptedIdentity: acceptedIdentity });
+      const acceptedAt = state.limitFallbackAccepted?.[id] ?? confirmedLimitAt ?? now;
+      if (!reviewOnly) pushFallback(job, state.limitFallbackAt?.[id] ?? acceptedAt, row);
       continue;
     }
     if (state.sent >= maxPerDay) {
@@ -889,7 +856,7 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
 }
 
 /** Record durable primary acceptance for cap-limited fallback jobs without adding non-legacy entries to state.items. */
-export function recordLimitFallbackAccepted(dir, targetName, ids, at = Date.now(), handoffIdentities = null) {
+export function recordLimitFallbackAccepted(dir, targetName, ids, at = Date.now()) {
   if (!ids?.length) return;
   const home = join(dir, 'wake', 'reviews');
   const file = join(home, targetName + '.json');
@@ -897,15 +864,8 @@ export function recordLimitFallbackAccepted(dir, targetName, ids, at = Date.now(
   mkdirSync(home, { recursive: true });
   state.limitFallbackAccepted ??= {};
   for (const id of ids) {
-    const info = handoffIdentities?.[id];
-    const identity = typeof info === 'string' ? info : typeof info?.identity === 'string' ? info.identity : null;
-    const itemAt = Number.isFinite(info?.at) && info.at > 0 ? info.at : at;
     if (!Number.isFinite(state.limitFallbackAccepted[id])) {
-      state.limitFallbackAccepted[id] = itemAt;
-    }
-    if (identity !== null) {
-      state.limitFallbackHandoffs ??= {};
-      state.limitFallbackHandoffs[id] = identity;
+      state.limitFallbackAccepted[id] = at;
     }
   }
   save(file, state);

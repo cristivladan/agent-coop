@@ -2622,7 +2622,7 @@ test('antigravity route with conversation uses receipt-tracked fallback and neve
   assert.equal(confirmed.action, 'none');
 });
 
-test('regression: upgrading legacy Antigravity route flushes pendingLimitAccepted, recovers interrupted in-flight reviews, and delivers post-upgrade fallbacks', async t => {
+test('regression: upgrading real pre-PR Antigravity route flushes pendingLimitAccepted, recovers interrupted in-flight reviews, and transitions cleanly to receipts', async t => {
   const { dir, configure, put, request, step, sent } = fixture(t);
   const { cwd, commits: [shaLimit, shaRunning, shaRetry] } = repository(dir, 3);
   const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
@@ -2654,13 +2654,13 @@ test('regression: upgrading legacy Antigravity route flushes pendingLimitAccepte
   const retryId = jobIdFor(shaRetry);
   const legacyWork = createHash('sha256').update(JSON.stringify([['pr44-ag-limit'], null])).digest('hex').slice(0, 16);
   mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+  // Real pre-PR origin/main target memory (no conversation field, no items map).
   put('wake/ag-upgrade.json', {
     work: legacyWork,
     tries: 1,
     at: legacyAt,
     day: new Date(base).toISOString().slice(0, 10),
     sent: 1,
-    conversation: 'conv-upgrade-1',
     pendingLimitAccepted: [limitId],
   });
   put('wake/reviews/ag-upgrade.json', {
@@ -2683,18 +2683,20 @@ test('regression: upgrading legacy Antigravity route flushes pendingLimitAccepte
     },
   }, { cwd });
 
-  // Review #1: pendingLimitAccepted flushed, no duplicate pool launch, no duplicate primary delivery.
+  // Review #1: pendingLimitAccepted flushed to review ledger so pool NEVER duplicate-launches after rollover;
+  // cutover delivers pr44-ag-limit once with per-ID receipt tracking.
   assert.equal(launchedShas.includes(shaLimit), false, 'flushed pendingLimitAccepted must block duplicate pool review after rollover');
   assert.equal(first.reviews.find(r => r.sha === shaLimit)?.state, 'primary');
-  assert.equal(sent.length, 0, 'legacy accepted limit fallback must not be re-sent to primary on upgrade');
+  assert.equal(first.action, 'queued');
+  assert.deepEqual(first.mail, ['pr44-ag-limit']);
+  assert.equal(sent.length, 1);
+  const limitAck = sent[0].match(/wake-ack-[a-f0-9]+/)?.[0];
+  assert.ok(limitAck);
   const ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/ag-upgrade.json'), 'utf8'));
-  assert.ok(ledger.limitFallbackAccepted?.[limitId], 'pendingLimitAccepted must be flushed into review ledger on upgrade');
+  assert.equal(ledger.limitFallbackAccepted?.[limitId], legacyAt, 'pendingLimitAccepted must be flushed with original legacyAt');
   const mem = JSON.parse(readFileSync(join(dir, 'wake/ag-upgrade.json'), 'utf8'));
   assert.equal(mem.pendingLimitAccepted, undefined, 'flushed pendingLimitAccepted must be cleared from target memory');
   assert.equal(mem.work, undefined);
-  const migratedLimit = Object.values(mem.items).find(i => i.id === 'pr44-ag-limit' && i.migrated);
-  assert.ok(migratedLimit && ['queued', 'unconfirmed'].includes(migratedLimit.state), 'legacy limit fallback must stay unconfirmed without a matching ack');
-  assert.equal(migratedLimit.confirmedAt, undefined);
 
   // Review #2: interrupted in-flight review recovers as unknown (never silently re-launched or duplicated to primary).
   assert.equal(launchedShas.includes(shaRunning), false, 'interrupted in-flight review must not be silently re-launched on upgrade');
@@ -2703,395 +2705,23 @@ test('regression: upgrading legacy Antigravity route flushes pendingLimitAccepte
 
   // Review #3: existing retryable entry retries in pool after upgrade, and its post-upgrade failure falls back to primary with wake-ack-*.
   assert.deepEqual(launchedShas, [shaRetry], 'only the due retryable review should launch on upgrade');
+  request(limitAck, { mode: 'ack', fromAgent: 'antigravity', toAgent: 'codex', commitSha: undefined });
   const [second] = await step({ send }, { cwd });
   assert.equal(second.action, 'queued');
   assert.deepEqual(second.mail, ['pr46-ag-retry']);
-  assert.equal(sent.length, 1);
-  const retryAck = sent[0].match(/wake-ack-[a-f0-9]+/)?.[0];
+  assert.equal(sent.length, 2);
+  const retryAck = sent[1].match(/wake-ack-[a-f0-9]+/)?.[0];
   assert.ok(retryAck);
   request(retryAck, { mode: 'ack', fromAgent: 'antigravity', toAgent: 'codex', commitSha: undefined });
 
-  // Durable ledger recovery: if target memory disappears after migration (without a board ack for pr44-ag-limit),
-  // review #1's limitFallbackAccepted in wake/reviews/ag-upgrade.json still prevents replay to primary or pool.
+  // Board-only receipt durability: deleting target memory still recognizes both board wake-ack-* receipts and never replays.
   rmSync(join(dir, 'wake/ag-upgrade.json'));
   const [afterDelete] = await step({
     send,
-    session: async (_, __, prompt) => {
-      const m = prompt.match(/\b[a-f0-9]{40}\b/);
-      if (m) launchedShas.push(m[0]);
-      throw new Error('must not re-launch');
-    },
+    session: async () => { throw new Error('must not re-launch'); },
   }, { cwd });
-  assert.equal(launchedShas.includes(shaLimit), false, 'durable limitFallbackAccepted must still prevent pool re-launch after target memory deletion');
-  assert.equal(afterDelete.reviews.find(r => r.sha === shaLimit)?.state, 'primary');
-  assert.equal(sent.length, 1, 'durable limitFallbackAccepted must prevent primary replay when target memory is lost');
-  const restoredMem = JSON.parse(readFileSync(join(dir, 'wake/ag-upgrade.json'), 'utf8'));
-  const restoredLimit = Object.values(restoredMem.items).find(i => i.id === 'pr44-ag-limit');
-  assert.ok(restoredLimit && ['queued', 'unconfirmed'].includes(restoredLimit.state), 'restored limit fallback must remain unconfirmed until acknowledged');
-
-  // Changing the Antigravity conversation while keeping the route name (and removing target memory)
-  // must NOT reuse the old session's fallback acceptance — the new conversation must receive delivery.
-  configure([{ ...agRoute, conversation: 'conv-upgrade-2' }]);
-  rmSync(join(dir, 'wake/ag-upgrade.json'));
-  const [newConv] = await step({ send }, { cwd });
-  assert.equal(newConv.action, 'queued');
-  assert.ok(newConv.mail.includes('pr44-ag-limit'), 'new conversation must receive pr44-ag-limit without inheriting old session acceptance');
-  assert.equal(sent.length, 2, 'changing conversation must deliver to the new session');
-  configure([agRoute]);
-
-  // Replacing the accepted handoff with a newer request for the same SHA (and deleting target memory)
-  // must NOT inherit the old acceptance — the new unread request must be delivered with its own wake-ack-*.
-  rmSync(join(dir, 'handoffs/pr44-ag-limit.json'));
-  rmSync(join(dir, 'wake/ag-upgrade.json'));
-  request('pr44-ag-limit-replacement', {
-    fromAgent: 'codex',
-    toAgent: 'antigravity',
-    commitSha: shaLimit,
-    goal: 'Re-review PR #44 replacement',
-    createdAt: new Date(Date.now() - 500).toISOString(),
-  });
-  const [replacement] = await step({ send }, { cwd });
-  assert.equal(replacement.action, 'queued');
-  assert.deepEqual(replacement.mail, ['pr44-ag-limit-replacement']);
-  assert.equal(sent.length, 3, 'newer replacement request for the same SHA must be delivered');
-  assert.match(sent[2], /pr44-ag-limit-replacement/);
-});
-
-test('regression: missing legacy limit-fallback handoff identity is never inferred for a pre-migration replacement with createdAt <= acceptedAt', async t => {
-  const { dir, configure, put, request, step, sent } = fixture(t);
-  const { cwd, commits: [sha] } = repository(dir, 1);
-  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
-  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
-  t.after(() => {
-    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
-    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
-  });
-  const base = Date.now();
-  const legacyAt = base - 5000;
-  configure([{
-    name: 'ag-pre-replace',
-    via: 'antigravity',
-    conversation: 'conv-pre-replace-1',
-    agents: ['antigravity'],
-    reviewPool: { ...pool, since: new Date(base - 30_000).toISOString(), maxPerDay: 2 },
-  }]);
-  // Original "pr44-original" was accepted at legacyAt (recorded in memory.work and limitFallbackAccepted),
-  // then deleted before migration; a different unread request "pr44-survivor" for the same SHA
-  // already existed with createdAt <= legacyAt.
-  request('pr44-survivor', {
-    fromAgent: 'codex',
-    toAgent: 'antigravity',
-    commitSha: sha,
-    goal: 'Review PR #44 surviving request',
-    createdAt: new Date(legacyAt - 2000).toISOString(),
-  });
-  const { createHash } = await import('node:crypto');
-  const limitId = createHash('sha256').update(JSON.stringify(['codex', 'antigravity', sha]).toLowerCase()).digest('hex');
-  const originalWork = createHash('sha256').update(JSON.stringify([['pr44-original'], null])).digest('hex').slice(0, 16);
-  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
-  put('wake/ag-pre-replace.json', {
-    work: originalWork,
-    tries: 1,
-    at: legacyAt,
-    day: new Date(base).toISOString().slice(0, 10),
-    sent: 1,
-    conversation: 'conv-pre-replace-1',
-    pendingLimitAccepted: [limitId],
-  });
-  put('wake/reviews/ag-pre-replace.json', { day: '2020-01-01', sent: 0, items: {} });
-
-  let poolLaunches = 0;
-  const send = async (_, text) => { sent.push(text); return { queued: true }; };
-  const [row] = await step({
-    send,
-    session: async () => { poolLaunches++; throw new Error('must not re-launch'); },
-  }, { cwd });
-  // Pool stays blocked by limitFallbackAccepted, but pr44-survivor has NO proven delivery identity so it MUST be delivered.
-  assert.equal(poolLaunches, 0);
-  assert.equal(row.reviews.find(r => r.sha === sha)?.state, 'primary');
-  assert.equal(row.action, 'queued');
-  assert.deepEqual(row.mail, ['pr44-survivor']);
-  assert.equal(sent.length, 1);
-  assert.match(sent[0], /pr44-survivor/);
-});
-
-test('regression: matching legacy review fallback backlog migrates in linear time and persists all proven handoff identities', async t => {
-  const { dir, configure, put, request, step, sent } = fixture(t);
-  const { cwd } = repository(dir, 1);
-  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
-  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
-  t.after(() => {
-    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
-    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
-  });
-  const base = Date.now();
-  const legacyAt = base - 5000;
-  configure([{
-    name: 'ag-review-backlog',
-    via: 'antigravity',
-    conversation: 'conv-rev-backlog-1',
-    agents: ['antigravity'],
-    reviewPool: { ...pool, since: new Date(base - 60_000).toISOString(), maxPerDay: 2 },
-  }]);
-  const { createHash } = await import('node:crypto');
-  const count = 120;
-  const ids = [];
-  const limitAccepted = {};
-  for (let i = 0; i < count; i++) {
-    const sha = i.toString(16).padStart(40, 'a');
-    const id = `pr${1000 + i}-rev`;
-    ids.push(id);
-    request(id, {
-      fromAgent: 'codex',
-      toAgent: 'antigravity',
-      commitSha: sha,
-      goal: `Review PR #${1000 + i}`,
-      createdAt: new Date(legacyAt - (count - i) * 10).toISOString(),
-    });
-    const jobId = createHash('sha256').update(JSON.stringify(['codex', 'antigravity', sha]).toLowerCase()).digest('hex');
-    limitAccepted[jobId] = legacyAt;
-  }
-  const legacyWork = createHash('sha256').update(JSON.stringify([ids, null])).digest('hex').slice(0, 16);
-  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
-  put('wake/ag-review-backlog.json', {
-    work: legacyWork,
-    tries: 1,
-    at: legacyAt,
-    day: new Date(base).toISOString().slice(0, 10),
-    sent: 1,
-    conversation: 'conv-rev-backlog-1',
-  });
-  put('wake/reviews/ag-review-backlog.json', {
-    day: '2020-01-01',
-    sent: 0,
-    items: {},
-    limitFallbackAccepted: limitAccepted,
-  });
-
-  const started = Date.now();
-  const [row] = await step({ send: async (_, text) => { sent.push(text); return { queued: true }; } }, { cwd });
-  const elapsedMs = Date.now() - started;
-  assert.equal(sent.length, 0, 'all proven legacy fallback reviews must migrate without replaying');
-  assert.ok(['queued', 'unconfirmed'].includes(row.action));
-  const ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/ag-review-backlog.json'), 'utf8'));
-  assert.equal(Object.keys(ledger.limitFallbackHandoffs ?? {}).length, count, 'every proven fallback handoff identity must be persisted');
-  assert.ok(elapsedMs < 3000, `expected linear review-backlog migration under 3s for ${count} reviews, took ${elapsedMs}ms`);
-});
-
-test('regression: legacy migration preserves last-handoff fallback selection for multi-handoff review jobs and sibling batch items', async t => {
-  const { dir, configure, put, request, step, sent } = fixture(t);
-  const { cwd, commits: [sha] } = repository(dir, 1);
-  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
-  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
-  t.after(() => {
-    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
-    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
-  });
-  const base = Date.now();
-  const legacyAt = base - 5000;
-  configure([{
-    name: 'ag-multi-handoff',
-    via: 'antigravity',
-    conversation: 'conv-multi-1',
-    agents: ['antigravity'],
-    reviewPool: { ...pool, since: new Date(base - 30_000).toISOString(), maxPerDay: 2 },
-  }]);
-  // Two review handoffs grouped under the same (author, reviewer, sha) job, plus an unrelated sibling handoff.
-  // Legacy non-receipt pushFallback selected the LAST handoff ("pr77-last"), so legacy memory.work hashed ["plain-sibling", "pr77-last"].
-  request('pr77-first', { fromAgent: 'codex', toAgent: 'antigravity', commitSha: sha, goal: 'Review PR #77', createdAt: new Date(legacyAt - 4000).toISOString() });
-  request('plain-sibling', { fromAgent: 'codex', toAgent: 'antigravity', mode: 'handoff', commitSha: undefined, goal: 'Sibling work', createdAt: new Date(legacyAt - 3000).toISOString() });
-  request('pr77-last', { fromAgent: 'codex', toAgent: 'antigravity', commitSha: sha, goal: 'Review PR #77', createdAt: new Date(legacyAt - 2000).toISOString() });
-  const { createHash } = await import('node:crypto');
-  const jobId = createHash('sha256').update(JSON.stringify(['codex', 'antigravity', sha]).toLowerCase()).digest('hex');
-  const legacyWork = createHash('sha256').update(JSON.stringify([['plain-sibling', 'pr77-last'], null])).digest('hex').slice(0, 16);
-  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
-  put('wake/ag-multi-handoff.json', {
-    work: legacyWork,
-    tries: 1,
-    at: legacyAt,
-    day: new Date(base).toISOString().slice(0, 10),
-    sent: 1,
-    conversation: 'conv-multi-1',
-    pendingLimitAccepted: [jobId],
-  });
-  put('wake/reviews/ag-multi-handoff.json', { day: '2020-01-01', sent: 0, items: {} });
-
-  const send = async (_, text) => { sent.push(text); return { queued: true }; };
-  const [first] = await step({ send }, { cwd });
-  assert.equal(sent.length, 0, 'neither pr77-last nor plain-sibling should replay on upgrade');
-  assert.equal(first.reviews.find(r => r.sha === sha)?.state, 'primary');
-  const mem = JSON.parse(readFileSync(join(dir, 'wake/ag-multi-handoff.json'), 'utf8'));
-  assert.deepEqual(Object.values(mem.items).filter(i => i.migrated).map(i => i.id).sort(), ['plain-sibling', 'pr77-last']);
-
-  // Deleting target memory post-migration must still match the persisted pr77-last identity and not replay pr77-first.
-  rmSync(join(dir, 'handoffs/plain-sibling.json'));
-  rmSync(join(dir, 'wake/ag-multi-handoff.json'));
-  const [afterDelete] = await step({ send }, { cwd });
-  assert.equal(sent.length, 0, 'persisted pr77-last identity must prevent replay after target memory deletion');
-  assert.equal(afterDelete.reviews.find(r => r.sha === sha)?.state, 'primary');
-});
-
-test('regression: legacy migration preserves fallback timestamp adjustment when createdAt < outbound activity < limitFallbackAt <= legacyAt', async t => {
-  const { dir, configure, put, request, step, sent } = fixture(t);
-  const { cwd, commits: [sha] } = repository(dir, 1);
-  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
-  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
-  t.after(() => {
-    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
-    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
-  });
-  const base = Date.now();
-  const legacyAt = base - 5000;
-  const origCreatedAt = new Date(legacyAt - 4000).toISOString();
-  const outboundAt = new Date(legacyAt - 3000).toISOString();
-  const siblingCreatedAt = new Date(legacyAt - 2000).toISOString();
-  const limitFallbackAt = legacyAt - 1000;
-  configure([{
-    name: 'ag-adjusted-fallback',
-    via: 'antigravity',
-    conversation: 'conv-adjusted-1',
-    agents: ['antigravity'],
-    reviewPool: { ...pool, since: new Date(base - 30_000).toISOString(), maxPerDay: 2 },
-  }]);
-  // Original review handoff predates outbound activity, but became actionable when capped at limitFallbackAt > outboundAt.
-  request('pr88-capped', { fromAgent: 'codex', toAgent: 'antigravity', commitSha: sha, goal: 'Review PR #88', createdAt: origCreatedAt });
-  // Unrelated outbound reply by antigravity after pr88-capped creation but before limitFallbackAt.
-  put('handoffs/ag-outbound.json', {
-    id: 'ag-outbound',
-    mode: 'ack',
-    createdAt: outboundAt,
-    fromAgent: 'antigravity',
-    toAgent: 'claude',
-    goal: 'Unrelated reply',
-  });
-  // Sibling handoff created between outbound activity and limitFallbackAt; under legacy adjusted timestamps it sorts BEFORE pr88-capped.
-  request('sib-after-reply', { fromAgent: 'codex', toAgent: 'antigravity', mode: 'handoff', commitSha: undefined, goal: 'Sibling after reply', createdAt: siblingCreatedAt });
-  const { createHash } = await import('node:crypto');
-  const jobId = createHash('sha256').update(JSON.stringify(['codex', 'antigravity', sha]).toLowerCase()).digest('hex');
-  const legacyWork = createHash('sha256').update(JSON.stringify([['sib-after-reply', 'pr88-capped'], null])).digest('hex').slice(0, 16);
-  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
-  put('wake/ag-adjusted-fallback.json', {
-    work: legacyWork,
-    tries: 1,
-    at: legacyAt,
-    day: new Date(base).toISOString().slice(0, 10),
-    sent: 1,
-    conversation: 'conv-adjusted-1',
-  });
-  put('wake/reviews/ag-adjusted-fallback.json', {
-    day: '2020-01-01',
-    sent: 0,
-    items: {},
-    limitFallbackAt: { [jobId]: limitFallbackAt },
-    limitFallbackAccepted: { [jobId]: legacyAt },
-  });
-
-  const send = async (_, text) => { sent.push(text); return { queued: true }; };
-  const [first] = await step({ send }, { cwd });
-  assert.equal(sent.length, 0, 'legacy delivered fallback and sibling must not replay when createdAt < outbound < limitFallbackAt <= legacyAt');
-  assert.equal(first.reviews.find(r => r.sha === sha)?.state, 'primary');
-  const mem = JSON.parse(readFileSync(join(dir, 'wake/ag-adjusted-fallback.json'), 'utf8'));
-  assert.deepEqual(Object.values(mem.items).filter(i => i.migrated).map(i => i.id).sort(), ['pr88-capped', 'sib-after-reply']);
-  const ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/ag-adjusted-fallback.json'), 'utf8'));
-  const expectedIdentity = JSON.stringify([['antigravity', 'conv-adjusted-1'], 'handoff', 'pr88-capped', origCreatedAt, 'codex', 'antigravity']);
-  assert.equal(ledger.limitFallbackHandoffs?.[jobId], expectedIdentity, 'persisted identity must retain original handoff createdAt');
-
-  // Deleting target memory post-migration must still recognize pr88-capped by its original identity.
-  rmSync(join(dir, 'handoffs/sib-after-reply.json'));
-  rmSync(join(dir, 'wake/ag-adjusted-fallback.json'));
-  const [afterDelete] = await step({ send }, { cwd });
-  assert.equal(sent.length, 0, 'persisted original identity must prevent replay after target memory deletion');
-  assert.equal(afterDelete.reviews.find(r => r.sha === sha)?.state, 'primary');
-});
-
-test('regression: failed proven fallback identity write during legacy migration is persisted, retried on recovery, and prevents replay after target-memory deletion', async t => {
-  const { dir, configure, put, request, step, sent } = fixture(t);
-  const { cwd, commits: [sha] } = repository(dir, 1);
-  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
-  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
-  t.after(() => {
-    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
-    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
-  });
-  const base = Date.now();
-  const legacyAt = base - 5000;
-  const origCreatedAt = new Date(legacyAt - 3000).toISOString();
-  configure([{
-    name: 'ag-identity-retry',
-    via: 'antigravity',
-    conversation: 'conv-retry-1',
-    agents: ['antigravity'],
-    reviewPool: { ...pool, since: new Date(base - 30_000).toISOString(), maxPerDay: 2 },
-  }]);
-  request('pr89-retry', { fromAgent: 'codex', toAgent: 'antigravity', commitSha: sha, goal: 'Review PR #89', createdAt: origCreatedAt });
-  const { createHash } = await import('node:crypto');
-  const jobId = createHash('sha256').update(JSON.stringify(['codex', 'antigravity', sha]).toLowerCase()).digest('hex');
-  const legacyWork = createHash('sha256').update(JSON.stringify([['pr89-retry'], null])).digest('hex').slice(0, 16);
-  const expectedIdentity = JSON.stringify([['antigravity', 'conv-retry-1'], 'handoff', 'pr89-retry', origCreatedAt, 'codex', 'antigravity']);
-  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
-  put('wake/ag-identity-retry.json', {
-    work: legacyWork,
-    tries: 1,
-    at: legacyAt,
-    day: new Date(base).toISOString().slice(0, 10),
-    sent: 1,
-    conversation: 'conv-retry-1',
-  });
-  // Ledger already uses today's day so scheduleReviews does not save; only recordLimitFallbackAccepted writes to it.
-  const today = new Date(base).toISOString().slice(0, 10);
-  const ledgerPath = join(dir, 'wake/reviews/ag-identity-retry.json');
-  put('wake/reviews/ag-identity-retry.json', {
-    day: today,
-    sent: 0,
-    items: {},
-    limitFallbackAccepted: { [jobId]: legacyAt },
-  });
-
-  const send = async (_, text) => { sent.push(text); return { queued: true }; };
-  const rename = fs.renameSync;
-  let ledgerWriteBlocked = true;
-  try {
-    fs.renameSync = (src, dest) => {
-      if (ledgerWriteBlocked && dest === ledgerPath) {
-        throw Object.assign(new Error('read-only review ledger'), { code: 'EROFS' });
-      }
-      return rename(src, dest);
-    };
-    syncBuiltinESMExports();
-
-    // Pass 1: migration succeeds in target memory, but writing proven identity to the review ledger fails.
-    const [pass1] = await step({ send }, { cwd });
-    assert.equal(sent.length, 0, 'migrated fallback must not replay when ledger identity write fails');
-    assert.match(String(pass1.reviewError ?? ''), /Review state update failed/);
-    const mem1 = JSON.parse(readFileSync(join(dir, 'wake/ag-identity-retry.json'), 'utf8'));
-    assert.equal(mem1.work, undefined);
-    assert.deepEqual(mem1.pendingLimitHandoffs?.[jobId], { identity: expectedIdentity, at: legacyAt },
-      'unflushed proven fallback identity must be persisted in target memory for retry');
-    const ledger1 = JSON.parse(readFileSync(ledgerPath, 'utf8'));
-    assert.equal(ledger1.limitFallbackHandoffs?.[jobId], undefined);
-
-    // Pass 2: ledger recovers; pending identity write is retried and cleared from target memory.
-    ledgerWriteBlocked = false;
-    const [pass2] = await step({ send }, { cwd });
-    assert.equal(sent.length, 0);
-    assert.equal(pass2.reviewError, undefined);
-    const ledger2 = JSON.parse(readFileSync(ledgerPath, 'utf8'));
-    assert.equal(ledger2.limitFallbackHandoffs?.[jobId], expectedIdentity,
-      'pending fallback identity must be flushed into review ledger once writable');
-    assert.equal(ledger2.limitFallbackAccepted?.[jobId], legacyAt,
-      'flushing pending identity must preserve original limitFallbackAccepted timestamp');
-    const mem2 = JSON.parse(readFileSync(join(dir, 'wake/ag-identity-retry.json'), 'utf8'));
-    assert.equal(mem2.pendingLimitHandoffs, undefined, 'flushed pendingLimitHandoffs must be cleared from target memory');
-  } finally {
-    fs.renameSync = rename;
-    syncBuiltinESMExports();
-  }
-
-  // Pass 3: target memory is deleted; persisted identity in the recovered ledger still prevents replay.
-  rmSync(join(dir, 'wake/ag-identity-retry.json'));
-  const [pass3] = await step({ send }, { cwd });
-  assert.equal(sent.length, 0, 'recovered persisted identity must prevent replay after target memory deletion');
-  assert.equal(pass3.reviews.find(r => r.sha === sha)?.state, 'primary');
+  assert.equal(afterDelete.action, 'none');
+  assert.equal(sent.length, 2);
 });
 
 test('regression: oversized review fallback marked stuck without sending is not treated as dispatched and recovers in review pool after cap rollover', async t => {
@@ -3292,7 +2922,7 @@ test('regression: pre-upgrade Codex stuck entry without reason or queued flag is
   assert.equal(sent.length, 0);
 });
 
-test('regression: unproven multi-handoff fallback failing with ENOENT during legacy migration preserves selected handoff, retry backoff, and attempt count', async t => {
+test('regression: multi-handoff fallback failing with ENOENT preserves selected handoff, retry backoff, and attempt count even if an earlier handoff arrives later', async t => {
   const { dir, configure, put, request, step, sent } = fixture(t);
   const { cwd, commits: [sha] } = repository(dir, 1);
   const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
@@ -3302,7 +2932,6 @@ test('regression: unproven multi-handoff fallback failing with ENOENT during leg
     else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
   });
   const base = Date.now();
-  const legacyAt = base - 5000;
   const today = new Date(base).toISOString().slice(0, 10);
   configure([{
     name: 'ag-multi-enoent',
@@ -3311,18 +2940,9 @@ test('regression: unproven multi-handoff fallback failing with ENOENT during leg
     agents: ['antigravity'],
     reviewPool: { ...pool, since: new Date(base - 30_000).toISOString(), maxPerDay: 1 },
   }], { retryMin: 5, maxTries: 2 });
-  // Two review handoffs grouped under one review job; legacy memory has an UNPROVEN/mismatched work hash.
-  request('pr94-first', { fromAgent: 'codex', toAgent: 'antigravity', commitSha: sha, goal: 'Review PR #94 first', createdAt: new Date(legacyAt - 4000).toISOString() });
-  request('pr94-last', { fromAgent: 'codex', toAgent: 'antigravity', commitSha: sha, goal: 'Review PR #94 last', createdAt: new Date(legacyAt - 2000).toISOString() });
+  // Pass 1 starts with pr94-second as the sole handoff; ENOENT leaves it failed with tries=1.
+  request('pr94-second', { fromAgent: 'codex', toAgent: 'antigravity', commitSha: sha, goal: 'Review PR #94 second', createdAt: new Date(base - 2000).toISOString() });
   mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
-  put('wake/ag-multi-enoent.json', {
-    work: '0000000000000000',
-    tries: 1,
-    at: legacyAt,
-    day: today,
-    sent: 1,
-    conversation: 'conv-multi-enoent-1',
-  });
   put('wake/reviews/ag-multi-enoent.json', { day: today, sent: 1, items: {} });
 
   let attempts = 0;
@@ -3332,19 +2952,20 @@ test('regression: unproven multi-handoff fallback failing with ENOENT during leg
     throw Object.assign(new Error('missing language_server.exe'), { code: 'ENOENT' });
   };
 
-  // Pass 1 (migration): legacyMemory selects pr94-last; ENOENT leaves it failed with tries=1.
   const [pass1] = await step({ send: failEnoent }, { cwd });
   assert.equal(pass1.action, 'failed');
-  assert.deepEqual(pass1.mail, ['pr94-last']);
+  assert.deepEqual(pass1.mail, ['pr94-second']);
   assert.equal(attempts, 1);
 
-  // Pass 2 (immediately after, before retryMin): must keep pr94-last and respect backoff instead of switching to pr94-first.
+  // Even if an earlier-timestamped handoff for the same review job appears (e.g. synced from another node),
+  // Pass 2 before retryMin must stay pinned to pr94-second and respect backoff instead of switching to pr94-earlier.
+  request('pr94-earlier', { fromAgent: 'codex', toAgent: 'antigravity', commitSha: sha, goal: 'Review PR #94 earlier', createdAt: new Date(base - 4000).toISOString() });
   const [pass2] = await step({ send: failEnoent }, { cwd });
   assert.equal(pass2.action, 'failed');
-  assert.deepEqual(pass2.mail, ['pr94-last']);
-  assert.equal(attempts, 1, 'must not immediately send pr94-first and bypass retryMin backoff');
+  assert.deepEqual(pass2.mail, ['pr94-second']);
+  assert.equal(attempts, 1, 'must not switch to pr94-earlier and bypass retryMin backoff');
 
-  // Age pr94-last past retryMin: Pass 3 retries pr94-last and increments tries to 2 (reaching maxTries=2 -> stuck).
+  // Age pr94-second past retryMin: Pass 3 retries pr94-second and increments tries to 2 (reaching maxTries=2 -> stuck).
   const memPath = join(dir, 'wake/ag-multi-enoent.json');
   const mem = JSON.parse(readFileSync(memPath, 'utf8'));
   for (const item of Object.values(mem.items)) item.at -= 6 * 60_000;
@@ -3352,12 +2973,12 @@ test('regression: unproven multi-handoff fallback failing with ENOENT during leg
 
   const [pass3] = await step({ send: failEnoent }, { cwd });
   assert.equal(pass3.action, 'stuck');
-  assert.deepEqual(pass3.mail, ['pr94-last']);
+  assert.deepEqual(pass3.mail, ['pr94-second']);
   assert.equal(attempts, 2);
   const finalMem = JSON.parse(readFileSync(memPath, 'utf8'));
-  assert.equal(Object.keys(finalMem.items).length, 1, 'must not create a duplicate item for pr94-first');
+  assert.equal(Object.keys(finalMem.items).length, 1, 'must not create a duplicate item for pr94-earlier');
   const only = Object.values(finalMem.items)[0];
-  assert.equal(only.id, 'pr94-last');
+  assert.equal(only.id, 'pr94-second');
   assert.equal(only.tries, 2);
   assert.equal(only.state, 'stuck');
 });

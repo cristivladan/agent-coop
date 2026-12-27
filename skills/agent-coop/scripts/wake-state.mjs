@@ -188,15 +188,13 @@ export function wakeHealth(dir, name, now, target = null) {
         const legacyLast = memory.lastReceipt;
         if (typeof legacyLast.session === 'string') {
           if (legacyLast.session === sessionId) last = legacyLast;
+        } else if (memory.items === undefined) {
+          last = legacyLast;
         } else {
-          const entries = Object.entries(memory.items ?? {});
+          const entries = Object.entries(memory.items);
           const hasCurrentMatch = entries.some(([ack, i]) => receiptMatchesSession(ack, i, target)
             && i.id === legacyLast.id && i.state === 'confirmed');
-          const hasForeignMatch = entries.some(([ack, i]) => !receiptMatchesSession(ack, i, target)
-            && i.id === legacyLast.id);
-          if (hasCurrentMatch || (!hasForeignMatch && entries.every(([ack, i]) => receiptMatchesSession(ack, i, target)))) {
-            last = legacyLast;
-          }
+          if (hasCurrentMatch) last = legacyLast;
         }
       }
     } else {
