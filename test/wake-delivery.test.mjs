@@ -3756,3 +3756,134 @@ test('regression: heartbeat EIO after committed multi-batch receiptPass still pr
   assert.equal(retrySends, 0);
   assert.equal(after.action, 'queued');
 });
+
+test('regression: board-only ACK after local memory loss uses ACK timestamp cutoff so same-SHA duplicate before ACK does not relaunch architect pool', async (t) => {
+  const { dir, put } = fixture(t);
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const sha = 'c'.repeat(40);
+  const origCreated = new Date(now - 90_000).toISOString();
+  const dupBeforeAckCreated = new Date(now - 80_000).toISOString();
+  const ackCreated = new Date(now - 60_000).toISOString();
+  const route = {
+    name: 'ag-arch-ack-cutoff',
+    via: 'antigravity',
+    conversation: 'conv-arch-ack-cutoff',
+    agents: ['antigravity'],
+    directOnly: true,
+    architect: true,
+    reviewPool: { reviewer: 'antigravity', maxParallel: 2, base: 'origin/main', maxPerDay: 5, since: new Date(now - 120_000).toISOString() },
+  };
+  put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+  put('handoffs/rev-orig.json', { id: 'rev-orig', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: sha, createdAt: origCreated, goal: 'Original review' });
+  // Duplicate created AFTER rev-orig.createdAt but BEFORE the board ACK timestamp.
+  put('handoffs/rev-dup-before-ack.json', { id: 'rev-dup-before-ack', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: sha, createdAt: dupBeforeAckCreated, goal: 'Duplicate before ACK' });
+  const ackOrig = 'wake-ack-' + createHash('sha256')
+    .update(JSON.stringify([['antigravity', 'conv-arch-ack-cutoff'], 'handoff', 'rev-orig', origCreated, 'codex', 'antigravity']))
+    .digest('hex').slice(0, 16);
+  // Board-only ACK (no local wake/ag-arch-ack-cutoff.json memory, no events.jsonl).
+  put(`handoffs/${ackOrig}.json`, { id: ackOrig, fromAgent: 'antigravity', toAgent: 'codex', mode: 'ack', createdAt: ackCreated, goal: 'Received rev-orig' });
+
+  let poolLaunches = 0;
+  const [r1] = (await wake.pass(dir, { 'dry-run': true }, {
+    listPrs: async () => [],
+    session: async () => { poolLaunches++; return JSON.stringify({ sha, verdict: 'approve', summary: 'relaunch' }); },
+  })).report;
+  assert.equal(poolLaunches, 0);
+  assert.equal(r1.reviews ?? undefined, undefined, 'same-SHA duplicate created before ACK timestamp must not be eligible for architect pool relaunch after local memory loss');
+  assert.deepEqual(r1.mail, []);
+
+  // A follow-up created AFTER the ACK timestamp must still be scheduled.
+  put('handoffs/rev-after-ack.json', { id: 'rev-after-ack', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: sha, createdAt: new Date(now - 20_000).toISOString(), goal: 'Follow-up after ACK' });
+  const [r2] = (await wake.pass(dir, { 'dry-run': true }, { listPrs: async () => [] })).report;
+  assert.equal(r2.reviews?.length, 1);
+  assert.deepEqual(r2.reviews[0].ids, ['rev-after-ack']);
+});
+
+test('regression: array-valued or non-object items in wake memory fails closed without deleting WAL or resending queued work', async (t) => {
+  const { dir, put, step } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const day = new Date(now).toISOString().slice(0, 10);
+  const route = { name: 'ag-bad-items', via: 'antigravity', conversation: 'conv-bad-items', agents: ['antigravity'], directOnly: true };
+  put('wake.json', JSON.stringify({ targets: [route], options: { ...options, maxPerDay: 10 } }));
+  put('mail.jsonl', JSON.stringify({ id: 'm-keep', to: 'antigravity', from: 'codex', kind: 'question', text: 'do not lose', at: now - 5000 }) + '\n');
+
+  const memPath = join(dir, 'wake/ag-bad-items.json');
+  const walPath = memPath + '.wal';
+  mkdirSync(join(dir, 'wake'), { recursive: true });
+  writeFileSync(memPath, JSON.stringify({ day, sent: 1, items: [] }));
+  writeFileSync(walPath, JSON.stringify({
+    gen: 1, day, sent: 1,
+    items: { 'wake-ack-0000000000000001': { id: 'm-keep', from: 'codex', to: 'antigravity', created: now - 5000, at: now - 2000, tries: 1, state: 'queued', queued: true } },
+  }) + '\n');
+
+  assert.throws(() => readWakeMemory(memPath, {}), /invalid memory/);
+  assert.equal(wakeHealth(dir, 'ag-bad-items', now, route).service, 'Invalid worker state');
+
+  let sends = 0;
+  await assert.rejects(() => step(async () => { sends++; return { queued: true }; }), /invalid memory/);
+  assert.equal(sends, 0, 'corrupted array items must fail closed without sending');
+  assert.equal(existsSync(walPath), true, 'corrupted array items must not compact away the WAL');
+
+  assert.throws(() => commitWakeMemory(memPath, { day, sent: 1, items: [] }), /invalid memory/);
+  assert.equal(existsSync(walPath), true, 'commitWakeMemory with array items must not unlink WAL');
+
+  for (const raw of ['null', '[]', '{"day":"2026-12-27","items":"bad"}']) {
+    writeFileSync(memPath, raw);
+    assert.throws(() => readWakeMemory(memPath, {}), /invalid memory/, `must reject invalid memory JSON: ${raw}`);
+  }
+});
+
+test('regression: architect mode honors route-level directOnly and since for broadcasts and pre-cutover handoffs', async (t) => {
+  const { dir, put } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const sinceIso = new Date(now - 60_000).toISOString();
+  const route = {
+    name: 'ag-arch-filter',
+    via: 'antigravity',
+    conversation: 'conv-arch-filter',
+    agents: ['antigravity'],
+    directOnly: true,
+    since: sinceIso,
+    architect: true,
+  };
+  put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+  put('mail.jsonl', [
+    JSON.stringify({ id: 'bcast-1', to: 'all', from: 'codex', kind: 'question', text: 'broadcast should be excluded', at: now - 10_000 }),
+    JSON.stringify({ id: 'mail-old', to: 'antigravity', from: 'codex', kind: 'question', text: 'pre-cutover mail', at: now - 90_000 }),
+  ].join('\n') + '\n');
+  put('handoffs/ho-old.json', { id: 'ho-old', fromAgent: 'codex', toAgent: 'antigravity', mode: 'handoff', createdAt: new Date(now - 90_000).toISOString(), goal: 'pre-cutover handoff' });
+  put('handoffs/ho-new.json', { id: 'ho-new', fromAgent: 'codex', toAgent: 'antigravity', mode: 'handoff', createdAt: new Date(now - 10_000).toISOString(), goal: 'post-cutover direct handoff' });
+
+  const [revOnly] = (await wake.pass(dir, { 'dry-run': true, 'review-only': true }, { listPrs: async () => [] })).report;
+  assert.equal(revOnly.suppressedMail, 1, '--review-only suppressed count must honor directOnly and since');
+
+  const sent = [];
+  const [row] = (await wake.pass(dir, {}, {
+    send: async (_, text) => { sent.push(text); return { queued: true }; },
+    listPrs: async () => [],
+  })).report;
+  assert.equal(row.action, 'send');
+  assert.deepEqual(row.mail, ['ho-new'], 'architect mode must exclude broadcast mail (directOnly) and pre-cutover handoffs/mail (since)');
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], /ho-new/);
+  assert.doesNotMatch(sent[0], /bcast-1|mail-old|ho-old/);
+});

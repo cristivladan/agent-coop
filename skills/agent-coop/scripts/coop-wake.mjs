@@ -358,7 +358,11 @@ export const prKey = (prs) => hash(prs.map((p) => `${p.number}:${p.headRefOid}`)
 
 /** What to do about one target now: `send` with the reason, or why not. Pure, so every rule is tested. */
 export function decide({ target, board, prs, global, memory, now, options = DEFAULTS, busyAt = 0 }) {
-  const mail = pending(board, target.agents, now, options);
+  const mail = pending(board, target.agents, now, {
+    ...options,
+    directOnly: options.directOnly ?? target.directOnly,
+    since: Math.max(Number(options.since) || 0, Date.parse(target.since) || 0),
+  });
   const key = target.architect && prs?.length ? prKey(prs) : null;
   const untested = key !== null && global?.key !== key ? prs : [];
   if (!mail.length && !untested.length) return { action: 'none' };
@@ -552,11 +556,17 @@ function splitForDelivery(dir, board, target, now, options, openPrHeads, repo) {
   const acks = receiptTarget ? new Map(freshBoard.handoffs.filter(h => h.mode === 'ack').map(h => [h.id, h])) : null;
   const confirmedDispatch = receiptTarget ? (h) => {
     const id = ackFor(h);
-    const sentAt = items[id]?.at ?? Date.parse(h.createdAt);
-    if (items[id]?.state === 'confirmed') return sentAt;
+    const entry = items[id];
+    const minAt = Number.isFinite(entry?.at) ? entry.at : Date.parse(h.createdAt);
+    if (entry?.state === 'confirmed') {
+      return Number.isFinite(entry.at) ? entry.at : (Number.isFinite(entry.confirmedAt) ? entry.confirmedAt : Date.parse(h.createdAt));
+    }
     const reply = resolveLiveAck(dir, id, acks, freshBoard.handoffPaths);
+    const replyAt = reply ? Date.parse(reply.createdAt) : NaN;
     if (reply?.fromAgent === h.toAgent && reply.toAgent === h.fromAgent
-        && Date.parse(reply.createdAt) >= sentAt) return sentAt;
+        && Number.isFinite(replyAt) && replyAt >= minAt) {
+      return Number.isFinite(entry?.at) ? entry.at : replyAt;
+    }
   } : undefined;
   if (!sessionId) {
     const active = new Map(target.agents.map(a => [a, lastActive(freshBoard, [a])]));
@@ -1060,7 +1070,11 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
       if (architectConflict && target.architect) {
         row = { action: 'needs_human', why: 'multiple targets claim architect; human must decide', mail: [], prs: [] };
       } else if (flags['review-only']) {
-        const suppressed = pending(board, target.agents, now, options).length;
+        const suppressed = pending(board, target.agents, now, {
+          ...options,
+          directOnly: options.directOnly ?? target.directOnly,
+          since: Math.max(Number(options.since) || 0, Date.parse(target.since) || 0),
+        }).length;
         row = {
           action: board.reviewLimit ? 'limit' : 'review-only',
           ...(suppressed ? { suppressedMail: suppressed } : {}),

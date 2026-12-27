@@ -101,10 +101,19 @@ export function readJson(file, fallback) {
   }
 }
 
+const MISSING = Symbol('missing');
+
 /** Read target wake memory, replaying any uncompacted incremental WAL entries after a mid-batch crash. */
 export function readWakeMemory(path, fallback) {
   const hasFallback = arguments.length > 1;
-  let base = hasFallback ? readJson(path, null) : readJson(path);
+  const rawBase = hasFallback ? readJson(path, MISSING) : readJson(path);
+  const fileName = path.split(/[\\/]/).pop();
+  let base = rawBase === MISSING ? null : rawBase;
+  if (rawBase !== MISSING) {
+    if (!isPlainObject(base) || (base.items !== undefined && !isPlainObject(base.items))) {
+      throw new Error(fileName + ': invalid memory');
+    }
+  }
   let rawWal = '';
   try {
     rawWal = readFileSync(path + '.wal', 'utf8');
@@ -189,8 +198,12 @@ export function appendWakeJournal(path, record) {
 
 /** Atomically write and fsync target wake memory with an incremented `walGen` checkpoint, then remove the superseded WAL. */
 export function commitWakeMemory(path, memory, writeFn = null) {
+  const fileName = path.split(/[\\/]/).pop();
+  if (!isPlainObject(memory) || (memory.items !== undefined && !isPlainObject(memory.items))) {
+    throw new Error(fileName + ': invalid memory');
+  }
   const nextGen = nextWakeWalGen(memory);
-  const snapshot = isPlainObject(memory) ? { ...memory, walGen: nextGen } : memory;
+  const snapshot = { ...memory, walGen: nextGen };
   if (typeof writeFn === 'function') {
     writeFn(path, snapshot);
     const fd = openSync(path, 'r+');
@@ -199,7 +212,7 @@ export function commitWakeMemory(path, memory, writeFn = null) {
   } else {
     durableAtomicWriteJson(path, snapshot);
   }
-  if (isPlainObject(memory)) memory.walGen = nextGen;
+  memory.walGen = nextGen;
   const walPath = path + '.wal';
   try {
     retryFs(() => unlinkSync(walPath));
