@@ -215,10 +215,11 @@ async function openPrs(config) {
   return JSON.parse(stdout).filter((p) => !(config.skipPrs ?? []).includes(p.number));
 }
 
-// Identify items with concrete evidence of prior legacy delivery (log.jsonl entries,
-// exact memory.work hash match, or persisted limitFallbackAccepted from legacy send()).
-// Never suppress unread items solely because they predate memory.at.
-function legacyAcceptedIds(dir, target, memory, board, options, candidates) {
+// Identify items with concrete evidence of prior legacy delivery by full receipt identity
+// (unambiguous log.jsonl entries, exact memory.work hash match, or persisted limitFallbackAccepted).
+// Never suppress unread items solely because they predate memory.at or share a bare ID.
+function legacyAcceptedAcks(dir, target, sessionId, memory, board, options, candidates) {
+  const ackOf = (m) => 'wake-ack-' + hash([sessionId, m.kind, m.id, m.createdAt, m.from, m.to]);
   const accepted = new Set();
   const loggedAt = new Map();
   for (const e of lines(join(dir, 'wake', 'log.jsonl'))) {
@@ -231,25 +232,29 @@ function legacyAcceptedIds(dir, target, memory, board, options, candidates) {
     }
   }
   for (const m of candidates) {
-    if (m.limitFallbackAccepted) accepted.add(m.id);
-    const sentAt = loggedAt.get(m.id);
-    if (sentAt !== undefined && Date.parse(m.createdAt) <= sentAt) accepted.add(m.id);
+    if (m.limitFallbackAccepted) accepted.add(ackOf(m));
+  }
+  for (const [id, sentAt] of loggedAt) {
+    const matches = candidates.filter(m => m.id === id && Date.parse(m.createdAt) <= sentAt);
+    if (matches.length === 1) accepted.add(ackOf(matches[0]));
   }
   if (typeof memory?.work === 'string') {
     const legacyAt = Number.isFinite(memory.at) && memory.at > 0 ? memory.at : Infinity;
     const eligible = candidates.filter(m => Date.parse(m.createdAt) <= legacyAt);
+    const countById = new Map();
+    for (const m of eligible) countById.set(m.id, (countById.get(m.id) ?? 0) + 1);
     const matchesWork = (list) => list.length > 0 && hash([list.map(m => m.id), null]) === memory.work;
     if (Number.isFinite(legacyAt)) {
       const legacyPending = pending(board, target.agents, legacyAt, { ...options, directOnly: target.directOnly, since: Date.parse(target.since) || 0 })
         .filter(m => Date.parse(m.createdAt) <= legacyAt);
       if (matchesWork(legacyPending)) {
-        for (const m of legacyPending) accepted.add(m.id);
+        for (const m of legacyPending) accepted.add(ackOf(m));
       }
     }
     for (let i = 0; i < eligible.length; i++) {
       const slice = eligible.slice(i);
-      if (matchesWork(slice)) {
-        for (const m of slice) accepted.add(m.id);
+      if (matchesWork(slice) && slice.every(m => countById.get(m.id) === 1)) {
+        for (const m of slice) accepted.add(ackOf(m));
         break;
       }
     }
@@ -331,12 +336,12 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
     if (item.created < cutoff) { delete items[id]; dirty = true; }
   }
   const all = pending(board, target.agents, now, { ...options, receipts: true, directOnly: target.directOnly, since: Date.parse(target.since) || 0 });
-  const migratedAccepted = migrating ? legacyAcceptedIds(dir, target, legacySnapshot, board, options, all) : null;
+  const migratedAccepted = migrating ? legacyAcceptedAcks(dir, target, sessionId, legacySnapshot, board, options, all) : null;
   const due = [];
   for (const m of all) {
     const ack = 'wake-ack-' + hash([sessionId, m.kind, m.id, m.createdAt, m.from, m.to]);
     const entry = items[ack];
-    if (!entry && migratedAccepted?.has(m.id)) {
+    if (!entry && migratedAccepted?.has(ack)) {
       items[ack] = { id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt),
         at: legacyAt, state: 'confirmed', confirmedAt: legacyAt, migrated: true };
       dirty = true;

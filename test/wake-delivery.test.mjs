@@ -471,3 +471,50 @@ test('antigravity and codex routes with directOnly disabled resolve broadcast ma
     assert.equal(sent.length, startCount + 1);
   }
 });
+
+test('legacy migration keys acceptance by full identity so a delivered handoff never drops an unread mail sharing the same ID', async (t) => {
+  const { dir, configure, handoff, put, sent, step } = fixture(t);
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const legacyAt = now - 10_000;
+  const day = new Date(now).toISOString().slice(0, 10);
+  configure([{
+    name: 'ag-shared-id',
+    via: 'antigravity',
+    conversation: 'conv-shared-1',
+    agents: ['antigravity'],
+    directOnly: true,
+  }]);
+  mkdirSync(join(dir, 'wake'), { recursive: true });
+  // Handoff "shared-1" was delivered at legacyAt (proven by memory.work + wake/log.jsonl).
+  handoff('shared-1', { fromAgent: 'codex', toAgent: 'antigravity', createdAt: new Date(legacyAt - 2000).toISOString(), goal: 'delivered handoff' });
+  // Unread mail "shared-1" arrived AFTER legacyAt and shares the same bare ID.
+  put('mail.jsonl', JSON.stringify({
+    id: 'shared-1',
+    to: 'antigravity',
+    from: 'codex',
+    kind: 'question',
+    text: 'unread mail with colliding id',
+    at: legacyAt + 1000,
+  }) + '\n');
+  put('wake/log.jsonl', JSON.stringify({ ts: new Date(legacyAt).toISOString(), target: 'ag-shared-id', action: 'send', mail: ['shared-1'], prs: [] }) + '\n');
+  const legacyWork = createHash('sha256').update(JSON.stringify([['shared-1'], null])).digest('hex').slice(0, 16);
+  put('wake/ag-shared-id.json', { work: legacyWork, tries: 1, at: legacyAt, day, sent: 1 });
+
+  const sendAg = async (_, text) => { sent.push(text); return { queued: true }; };
+  const first = await step(sendAg);
+  assert.equal(first.action, 'queued');
+  assert.deepEqual(first.mail, ['shared-1']);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], /Unread mail for antigravity: shared-1/);
+  assert.doesNotMatch(sent[0], /Unread handoffs for antigravity/);
+  const migrated = JSON.parse(readFileSync(join(dir, 'wake/ag-shared-id.json'), 'utf8'));
+  assert.equal(Object.values(migrated.items).filter(i => i.state === 'confirmed' && i.migrated).length, 1);
+  assert.equal(Object.values(migrated.items).filter(i => i.state === 'queued').length, 1);
+});
