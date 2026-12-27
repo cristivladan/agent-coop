@@ -1,6 +1,6 @@
 // Local configuration, worker ownership and sanitized dashboard diagnostics.
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmdirSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmdirSync, statSync, truncateSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 const VALID_WAL_STATES = new Set(['sending', 'queued', 'resumed', 'resume_failed', 'failed', 'unknown', 'unconfirmed', 'stuck', 'confirmed', 'reviewed']);
@@ -114,6 +114,7 @@ export function readWakeMemory(path, fallback) {
   if (!rawWal) return base ?? fallback;
   const walName = path.split(/[\\/]/).pop() + '.wal';
   const baseGen = Number.isSafeInteger(base?.walGen) && base.walGen >= 0 ? base.walGen : 0;
+  let maxReplayedGen = 0;
   const lines = rawWal.split('\n');
   let applied = false;
   for (let idx = 0; idx < lines.length; idx++) {
@@ -130,6 +131,7 @@ export function readWakeMemory(path, fallback) {
     validateWalRecord(rec, walName);
     // Skip WAL entries already checkpointed in the compacted snapshot (e.g. crash between rename and WAL unlink).
     if (rec.gen !== undefined ? rec.gen <= baseGen : baseGen > 0) continue;
+    if (rec.gen !== undefined && rec.gen > maxReplayedGen) maxReplayedGen = rec.gen;
     if (!isPlainObject(base)) base = {};
     if (rec.day !== undefined) base.day = rec.day;
     if (rec.sent !== undefined) base.sent = rec.sent;
@@ -143,6 +145,7 @@ export function readWakeMemory(path, fallback) {
     delete base.at;
     applied = true;
   }
+  if (maxReplayedGen > baseGen && isPlainObject(base)) base.walGen = maxReplayedGen;
   return applied ? base : (base ?? fallback);
 }
 
@@ -157,15 +160,27 @@ export function appendWakeJournal(path, record) {
   validateWalRecord(record, walPath.split(/[\\/]/).pop());
   const dir = dirname(walPath);
   mkdirSync(dir, { recursive: true });
-  const created = !existsSync(walPath);
+  let existed = false;
+  let priorSize = 0;
+  try { priorSize = statSync(walPath).size; existed = true; }
+  catch (e) { if (e.code !== 'ENOENT') throw e; }
   const fd = openSync(walPath, 'a');
+  let synced = false;
   try {
     writeAllSync(fd, JSON.stringify(record) + '\n');
     fsyncSync(fd);
+    synced = true;
   } finally {
     closeSync(fd);
+    if (!synced) {
+      // Roll back uncommitted bytes if write or fsync failed before send() so restart cannot treat unsent work as sending.
+      try {
+        if (!existed && priorSize === 0) retryFs(() => unlinkSync(walPath));
+        else retryFs(() => truncateSync(walPath, priorSize));
+      } catch {}
+    }
   }
-  if (created) syncDirectory(dir);
+  if (!existed) syncDirectory(dir);
 }
 
 /** Atomically write and fsync target wake memory with an incremented `walGen` checkpoint, then remove the superseded WAL. */

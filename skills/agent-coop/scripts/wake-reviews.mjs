@@ -1,7 +1,7 @@
 // Independent, opt-in PR reviews. No board text selects a command, cwd or reviewer.
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -193,14 +193,21 @@ export function reviewKeys(dir) {
   return new Set(readReviewsStrict(join(dir, 'reviews.jsonl')).map(r => key(r.author, r.reviewer, r.commitSha)));
 }
 
-/** Read and strictly validate reviews.jsonl along with its exact snapshot byte offset. */
+/** Read and strictly validate reviews.jsonl along with its exact snapshot byte offset, inode, mtime, and tail anchor. */
 export function reviewKeysWithOffset(dir) {
   const filePath = join(dir, 'reviews.jsonl');
-  let buf;
-  try { buf = readFileSync(filePath); }
+  let fd;
+  try { fd = openSync(filePath, 'r'); }
   catch (e) {
-    if (e.code === 'ENOENT') return { reviewed: new Set(), offset: 0 };
+    if (e.code === 'ENOENT') return { reviewed: new Set(), offset: 0, ino: null, mtimeNs: null, anchor: Buffer.alloc(0) };
     throw e;
+  }
+  let st, buf;
+  try {
+    st = fstatSync(fd, { bigint: true });
+    buf = readFileSync(fd);
+  } finally {
+    closeSync(fd);
   }
   const reviewed = new Set();
   const rawLines = buf.toString('utf8').split(/\r?\n/);
@@ -210,7 +217,9 @@ export function reviewKeysWithOffset(dir) {
     const ev = validateReviewEvent(JSON.parse(trimmed), `entry #${i + 1}`);
     reviewed.add(key(ev.author, ev.reviewer, ev.commitSha));
   }
-  return { reviewed, offset: buf.length };
+  const offset = buf.length;
+  const anchor = Buffer.from(buf.subarray(Math.max(0, offset - 64), offset));
+  return { reviewed, offset, ino: st.ino, mtimeNs: st.mtimeNs, anchor };
 }
 
 /** Return the canonical review key if `record` satisfies `validateReviewEvent`, otherwise null. */

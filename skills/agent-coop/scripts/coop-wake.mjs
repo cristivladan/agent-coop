@@ -9,7 +9,7 @@
 //   coop-wake.mjs global-done --result pass|fail --prs 1036:<sha>,1037:<sha> --log <file> --agent <name>
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, watch } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, watch } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
@@ -75,46 +75,123 @@ function parseLogBuffer(buf) {
   return { records, consumed };
 }
 
-/** Read JSONL records together with the exact byte offset consumed so incremental tails never skip appends. */
-function readLinesWithOffset(filePath) {
-  let buf;
-  try { buf = readFileSync(filePath); }
-  catch { return { records: [], offset: 0 }; }
-  const { records, consumed } = parseLogBuffer(buf);
-  return { records, offset: consumed };
+const LOG_ANCHOR_BYTES = 64;
+
+function readAllFromFd(fd, sizeHint = 4096) {
+  const chunks = [];
+  let total = 0;
+  const chunkSize = Math.max(4096, Math.min(sizeHint || 4096, 65536));
+  while (true) {
+    const buf = Buffer.allocUnsafe(chunkSize);
+    const n = readSync(fd, buf, 0, chunkSize, null);
+    if (n <= 0) break;
+    chunks.push(n === chunkSize ? buf : buf.subarray(0, n));
+    total += n;
+  }
+  return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total);
 }
 
-/** Incremental byte-offset JSONL reader: reads 0 bytes when unchanged and O(delta) when appended. */
-function createLogTail(filePath, initialOffset = null) {
-  let offset = Number.isSafeInteger(initialOffset) && initialOffset >= 0 ? initialOffset : 0;
-  if (initialOffset === null || initialOffset === undefined) {
-    try { offset = statSync(filePath).size; } catch (e) { if (e.code !== 'ENOENT') throw e; }
+/** Read JSONL records together with snapshot file identity (offset, inode, mtime, trailing anchor) so rewrites are never missed. */
+function readLinesWithOffset(filePath) {
+  let fd;
+  try { fd = openSync(filePath, 'r'); }
+  catch { return { records: [], offset: 0, ino: null, mtimeNs: null, anchor: Buffer.alloc(0) }; }
+  let st, buf;
+  try {
+    st = fstatSync(fd, { bigint: true });
+    buf = readAllFromFd(fd, Number(st.size));
+  } finally {
+    closeSync(fd);
+  }
+  const { records, consumed } = parseLogBuffer(buf);
+  const anchor = Buffer.from(buf.subarray(Math.max(0, consumed - LOG_ANCHOR_BYTES), consumed));
+  return { records, offset: consumed, ino: st.ino, mtimeNs: st.mtimeNs, anchor };
+}
+
+/** Incremental byte-offset JSONL reader: reads 0 bytes when unchanged, O(delta) on pure append, and resets to 0 on atomic/in-place rewrite. */
+function createLogTail(filePath, initialState = null) {
+  let offset = 0;
+  let lastIno = null;
+  let lastMtimeNs = null;
+  let lastAnchor = Buffer.alloc(0);
+  if (initialState && typeof initialState === 'object') {
+    offset = Number.isSafeInteger(initialState.offset) && initialState.offset >= 0 ? initialState.offset : 0;
+    lastIno = initialState.ino ?? null;
+    lastMtimeNs = initialState.mtimeNs ?? null;
+    lastAnchor = Buffer.isBuffer(initialState.anchor) ? initialState.anchor : Buffer.alloc(0);
+  } else if (Number.isSafeInteger(initialState) && initialState >= 0) {
+    offset = initialState;
+  } else {
+    try {
+      const st = statSync(filePath, { bigint: true });
+      offset = Number(st.size);
+      lastIno = st.ino;
+      lastMtimeNs = st.mtimeNs;
+    } catch (e) { if (e.code !== 'ENOENT') throw e; }
   }
   return () => {
-    let size;
-    try { size = statSync(filePath).size; }
+    let st;
+    try { st = statSync(filePath, { bigint: true }); }
     catch (e) {
-      if (e.code === 'ENOENT') { offset = 0; return []; }
+      if (e.code === 'ENOENT') { offset = 0; lastIno = null; lastMtimeNs = null; lastAnchor = Buffer.alloc(0); return []; }
       throw e;
     }
-    if (size < offset) offset = 0;
-    if (size === offset) return [];
-    const len = size - offset;
-    const buf = Buffer.alloc(len);
-    const fd = openSync(filePath, 'r');
-    let bytesRead = 0;
+    const size = Number(st.size);
+    if (size === offset && lastIno !== null && st.ino === lastIno && st.mtimeNs === lastMtimeNs) return [];
+    let fd;
+    try { fd = openSync(filePath, 'r'); }
+    catch (e) {
+      if (e.code === 'ENOENT') { offset = 0; lastIno = null; lastMtimeNs = null; lastAnchor = Buffer.alloc(0); return []; }
+      throw e;
+    }
     try {
+      const fdSt = fstatSync(fd, { bigint: true });
+      const fdSize = Number(fdSt.size);
+      let rewritten = fdSize < offset
+        || (lastIno !== null && fdSt.ino !== lastIno)
+        || (fdSize === offset && lastMtimeNs !== null && fdSt.mtimeNs !== lastMtimeNs);
+      if (!rewritten && offset > 0 && lastAnchor.length > 0) {
+        const checkBuf = Buffer.alloc(lastAnchor.length);
+        let anchorRead = 0;
+        while (anchorRead < lastAnchor.length) {
+          const n = readSync(fd, checkBuf, anchorRead, lastAnchor.length - anchorRead, offset - lastAnchor.length + anchorRead);
+          if (n <= 0) break;
+          anchorRead += n;
+        }
+        if (anchorRead !== lastAnchor.length || !checkBuf.equals(lastAnchor)) rewritten = true;
+      }
+      if (rewritten) {
+        offset = 0;
+        lastAnchor = Buffer.alloc(0);
+      }
+      if (fdSize <= offset) {
+        lastIno = fdSt.ino;
+        lastMtimeNs = fdSt.mtimeNs;
+        return [];
+      }
+      const len = fdSize - offset;
+      const buf = Buffer.alloc(len);
+      let bytesRead = 0;
       while (bytesRead < len) {
         const n = readSync(fd, buf, bytesRead, len - bytesRead, offset + bytesRead);
         if (n <= 0) break;
         bytesRead += n;
       }
+      const valid = buf.subarray(0, bytesRead);
+      const { records, consumed } = parseLogBuffer(valid);
+      if (consumed > 0) {
+        const slice = valid.subarray(0, consumed);
+        lastAnchor = consumed >= LOG_ANCHOR_BYTES
+          ? Buffer.from(slice.subarray(consumed - LOG_ANCHOR_BYTES))
+          : Buffer.concat([lastAnchor, slice]).subarray(-LOG_ANCHOR_BYTES);
+        offset += consumed;
+      }
+      lastIno = fdSt.ino;
+      lastMtimeNs = fdSt.mtimeNs;
+      return records;
     } finally {
       closeSync(fd);
     }
-    const { records, consumed } = parseLogBuffer(buf.subarray(0, bytesRead));
-    offset += consumed;
-    return records;
   };
 }
 
@@ -133,6 +210,22 @@ function readHandoffsWithPaths(dir) {
   return { handoffs, handoffPaths };
 }
 
+function isHandoffSnapshotStale(h, handoffPaths) {
+  const hPath = h ? handoffPaths?.get(h) : null;
+  if (!hPath) return false;
+  const current = json(hPath, null);
+  if (!current || typeof current !== 'object' || Array.isArray(current)) return true;
+  return current.id !== h.id
+    || current.fromAgent !== h.fromAgent
+    || current.toAgent !== h.toAgent
+    || current.createdAt !== h.createdAt
+    || current.mode !== h.mode
+    || current.commitSha !== h.commitSha
+    || current.goal !== h.goal
+    || current.notes !== h.notes
+    || current.prNumber !== h.prNumber;
+}
+
 export function readBoard(dir) {
   const { handoffs, handoffPaths } = readHandoffsWithPaths(join(dir, 'handoffs'));
   const events = readLinesWithOffset(join(dir, 'events.jsonl'));
@@ -143,7 +236,10 @@ export function readBoard(dir) {
     locks: files(join(dir, 'locks')),
     events: events.records,
     mail: mail.records,
-    logOffsets: { events: events.offset, mail: mail.offset },
+    logOffsets: {
+      events: { offset: events.offset, ino: events.ino, mtimeNs: events.mtimeNs, anchor: events.anchor },
+      mail: { offset: mail.offset, ino: mail.ino, mtimeNs: mail.mtimeNs, anchor: mail.anchor },
+    },
   };
 }
 
@@ -151,8 +247,8 @@ export function readBoard(dir) {
 // and manual wait must still reach their recipients.
 function wakeSnapshot(dir, board = readBoard(dir)) {
   try {
-    const { reviewed, offset } = reviewKeysWithOffset(dir);
-    return { ...board, reviewed, reviewError: undefined, logOffsets: { ...board.logOffsets, reviews: offset } };
+    const { reviewed, offset, ino, mtimeNs, anchor } = reviewKeysWithOffset(dir);
+    return { ...board, reviewed, reviewError: undefined, logOffsets: { ...board.logOffsets, reviews: { offset, ino, mtimeNs, anchor } } };
   } catch {
     return { ...board, reviewed: new Set(), reviewError: 'Review log unavailable', logOffsets: { ...board.logOffsets, reviews: null } };
   }
@@ -387,25 +483,35 @@ function savedSuperseded(dir, target) {
 function splitForDelivery(dir, board, target, now, options, openPrHeads, repo) {
   const sessionId = receiptSessionId(target);
   const persistedSuperseded = target.reviewPool ? savedSuperseded(dir, target) : undefined;
+  // Revalidate handoffs addressed to this route against disk before review-pool scheduling or delivery,
+  // filtering out files deleted or replaced at the same path since the shared initial board snapshot.
+  const liveHandoffs = board.handoffPaths
+    ? board.handoffs.filter(h => h.mode === 'ack' || !target.agents.includes(h.toAgent) || !isHandoffSnapshotStale(h, board.handoffPaths))
+    : board.handoffs;
+  const freshBoard = liveHandoffs === board.handoffs ? board : { ...board, handoffs: liveHandoffs };
   if (!sessionId) {
-    const active = new Map(target.agents.map(a => [a, lastActive(board, [a])]));
+    const active = new Map(target.agents.map(a => [a, lastActive(freshBoard, [a])]));
     const consumed = h => {
-      if (board.awaitingReceipt?.has(h)) return false;
+      if (freshBoard.awaitingReceipt?.has(h)) return false;
       const created = Date.parse(h.createdAt);
       return (!target.reviewPool || created <= Date.parse(target.reviewPool.since)) && created <= active.get(h.toAgent);
     };
-    return splitReviews(board, target, now, options, { consumed, openPrHeads, persistedSuperseded, repo });
+    return splitReviews(freshBoard, target, now, options, { consumed, openPrHeads, persistedSuperseded, repo });
   }
   const items = readWakeMemory(join(dir, 'wake', target.name + '.json'), {}).items ?? {};
-  const acks = new Map(board.handoffs.filter(h => h.mode === 'ack').map(h => [h.id, h]));
+  const acks = new Map(freshBoard.handoffs.filter(h => h.mode === 'ack').map(h => [h.id, h]));
   const confirmedDispatch = h => {
     const id = receiptAckId(target, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent);
-    const reply = acks.get(id);
+    let reply = acks.get(id);
+    if (!reply) {
+      const diskReply = json(join(dir, 'handoffs', id + '.json'), null);
+      if (diskReply?.mode === 'ack' && diskReply.id === id) reply = diskReply;
+    }
     const sentAt = items[id]?.at ?? Date.parse(h.createdAt);
     if (items[id]?.state === 'confirmed' || (reply?.fromAgent === h.toAgent && reply.toAgent === h.fromAgent
         && Date.parse(reply.createdAt) >= sentAt)) return sentAt;
   };
-  return splitReviews(board, target, now, options, { confirmedDispatch, openPrHeads, persistedSuperseded, repo });
+  return splitReviews(freshBoard, target, now, options, { confirmedDispatch, openPrHeads, persistedSuperseded, repo });
 }
 
 function buildReceiptNotice(target, dir, cli, batch, { compact = false } = {}) {
@@ -456,9 +562,10 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
   const day = new Date(now).toISOString().slice(0, 10);
   const hadWal = hasWakeJournal(path);
   const memory = readWakeMemory(path, {});
-  const migrating = isLegacyDeliveryMemory(memory);
+  const hasLegacyFields = isLegacyDeliveryMemory(memory)
+    || typeof memory.work === 'string' || Number.isFinite(memory.tries) || Number.isFinite(memory.at);
   let dirty = hadWal;
-  if (migrating) {
+  if (hasLegacyFields) {
     if (memory.pendingLimitAccepted?.length && Number.isFinite(memory.at) && memory.at > 0) {
       memory.pendingLimitAcceptedAt ??= memory.at;
     }
@@ -581,11 +688,9 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
     if (h.mode === 'ack') continue;
     handoffByAck.set(receiptAckId(target, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent), h);
   }
-  const isDeletedHandoff = (m) => {
+  const isStaleHandoff = (m) => {
     if (m.kind !== 'handoff') return false;
-    const h = handoffByAck.get(m.ack);
-    const hPath = h ? board.handoffPaths?.get(h) : null;
-    return Boolean(hPath && !existsSync(hPath));
+    return isHandoffSnapshotStale(handoffByAck.get(m.ack), board.handoffPaths);
   };
   const refreshLogs = () => {
     const newEvents = readNewEvents();
@@ -621,7 +726,7 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
         if (Number.isFinite(at) && at >= minAt) return true;
       }
       if (isReviewedNow(m)) return true;
-      if (isDeletedHandoff(m)) return true;
+      if (isStaleHandoff(m)) return true;
       return false;
     };
     while (dryOffset < due.length) {
@@ -664,7 +769,7 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
         }
         return false;
       }
-      if (isDeletedHandoff(m)) return false;
+      if (isStaleHandoff(m)) return false;
     }
     return true;
   };
@@ -882,6 +987,18 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
               && r.ids?.some(id => (result.mail ?? []).some(m => m.id === id)))
             .map(r => r.limitFallbackId);
           let sentOk = false;
+          const preserveReceiptHistory = (mem) => {
+            if (memory?.items && typeof memory.items === 'object' && !Array.isArray(memory.items)) mem.items = memory.items;
+            if (memory?.lastReceipt) mem.lastReceipt = memory.lastReceipt;
+            if (memory?.lastReceipts) mem.lastReceipts = memory.lastReceipts;
+            if (Number.isSafeInteger(memory?.walGen) && memory.walGen > 0) mem.walGen = memory.walGen;
+            return mem;
+          };
+          const saveNonReceiptMemory = (mem) => {
+            preserveReceiptHistory(mem);
+            if (mem.items || hasWakeJournal(path)) commitWakeMemory(path, mem);
+            else write(path, mem);
+          };
           try {
             const outcome = await send(target, message(target, result), config);
             // Persist pendingLimitAccepted (including any previously unflushed markers) in the very first memory write
@@ -889,7 +1006,7 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
             sentOk = true;
             const carry = [...new Set([...(memory?.pendingLimitAccepted ?? []), ...(result.memory.pendingLimitAccepted ?? []), ...accepted])];
             if (carry.length) result.memory.pendingLimitAccepted = carry;
-            write(path, result.memory);
+            saveNonReceiptMemory(result.memory);
             if (outcome?.resume === 'failed') action = 'resume_failed';
           } catch { action = 'failed'; }
           if (sentOk && accepted.length) {
@@ -899,7 +1016,7 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
               const remaining = (result.memory.pendingLimitAccepted ?? []).filter(id => !acceptedSet.has(id));
               if (remaining.length) result.memory.pendingLimitAccepted = remaining;
               else delete result.memory.pendingLimitAccepted;
-              write(path, result.memory);
+              saveNonReceiptMemory(result.memory);
             } catch {
               board.reviewError ??= 'Review state update failed for ' + target.name;
             }

@@ -2411,3 +2411,460 @@ test('regression: surviving WAL after snapshot rename cannot overwrite newer con
   assert.equal(withNewerWal.items[ack3]?.state, 'sending', 'newer WAL generation (> walGen) must still replay');
   assert.equal(withNewerWal.items[ack1]?.state, 'confirmed');
 });
+
+test('regression: same-path handoff replacement between batches or routes prevents delivering stale snapshot', async (t) => {
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  // Sub-case A: between batches, replacing a handoff at the exact same path (new review SHA or reassigned recipient)
+  // must skip the stale snapshot in batch 2 while still delivering unchanged handoffs.
+  {
+    const { dir, put, step } = fixture(t);
+    const now = Date.now();
+    const route = { name: 'ag-samepath-batch', via: 'antigravity', conversation: 'conv-samepath-batch', agents: ['antigravity'], directOnly: true };
+    put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+    const baseAt = now - 180_000;
+    for (let i = 0; i < 120; i++) {
+      put(`handoffs/sp1-${i}.json`, {
+        id: `sp1-${i}`,
+        fromAgent: 'codex',
+        toAgent: 'antigravity',
+        mode: 'handoff',
+        createdAt: new Date(baseAt + i * 100).toISOString(),
+        goal: `batch 1 filler ${i}`,
+      });
+    }
+    const shaOld = 'a'.repeat(40);
+    const shaNew = 'b'.repeat(40);
+    const revCreated = new Date(baseAt + 70_000).toISOString();
+    const taskCreated = new Date(baseAt + 71_000).toISOString();
+    const keepCreated = new Date(baseAt + 72_000).toISOString();
+    put('handoffs/rev-samepath.json', {
+      id: 'rev-samepath',
+      fromAgent: 'codex',
+      toAgent: 'antigravity',
+      mode: 'review',
+      commitSha: shaOld,
+      createdAt: revCreated,
+      goal: `Review PR #18 at ${shaOld}`,
+    });
+    put('handoffs/task-reassigned.json', {
+      id: 'task-reassigned',
+      fromAgent: 'codex',
+      toAgent: 'antigravity',
+      mode: 'handoff',
+      createdAt: taskCreated,
+      goal: 'Original assignment to antigravity',
+    });
+    put('handoffs/keep-unchanged.json', {
+      id: 'keep-unchanged',
+      fromAgent: 'codex',
+      toAgent: 'antigravity',
+      mode: 'handoff',
+      createdAt: keepCreated,
+      goal: 'Unchanged batch 2 handoff',
+    });
+
+    const notices = [];
+    const row = await step(async (_, text) => {
+      notices.push(text);
+      if (notices.length === 1) {
+        // Replace both handoffs IN PLACE at their exact original file paths during batch 1 send.
+        put('handoffs/rev-samepath.json', {
+          id: 'rev-samepath',
+          fromAgent: 'codex',
+          toAgent: 'antigravity',
+          mode: 'review',
+          commitSha: shaNew,
+          createdAt: new Date(baseAt + 80_000).toISOString(),
+          goal: `Review PR #18 at ${shaNew}`,
+        });
+        put('handoffs/task-reassigned.json', {
+          id: 'task-reassigned',
+          fromAgent: 'codex',
+          toAgent: 'grok',
+          mode: 'handoff',
+          createdAt: taskCreated,
+          goal: 'Reassigned to grok',
+        });
+      }
+      return { queued: true };
+    });
+
+    assert.ok(notices.length >= 2, 'batch 2 must still send unchanged handoffs');
+    assert.equal(row.mail.includes('keep-unchanged'), true, 'unchanged handoff must still be delivered');
+    assert.equal(row.mail.includes('rev-samepath'), false, 'stale review handoff replaced at same path must NOT be delivered');
+    assert.equal(row.mail.includes('task-reassigned'), false, 'handoff reassigned at same path must NOT be delivered');
+    assert.equal(notices.some(n => n.includes(shaOld)), false, 'obsolete review SHA must never appear in sent notices');
+    assert.equal(notices.some(n => n.includes('Original assignment to antigravity')), false, 'stale reassigned handoff body must not be sent');
+
+    // Next pass reads fresh disk state: dispatches the new rev-samepath (shaNew) and skips task-reassigned (now for grok).
+    const nextNotices = [];
+    const nextRow = await step(async (_, text) => { nextNotices.push(text); return { queued: true }; });
+    assert.deepEqual(nextRow.mail, ['rev-samepath'], 'next pass must deliver only the freshly replaced handoff for antigravity');
+    assert.equal(nextNotices.length, 1);
+    assert.equal(nextNotices[0].includes(shaNew), true, 'next pass must deliver the updated review SHA');
+    assert.equal(nextNotices[0].includes(shaOld), false);
+  }
+
+  // Sub-case B: multi-route pass skips handoff replaced at the same path before a later route starts batch 1.
+  {
+    const { dir, put } = fixture(t);
+    const now = Date.now();
+    put('wake.json', JSON.stringify({
+      targets: [
+        { name: 'ag-rep-a', via: 'antigravity', conversation: 'conv-rep-a', agents: ['ag-ra'], directOnly: true },
+        { name: 'ag-rep-b', via: 'antigravity', conversation: 'conv-rep-b', agents: ['ag-rb'], directOnly: true },
+      ],
+      options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 },
+    }));
+    const tCreated = new Date(now - 60_000).toISOString();
+    put('handoffs/ra-work.json', { id: 'ra-work', fromAgent: 'codex', toAgent: 'ag-ra', mode: 'handoff', createdAt: tCreated, goal: 'route a work' });
+    put('handoffs/rb-work.json', { id: 'rb-work', fromAgent: 'codex', toAgent: 'ag-rb', mode: 'handoff', createdAt: tCreated, goal: 'route b original work' });
+
+    const sentByRoute = new Map();
+    const { report } = await wake.pass(dir, {}, {
+      send: async (route, text) => {
+        const list = sentByRoute.get(route.name) ?? [];
+        list.push(text);
+        sentByRoute.set(route.name, list);
+        if (route.name === 'ag-rep-a') {
+          // Overwrite rb-work.json IN PLACE with reassigned recipient before ag-rep-b begins batch 1.
+          put('handoffs/rb-work.json', { id: 'rb-work', fromAgent: 'codex', toAgent: 'codex-peer', mode: 'handoff', createdAt: tCreated, goal: 'reassigned away from ag-rb' });
+        }
+        return { queued: true };
+      },
+    });
+    const rowB = report.find(r => r.target === 'ag-rep-b');
+    assert.equal((sentByRoute.get('ag-rep-b') ?? []).length, 0, 'route B must not send a handoff replaced at the same path after snapshot');
+    assert.equal(rowB?.action, 'none');
+  }
+});
+
+test('regression: missing base snapshot with WAL gen > 1 preserves highest replayed generation across interrupted compaction', async (t) => {
+  const { dir, put, step } = fixture(t);
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const day = new Date(now).toISOString().slice(0, 10);
+  const route = { name: 'ag-wal-missing-base', via: 'antigravity', conversation: 'conv-wal-missing-base', agents: ['antigravity'], directOnly: true };
+  put('wake.json', JSON.stringify({ targets: [route], options: { ...options, maxPerDay: 10 } }));
+
+  const ts1 = now - 6000;
+  const ts2 = now - 3000;
+  put('mail.jsonl', [
+    JSON.stringify({ id: 'mb-1', to: 'antigravity', from: 'codex', kind: 'question', text: 'item 1', at: ts1 }),
+    JSON.stringify({ id: 'mb-2', to: 'antigravity', from: 'codex', kind: 'question', text: 'item 2', at: ts2 }),
+  ].join('\n') + '\n');
+
+  const ack1 = 'wake-ack-' + createHash('sha256')
+    .update(JSON.stringify([['antigravity', 'conv-wal-missing-base'], 'mail', 'mb-1', new Date(ts1).toISOString(), 'codex', 'antigravity']))
+    .digest('hex').slice(0, 16);
+  const ack2 = 'wake-ack-' + createHash('sha256')
+    .update(JSON.stringify([['antigravity', 'conv-wal-missing-base'], 'mail', 'mb-2', new Date(ts2).toISOString(), 'codex', 'antigravity']))
+    .digest('hex').slice(0, 16);
+
+  const memPath = join(dir, 'wake/ag-wal-missing-base.json');
+  const walPath = memPath + '.wal';
+  mkdirSync(join(dir, 'wake'), { recursive: true });
+
+  // Base snapshot is MISSING; only a later-generation WAL (gen: 5) survives on disk.
+  assert.equal(existsSync(memPath), false);
+  appendWakeJournal(memPath, {
+    gen: 5,
+    day,
+    sent: 2,
+    items: {
+      [ack1]: { id: 'mb-1', from: 'codex', to: 'antigravity', created: ts1, at: now - 4000, tries: 1, state: 'sending', session: 'antigravity:conv-wal-missing-base' },
+      [ack2]: { id: 'mb-2', from: 'codex', to: 'antigravity', created: ts2, at: now - 4000, tries: 1, state: 'queued', queued: true, session: 'antigravity:conv-wal-missing-base' },
+    },
+  });
+
+  // Recovery from missing base must record the highest replayed generation (5) on the recovered memory.
+  const recovered = readWakeMemory(memPath, null);
+  assert.equal(recovered.walGen, 5, 'readWakeMemory must track highest replayed WAL generation when base snapshot is missing');
+  assert.equal(recovered.items[ack1]?.state, 'sending');
+  assert.equal(recovered.items[ack2]?.state, 'queued');
+
+  // Advance recovered states to confirmed / reviewed and simulate a crash strictly between snapshot rename and WAL unlink.
+  recovered.items[ack1] = { ...recovered.items[ack1], state: 'confirmed', confirmedAt: now - 1000 };
+  recovered.items[ack2] = { ...recovered.items[ack2], state: 'reviewed' };
+  const origUnlink = fs.unlinkSync;
+  fs.unlinkSync = (file) => {
+    if (file === walPath) {
+      const err = new Error('simulated crash between snapshot rename and WAL unlink');
+      err.code = 'EIO';
+      throw err;
+    }
+    return origUnlink(file);
+  };
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => commitWakeMemory(memPath, recovered), /simulated crash between snapshot rename and WAL unlink/);
+  } finally {
+    fs.unlinkSync = origUnlink;
+    syncBuiltinESMExports();
+  }
+
+  assert.equal(existsSync(walPath), true, 'gen-5 WAL survives after interrupted compaction');
+  const snapshotOnDisk = JSON.parse(readFileSync(memPath, 'utf8'));
+  assert.ok(snapshotOnDisk.walGen > 5, `compacted snapshot walGen (${snapshotOnDisk.walGen}) must exceed replayed WAL gen 5`);
+
+  // Re-reading after interrupted compaction must NOT let the stale gen-5 WAL overwrite confirmed/reviewed states.
+  const afterCrash = readWakeMemory(memPath, null);
+  assert.equal(afterCrash.items[ack1]?.state, 'confirmed', 'stale gen-5 WAL must not overwrite confirmed state');
+  assert.equal(afterCrash.items[ack2]?.state, 'reviewed', 'stale gen-5 WAL must not overwrite reviewed state');
+
+  // End-to-end wake.pass must clean up the stale gen-5 WAL with zero replays and preserve confirmed/reviewed states.
+  let sends = 0;
+  const row = await step(async () => { sends++; return { queued: true }; });
+  assert.equal(sends, 0);
+  assert.equal(row.action, 'none');
+  assert.equal(existsSync(walPath), false, 'stale gen-5 WAL must be unlinked on subsequent pass');
+  const finalMem = JSON.parse(readFileSync(memPath, 'utf8'));
+  assert.equal(finalMem.items[ack1]?.state, 'confirmed');
+  assert.equal(finalMem.items[ack2]?.state, 'reviewed');
+  assert.ok(finalMem.walGen > 5);
+});
+
+test('regression: failed first-intent WAL fsync rolls back uncommitted WAL so unsent item is not stuck unknown and quota is preserved', async (t) => {
+  const { dir, put, step } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const route = { name: 'ag-fsync-eio', via: 'antigravity', conversation: 'conv-fsync-eio', agents: ['antigravity'], directOnly: true };
+  put('wake.json', JSON.stringify({ targets: [route], options: { ...options, maxPerDay: 5 } }));
+  put('mail.jsonl', JSON.stringify({ id: 'fsync-rollback-1', to: 'antigravity', from: 'codex', kind: 'question', text: 'must survive fsync EIO', at: now - 3000 }) + '\n');
+
+  const memPath = join(dir, 'wake/ag-fsync-eio.json');
+  const walPath = memPath + '.wal';
+  const origOpen = fs.openSync;
+  const origFsync = fs.fsyncSync;
+  const origClose = fs.closeSync;
+  const walFds = new Set();
+  fs.openSync = (file, flags, mode) => {
+    const fd = origOpen(file, flags, mode);
+    if (file === walPath) walFds.add(fd);
+    return fd;
+  };
+  fs.fsyncSync = (fd) => {
+    if (walFds.has(fd)) {
+      const err = new Error('simulated first-intent WAL fsync EIO');
+      err.code = 'EIO';
+      throw err;
+    }
+    return origFsync(fd);
+  };
+  fs.closeSync = (fd) => {
+    walFds.delete(fd);
+    return origClose(fd);
+  };
+  syncBuiltinESMExports();
+  let firstSends = 0;
+  try {
+    await assert.rejects(
+      () => step(async () => { firstSends++; return { queued: true }; }),
+      /simulated first-intent WAL fsync EIO/,
+    );
+  } finally {
+    fs.openSync = origOpen;
+    fs.fsyncSync = origFsync;
+    fs.closeSync = origClose;
+    syncBuiltinESMExports();
+  }
+
+  assert.equal(firstSends, 0, 'send() must never run when WAL intent fsync fails');
+  assert.equal(existsSync(walPath), false, 'uncommitted first-intent WAL must be rolled back on fsync failure');
+
+  // Restart with healthy disk: item must be delivered cleanly and quota must be 1 (not 2).
+  let secondSends = 0;
+  const recovered = await step(async () => { secondSends++; return { queued: true }; });
+  assert.equal(secondSends, 1, 'unsent item must be delivered after WAL fsync failure recovery');
+  assert.equal(recovered.action, 'queued');
+  assert.deepEqual(recovered.mail, ['fsync-rollback-1']);
+  const finalMem = JSON.parse(readFileSync(memPath, 'utf8'));
+  assert.equal(finalMem.sent, 1, 'failed first-intent WAL fsync must not charge daily quota');
+});
+
+test('regression: incremental log tail detects timestamp-sorted atomic sync rewrites and suppresses already-reviewed work', async (t) => {
+  const { dir, put, step } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const route = { name: 'ag-sync-rewrite', via: 'antigravity', conversation: 'conv-sync-rewrite', agents: ['antigravity'], directOnly: true };
+  put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+
+  const baseAt = now - 180_000;
+  for (let i = 0; i < 120; i++) {
+    put(`handoffs/sr-${i}.json`, {
+      id: `sr-${i}`,
+      fromAgent: 'codex',
+      toAgent: 'antigravity',
+      mode: 'handoff',
+      createdAt: new Date(baseAt + i * 100).toISOString(),
+      goal: `batch 1 item ${i}`,
+    });
+  }
+  const existingSha = 'c'.repeat(40);
+  const syncedEarlierSha = 'd'.repeat(40);
+  put('handoffs/rev-synced-earlier.json', {
+    id: 'rev-synced-earlier',
+    fromAgent: 'codex',
+    toAgent: 'antigravity',
+    mode: 'review',
+    commitSha: syncedEarlierSha,
+    createdAt: new Date(baseAt + 70_000).toISOString(),
+    goal: 'reviewed remotely with earlier timestamp',
+  });
+  put('handoffs/sr-still-pending.json', {
+    id: 'sr-still-pending',
+    fromAgent: 'codex',
+    toAgent: 'antigravity',
+    mode: 'handoff',
+    createdAt: new Date(baseAt + 71_000).toISOString(),
+    goal: 'still pending',
+  });
+
+  // Seed reviews.jsonl with a LATER-timestamped existing verdict so a timestamp-sorted sync rewrite inserts BEFORE it.
+  const existingVerdict = JSON.stringify({
+    schemaVersion: 1, reviewId: 'r-later', ts: new Date(now - 5_000).toISOString(),
+    author: 'codex', reviewer: 'grok', commitSha: existingSha, verdict: 'approve', summary: 'later verdict',
+  });
+  const earlierSyncedVerdict = JSON.stringify({
+    schemaVersion: 1, reviewId: 'r-earlier', ts: new Date(now - 60_000).toISOString(),
+    author: 'codex', reviewer: 'antigravity', commitSha: syncedEarlierSha, verdict: 'approve', summary: 'synced earlier verdict',
+  });
+  const reviewsPath = join(dir, 'reviews.jsonl');
+  writeFileSync(reviewsPath, existingVerdict + '\n');
+
+  const notices = [];
+  const row = await step(async (_, text) => {
+    notices.push(text);
+    if (notices.length === 1) {
+      // Simulate coop-sync atomic timestamp-sorted rewrite: earlierSyncedVerdict is inserted BEFORE existingVerdict.
+      const tmp = reviewsPath + '.tmp.sync';
+      writeFileSync(tmp, earlierSyncedVerdict + '\n' + existingVerdict + '\n');
+      fs.renameSync(tmp, reviewsPath);
+    }
+    return { queued: true };
+  });
+
+  assert.ok(notices.length >= 2, 'batch 2 must still deliver sr-still-pending');
+  assert.ok(row.mail.includes('sr-still-pending'));
+  assert.equal(row.mail.includes('rev-synced-earlier'), false, 'timestamp-sorted sync rewrite must be detected and suppress already-reviewed handoff');
+  assert.equal(notices.some(n => n.includes('rev-synced-earlier')), false);
+});
+
+test('regression: review-pool scheduling skips handoffs deleted or acknowledged after shared board snapshot', async (t) => {
+  const { dir, put } = fixture(t);
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const shaDel = 'e'.repeat(40);
+  const shaAck = 'f'.repeat(40);
+  put('wake.json', JSON.stringify({
+    targets: [
+      { name: 'ag-pool-first', via: 'antigravity', conversation: 'conv-pool-first', agents: ['ag-pf'], directOnly: true },
+      {
+        name: 'ag-pool-second',
+        via: 'antigravity',
+        conversation: 'conv-pool-second',
+        agents: ['antigravity'],
+        directOnly: true,
+        reviewPool: { reviewer: 'antigravity', maxParallel: 2, base: 'origin/main', maxPerDay: 5 },
+      },
+    ],
+    options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 },
+  }));
+  const tCreated = new Date(now - 30_000).toISOString();
+  put('handoffs/pf-1.json', { id: 'pf-1', fromAgent: 'codex', toAgent: 'ag-pf', mode: 'handoff', createdAt: tCreated, goal: 'first route' });
+  put('handoffs/pool-deleted-rev.json', { id: 'pool-deleted-rev', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: shaDel, createdAt: tCreated, goal: 'deleted before pool schedules' });
+  put('handoffs/pool-acked-rev.json', { id: 'pool-acked-rev', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: shaAck, createdAt: tCreated, goal: 'acked before pool schedules' });
+
+  const ackPool = 'wake-ack-' + createHash('sha256')
+    .update(JSON.stringify([['antigravity', 'conv-pool-second'], 'handoff', 'pool-acked-rev', tCreated, 'codex', 'antigravity']))
+    .digest('hex').slice(0, 16);
+
+  const launchedShas = [];
+  const { report } = await wake.pass(dir, {}, {
+    send: async (route) => {
+      if (route.name === 'ag-pool-first') {
+        // Delete one review handoff and acknowledge the other AFTER shared readBoard() snapshot and BEFORE ag-pool-second schedules.
+        rmSync(join(dir, 'handoffs/pool-deleted-rev.json'), { force: true });
+        put(`handoffs/${ackPool}.json`, { id: ackPool, fromAgent: 'antigravity', toAgent: 'codex', mode: 'ack', createdAt: new Date(now + 1000).toISOString(), goal: 'Received pool-acked-rev' });
+      }
+      return { queued: true };
+    },
+    session: async (_t, _cfg, _prompt, job) => {
+      launchedShas.push(job?.sha ?? 'unknown');
+      return JSON.stringify({ sha: job?.sha ?? shaDel, verdict: 'approve', summary: 'should not launch' });
+    },
+  });
+
+  const poolRow = report.find(r => r.target === 'ag-pool-second');
+  assert.equal(launchedShas.length, 0, 'review pool must not launch jobs for deleted or newly acknowledged requests');
+  assert.equal((poolRow?.reviews ?? []).length, 0, 'deleted and late-acknowledged requests must be filtered before review-pool scheduling');
+});
+
+test('regression: temporary architect-mode send preserves receipt history so returning to receipt route does not replay', async (t) => {
+  const { dir, put } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const baseRoute = { name: 'ag-arch-toggle', via: 'antigravity', conversation: 'conv-arch-toggle', agents: ['antigravity'], directOnly: true };
+  put('wake.json', JSON.stringify({ targets: [baseRoute], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+  put('mail.jsonl', JSON.stringify({ id: 'keep-receipt-1', to: 'antigravity', from: 'codex', kind: 'question', text: 'already delivered once', at: now - 30_000 }) + '\n');
+
+  // Pass 1: normal receipt route delivers keep-receipt-1 once.
+  const sent1 = [];
+  const [r1] = (await wake.pass(dir, {}, { send: async (_, text) => { sent1.push(text); return { queued: true }; } })).report;
+  assert.equal(r1.action, 'queued');
+  assert.deepEqual(r1.mail, ['keep-receipt-1']);
+  assert.equal(sent1.length, 1);
+
+  // Pass 2: temporarily toggle architect: true on same route name and trigger an architect send (untested PR).
+  put('wake.json', JSON.stringify({ targets: [{ ...baseRoute, architect: true }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+  const sent2 = [];
+  const [r2] = (await wake.pass(dir, {}, {
+    send: async (_, text) => { sent2.push(text); return { queued: true }; },
+    listPrs: async () => [{ number: 99, headRefOid: '9'.repeat(40), title: 'Needs global test', isDraft: false }],
+  })).report;
+  assert.equal(r2.action, 'send');
+  assert.equal(sent2.length, 1);
+
+  // Pass 3: switch back to the original receipt route (architect: false) -> keep-receipt-1 must NOT replay!
+  put('wake.json', JSON.stringify({ targets: [baseRoute], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+  const sent3 = [];
+  const [r3] = (await wake.pass(dir, {}, { send: async (_, text) => { sent3.push(text); return { queued: true }; } })).report;
+  assert.equal(sent3.length, 0, 'returning from architect mode must preserve receipt history and never replay keep-receipt-1');
+  assert.equal(r3.action, 'queued');
+  const mem = JSON.parse(readFileSync(join(dir, 'wake/ag-arch-toggle.json'), 'utf8'));
+  assert.equal(mem.work, undefined, 'temporary architect work fields must be cleaned when returning to receipt mode');
+  assert.equal(Object.values(mem.items).some(i => i.id === 'keep-receipt-1' && i.state === 'queued'), true);
+});
