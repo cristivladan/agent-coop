@@ -47,35 +47,41 @@ const lines = (path) => { try { return readFileSync(path, 'utf8').split('\n').fi
 const files = (dir) => { try { return readdirSync(dir).filter((f) => /\.(json|lock)$/.test(f)).map((f) => json(join(dir, f), null)).filter(Boolean); } catch { return []; } };
 const hash = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 16);
 
-/** Read JSONL records together with the exact byte offset consumed so incremental tails never skip appends. */
-function readLinesWithOffset(filePath) {
-  let buf;
-  try { buf = readFileSync(filePath); }
-  catch { return { records: [], offset: 0 }; }
+/** Parse newline-terminated JSONL lines plus any complete unterminated final JSON record, returning exact bytes consumed. */
+function parseLogBuffer(buf) {
   const records = [];
   const lastNl = buf.lastIndexOf(0x0a);
-  let offset = 0;
+  let consumed = 0;
   if (lastNl !== -1) {
-    offset = lastNl + 1;
+    consumed = lastNl + 1;
     for (const raw of buf.subarray(0, lastNl).toString('utf8').split('\n')) {
       const trimmed = raw.trim();
       if (!trimmed) continue;
       try { records.push(JSON.parse(trimmed)); } catch {}
     }
   }
-  const tail = buf.subarray(offset);
+  const tail = buf.subarray(consumed);
   if (tail.length) {
     const trimmed = tail.toString('utf8').trim();
     if (trimmed) {
       try {
         records.push(JSON.parse(trimmed));
-        offset = buf.length;
+        consumed = buf.length;
       } catch {}
     } else {
-      offset = buf.length;
+      consumed = buf.length;
     }
   }
-  return { records, offset };
+  return { records, consumed };
+}
+
+/** Read JSONL records together with the exact byte offset consumed so incremental tails never skip appends. */
+function readLinesWithOffset(filePath) {
+  let buf;
+  try { buf = readFileSync(filePath); }
+  catch { return { records: [], offset: 0 }; }
+  const { records, consumed } = parseLogBuffer(buf);
+  return { records, offset: consumed };
 }
 
 /** Incremental byte-offset JSONL reader: reads 0 bytes when unchanged and O(delta) when appended. */
@@ -106,30 +112,9 @@ function createLogTail(filePath, initialOffset = null) {
     } finally {
       closeSync(fd);
     }
-    const valid = buf.subarray(0, bytesRead);
-    const lastNl = valid.lastIndexOf(0x0a);
-    let text;
-    if (lastNl !== -1) {
-      text = valid.subarray(0, lastNl).toString('utf8');
-      offset += lastNl + 1;
-    } else {
-      const trimmed = valid.toString('utf8').trim();
-      if (!trimmed) return [];
-      try {
-        const single = JSON.parse(trimmed);
-        offset += bytesRead;
-        return [single];
-      } catch {
-        return [];
-      }
-    }
-    const parsed = [];
-    for (const raw of text.split('\n')) {
-      const trimmed = raw.trim();
-      if (!trimmed) continue;
-      try { parsed.push(JSON.parse(trimmed)); } catch {}
-    }
-    return parsed;
+    const { records, consumed } = parseLogBuffer(buf.subarray(0, bytesRead));
+    offset += consumed;
+    return records;
   };
 }
 
@@ -572,12 +557,15 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
   const readNewMail = createLogTail(join(dir, 'mail.jsonl'), board.logOffsets?.mail);
   const readNewReviews = board.reviewError ? () => [] : createLogTail(join(dir, 'reviews.jsonl'), board.logOffsets?.reviews);
   const liveReviewed = new Set(board.reviewed ?? []);
-  const initialReviewedSize = liveReviewed.size;
   let lastActivity = Math.max(lastActive(board, target.agents), target.via === 'codex' ? codexActivity(target.thread) : 0);
   const handoffByAck = new Map();
   for (const h of board.handoffs) {
     if (h.mode === 'ack') continue;
     handoffByAck.set(receiptAckId(target, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent), h);
+  }
+  const initialHandoffFiles = new Set();
+  for (const m of due) {
+    if (m.kind === 'handoff' && existsSync(join(dir, 'handoffs', m.id + '.json'))) initialHandoffFiles.add(m.id);
   }
   const refreshLogs = () => {
     const newEvents = readNewEvents();
@@ -605,10 +593,20 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
     const allOversized = [];
     let remainingQuota = Math.max(0, options.maxPerDay - memory.sent);
     let dryOffset = 0;
-    const drySkip = liveReviewed.size > initialReviewedSize ? isReviewedNow : null;
+    const isSkippedDry = (m) => {
+      const reply = json(join(dir, 'handoffs', m.ack + '.json'), null);
+      if (reply?.mode === 'ack' && reply.id === m.ack && reply.fromAgent === m.to && reply.toAgent === m.from) {
+        const at = Date.parse(reply.createdAt);
+        const minAt = items[m.ack]?.at ?? Date.parse(m.createdAt);
+        if (Number.isFinite(at) && at >= minAt) return true;
+      }
+      if (isReviewedNow(m)) return true;
+      if (m.kind === 'handoff' && initialHandoffFiles.has(m.id) && !existsSync(join(dir, 'handoffs', m.id + '.json'))) return true;
+      return false;
+    };
     while (dryOffset < due.length) {
       if (plannedMail.length && remainingQuota <= 0) break;
-      const { batch, oversized, nextOffset } = selectReceiptBatch(target, dir, cli, due, MAX_RECEIPT_NOTICE_CHARS, dryOffset, drySkip);
+      const { batch, oversized, nextOffset } = selectReceiptBatch(target, dir, cli, due, MAX_RECEIPT_NOTICE_CHARS, dryOffset, isSkippedDry);
       dryOffset = nextOffset;
       if (oversized.length) allOversized.push(...oversized.map(m => m.id));
       if (!batch.length) continue;
@@ -624,10 +622,6 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
     }
     if (!plannedMail.length) return allOversized.length ? { action: 'stuck', mail: allOversized, prs: [] } : idle;
     return { mail: plannedMail, prs: [], action: 'send' };
-  }
-  const initialHandoffFiles = new Set();
-  for (const m of due) {
-    if (m.kind === 'handoff' && existsSync(join(dir, 'handoffs', m.id + '.json'))) initialHandoffFiles.add(m.id);
   }
   const refreshBetweenBatches = (at) => {
     refreshLogs();
@@ -654,6 +648,7 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
     }
     return true;
   };
+  const shouldSkip = (m) => !isStillPending(m);
   const deliveredMail = [];
   let lastAction = 'none';
   let attempted = false;
@@ -669,17 +664,6 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
         if (!canDeliver(target)) break;
         if (memory.day !== batchDay) Object.assign(memory, { day: batchDay, sent: 0 });
       }
-      const shouldSkip = attempted
-        ? (m) => !isStillPending(m)
-        : (liveReviewed.size > initialReviewedSize ? (m) => {
-            if (!isReviewedNow(m)) return false;
-            if (items[m.ack]) {
-              items[m.ack].state = 'reviewed';
-              delete items[m.ack].reason;
-              dirty = true;
-            }
-            return true;
-          } : null);
       const { batch, notice, oversized, nextOffset } = selectReceiptBatch(target, dir, cli, due, MAX_RECEIPT_NOTICE_CHARS, offset, shouldSkip);
       offset = nextOffset;
       if (oversized.length) {

@@ -2109,3 +2109,161 @@ test('regression: malformed or incomplete review records appended between batche
   assert.equal(row.mail.includes('rev-untrimmed-author'), true, 'review record with untrimmed author must NOT suppress pending review');
   assert.equal(row.mail.includes('rev-valid-verdict'), false, 'valid canonical review verdict must suppress pending review');
 });
+
+test('regression: first batch revalidates acknowledgements arriving after shared board snapshot on multi-route pass', async (t) => {
+  const { dir, put } = fixture(t);
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  put('wake.json', JSON.stringify({
+    targets: [
+      { name: 'ag-route-a', via: 'antigravity', conversation: 'conv-route-a', agents: ['ag-a'], directOnly: true },
+      { name: 'ag-route-b', via: 'antigravity', conversation: 'conv-route-b', agents: ['ag-b'], directOnly: true },
+      { name: 'ag-route-c', via: 'antigravity', conversation: 'conv-route-c', agents: ['ag-c'], directOnly: true },
+    ],
+    options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 },
+  }));
+  const tCreated = new Date(now - 60_000).toISOString();
+  put('handoffs/ra-1.json', { id: 'ra-1', fromAgent: 'codex', toAgent: 'ag-a', mode: 'handoff', createdAt: tCreated, goal: 'first route work' });
+  put('handoffs/rb-acked.json', { id: 'rb-acked', fromAgent: 'codex', toAgent: 'ag-b', mode: 'handoff', createdAt: tCreated, goal: 'acked before route b first send' });
+  put('handoffs/rb-pending.json', { id: 'rb-pending', fromAgent: 'codex', toAgent: 'ag-b', mode: 'handoff', createdAt: new Date(now - 50_000).toISOString(), goal: 'still pending on route b' });
+  put('handoffs/rc-only-acked.json', { id: 'rc-only-acked', fromAgent: 'codex', toAgent: 'ag-c', mode: 'handoff', createdAt: tCreated, goal: 'only item acked before route c first send' });
+
+  const ackB = 'wake-ack-' + createHash('sha256')
+    .update(JSON.stringify([['antigravity', 'conv-route-b'], 'handoff', 'rb-acked', tCreated, 'codex', 'ag-b']))
+    .digest('hex').slice(0, 16);
+  const ackC = 'wake-ack-' + createHash('sha256')
+    .update(JSON.stringify([['antigravity', 'conv-route-c'], 'handoff', 'rc-only-acked', tCreated, 'codex', 'ag-c']))
+    .digest('hex').slice(0, 16);
+
+  const noticesByRoute = new Map();
+  const { report } = await wake.pass(dir, {}, {
+    send: async (route, text) => {
+      const list = noticesByRoute.get(route.name) ?? [];
+      list.push(text);
+      noticesByRoute.set(route.name, list);
+      if (route.name === 'ag-route-a') {
+        // Record acknowledgements AFTER shared readBoard() snapshot and BEFORE ag-route-b / ag-route-c first batch.
+        put(`handoffs/${ackB}.json`, { id: ackB, fromAgent: 'ag-b', toAgent: 'codex', mode: 'ack', createdAt: new Date(now + 1000).toISOString(), goal: 'Received rb-acked' });
+        put(`handoffs/${ackC}.json`, { id: ackC, fromAgent: 'ag-c', toAgent: 'codex', mode: 'ack', createdAt: new Date(now + 1000).toISOString(), goal: 'Received rc-only-acked' });
+      }
+      return { queued: true };
+    },
+  });
+
+  const rowB = report.find(r => r.target === 'ag-route-b');
+  const rowC = report.find(r => r.target === 'ag-route-c');
+  assert.deepEqual(rowB?.mail, ['rb-pending'], 'route B first batch must skip rb-acked and deliver only rb-pending');
+  assert.equal((noticesByRoute.get('ag-route-b') ?? []).some(n => n.includes('rb-acked')), false);
+  const memB = JSON.parse(readFileSync(join(dir, 'wake/ag-route-b.json'), 'utf8'));
+  assert.equal(memB.items[ackB]?.state, 'confirmed');
+
+  assert.equal((noticesByRoute.get('ag-route-c') ?? []).length, 0, 'route C must not send when its only item was acked before first batch');
+  assert.equal(rowC?.action, 'none');
+  const memC = JSON.parse(readFileSync(join(dir, 'wake/ag-route-c.json'), 'utf8'));
+  assert.equal(memC.items[ackC]?.state, 'confirmed');
+});
+
+test('regression: incremental log tail parses mixed-termination appends immediately while retaining incomplete fragments', async (t) => {
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  // Sub-case A: newline-terminated non-recipient event + complete unterminated recipient activity event stops batch 2 immediately.
+  {
+    const { dir, put, step } = fixture(t);
+    const now = Date.now();
+    put('wake.json', JSON.stringify({
+      targets: [{ name: 'ag-mixed-ev', via: 'antigravity', conversation: 'conv-mixed-ev', agents: ['antigravity'], directOnly: true }],
+      options: { quietSec: 60, retryMin: 10, maxTries: 2, maxPerDay: 10 },
+    }));
+    const mailLines = [];
+    for (let i = 0; i < 180; i++) {
+      mailLines.push(JSON.stringify({ id: `mev-${i}`, to: 'antigravity', from: 'codex', kind: 'question', text: `item ${i}`, at: now - 120_000 - (180 - i) * 10 }));
+    }
+    put('mail.jsonl', mailLines.join('\n') + '\n');
+    put('events.jsonl', JSON.stringify({ ts: new Date(now - 120_000).toISOString(), type: 'handoff_written', fromAgent: 'codex', toAgent: 'antigravity' }) + '\n');
+
+    let sends = 0;
+    const row = await step(async () => {
+      sends++;
+      if (sends === 1) {
+        // Mixed termination: 1 newline-terminated unrelated event + 1 complete UNTERMINATED recipient event (no trailing \n).
+        const mixed = JSON.stringify({ ts: new Date(now - 1000).toISOString(), type: 'handoff_written', fromAgent: 'codex', toAgent: 'grok' })
+          + '\n'
+          + JSON.stringify({ ts: new Date(Date.now()).toISOString(), type: 'handoff_written', fromAgent: 'antigravity', toAgent: 'codex' });
+        fs.appendFileSync(join(dir, 'events.jsonl'), mixed);
+      }
+      return { queued: true };
+    });
+    assert.equal(sends, 1, 'complete unterminated trailing activity event after a newline must stop batch 2 immediately');
+    assert.ok(row.mail.length < 180);
+  }
+
+  // Sub-case B: mixed-termination canonical review verdict suppresses batch 2 item immediately,
+  // and an incomplete trailing fragment is retained until completed before batch 3.
+  {
+    const { dir, put, step } = fixture(t);
+    const now = Date.now();
+    put('wake.json', JSON.stringify({
+      targets: [{ name: 'ag-mixed-rev', via: 'antigravity', conversation: 'conv-mixed-rev', agents: ['antigravity'], directOnly: true }],
+      options: { quietSec: 60, retryMin: 10, maxTries: 2, maxPerDay: 10 },
+    }));
+    const baseAt = now - 180_000;
+    for (let i = 0; i < 240; i++) {
+      put(`handoffs/mr-${i}.json`, {
+        id: `mr-${i}`,
+        fromAgent: 'codex',
+        toAgent: 'antigravity',
+        mode: 'handoff',
+        createdAt: new Date(baseAt + i * 100).toISOString(),
+        goal: `mixed review batch item ${i}`,
+      });
+    }
+    const shaComplete = '5'.repeat(40);
+    const shaOther = '6'.repeat(40);
+    put('handoffs/rev-unterminated.json', {
+      id: 'rev-unterminated',
+      fromAgent: 'codex',
+      toAgent: 'antigravity',
+      mode: 'review',
+      commitSha: shaComplete,
+      createdAt: new Date(baseAt + 11_550).toISOString(),
+      goal: 'reviewed via unterminated trailing verdict',
+    });
+    put('events.jsonl', JSON.stringify({ ts: new Date(now - 120_000).toISOString(), type: 'handoff_written', fromAgent: 'codex', toAgent: 'antigravity' }) + '\n');
+
+    const fullEvent = JSON.stringify({ ts: new Date(Date.now()).toISOString(), type: 'handoff_written', fromAgent: 'antigravity', toAgent: 'codex' }) + '\n';
+    const splitAt = Math.floor(fullEvent.length / 2);
+    const notices = [];
+    const row = await step(async (_, text) => {
+      notices.push(text);
+      if (notices.length === 1) {
+        // Mixed-termination review append: unrelated newline-terminated verdict + complete UNTERMINATED verdict for rev-unterminated.
+        fs.appendFileSync(join(dir, 'reviews.jsonl'),
+          JSON.stringify({ schemaVersion: 1, reviewId: 'ro', ts: new Date(now).toISOString(), author: 'codex', reviewer: 'grok', commitSha: shaOther, verdict: 'approve', summary: 'other' })
+          + '\n'
+          + JSON.stringify({ schemaVersion: 1, reviewId: 'rc', ts: new Date(now).toISOString(), author: 'codex', reviewer: 'antigravity', commitSha: shaComplete, verdict: 'approve', summary: 'ok' }));
+        // Also append a newline-terminated unrelated event + an INCOMPLETE trailing fragment of recipient activity (must not stop batch 2 yet).
+        fs.appendFileSync(join(dir, 'events.jsonl'),
+          JSON.stringify({ ts: new Date(now - 1000).toISOString(), type: 'handoff_written', fromAgent: 'codex', toAgent: 'grok' })
+          + '\n'
+          + fullEvent.slice(0, splitAt));
+      } else if (notices.length === 2) {
+        // Complete the retained incomplete fragment before batch 3 -> must now stop batch 3!
+        fs.appendFileSync(join(dir, 'events.jsonl'), fullEvent.slice(splitAt));
+      }
+      return { queued: true };
+    });
+    assert.equal(notices.length, 2, 'incomplete fragment must allow batch 2, and completing it must stop batch 3');
+    assert.equal(row.mail.includes('rev-unterminated'), false, 'complete unterminated trailing review verdict must suppress rev-unterminated immediately');
+  }
+});
