@@ -307,20 +307,18 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
   const all = pending(board, target.agents, now, { ...options, receipts: true, directOnly: target.directOnly, since: Date.parse(target.since) || 0 });
   const due = [];
   for (const m of all) {
-    const recipient = m.to === 'all' ? target.agents[0] : m.to;
-    const item = recipient === m.to ? m : { ...m, to: recipient };
-    const ack = 'wake-ack-' + hash([sessionId, item.kind, item.id, item.createdAt, item.from, item.to]);
+    const ack = 'wake-ack-' + hash([sessionId, m.kind, m.id, m.createdAt, m.from, m.to]);
     const entry = items[ack];
     // Preserve legacy cutover: handoffs already delivered at or before memory.at are not replayed,
     // while any handoff arriving after memory.at stays deliverable even if an unrelated reply occurred.
-    const itemAt = Math.max(Date.parse(item.createdAt), Number.isFinite(item.fallbackAt) ? item.fallbackAt : 0);
+    const itemAt = Math.max(Date.parse(m.createdAt), Number.isFinite(m.fallbackAt) ? m.fallbackAt : 0);
     if (!entry && migration.cutoff > 0 && itemAt <= migration.cutoff) continue;
     // The local worker state can disappear while the board still has the receipt.
     if (!entry && acks.has(ack) && confirm(ack, {
-      id: item.id, from: item.from, to: item.to, created: Date.parse(item.createdAt),
+      id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt),
     })) continue;
     if (!entry || (entry.state === 'failed' && now - entry.at >= options.retryMin * 60000)) {
-      due.push({ ...item, ack });
+      due.push({ ...m, ack });
     }
   }
   if (dirty && !dry) write(path, memory);
