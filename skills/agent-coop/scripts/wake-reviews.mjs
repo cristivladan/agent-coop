@@ -12,6 +12,7 @@ import { codexPath } from './wake-adapters.mjs';
 
 const run = promisify(execFile);
 const key = (author, reviewer, sha) => JSON.stringify([author, reviewer, sha]).toLowerCase();
+export const reviewKey = key;
 const fullSha = /^[a-f0-9]{40}$/i;
 const reviewerFor = target => target.reviewPool.reviewer ?? target.via;
 const DIFF_RETRY_DELAYS_MS = [30_000, 120_000, 300_000, 900_000];
@@ -286,6 +287,11 @@ function reviewIdentity(h, target, reviewed) {
     decided: target.agents.some(alias => reviewed.has(key(author, alias, h.commitSha))
       || (lookup && reviewed.has(key(lookup, alias, h.commitSha)))),
   };
+}
+
+/** True when a review handoff already has a matching verdict recorded in `reviewed`. */
+export function isHandoffReviewed(h, target, reviewed) {
+  return Boolean(h && reviewable(h) && reviewIdentity(h, target, reviewed).decided);
 }
 
 // Require explicit local PR scope. An incidental reference in a review

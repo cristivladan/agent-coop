@@ -1695,7 +1695,7 @@ test('regression: duplicate board records with identical receipt identity across
   const firstAt = now - 50_000;
   const firstLine = JSON.stringify({ id: 'dup-0', to: 'antigravity', from: 'codex', kind: 'question', text: 'x'.repeat(180), at: firstAt });
   const lines = [firstLine];
-  for (let i = 1; i < 65; i++) {
+  for (let i = 1; i < 120; i++) {
     lines.push(JSON.stringify({ id: `fill-${i}`, to: 'antigravity', from: 'codex', kind: 'question', text: 'y'.repeat(180), at: now - (50_000 - i * 100) }));
   }
   // Exact duplicate of dup-0 positioned after the first batch boundary.
@@ -1709,6 +1709,7 @@ test('regression: duplicate board records with identical receipt identity across
   const notices = [];
   const row = await step(async (_, text) => { notices.push(text); return { queued: true }; });
   assert.equal(row.action, 'queued');
+  assert.ok(notices.length >= 2, 'unique items must span multiple batches so duplicate crosses a batch boundary');
   assert.equal(row.mail.filter(id => id === 'dup-0').length, 1, 'dup-0 must be delivered at most once');
   const dupNotices = notices.filter(n => n.includes('dup-0'));
   assert.equal(dupNotices.length, 1, 'duplicate board record across batch boundary must never trigger a second send');
@@ -1716,7 +1717,7 @@ test('regression: duplicate board records with identical receipt identity across
   const dupEntry = Object.values(mem.items).find(i => i.id === 'dup-0');
   assert.equal(dupEntry?.tries, 1, 'dup-0 must only be attempted once');
   assert.equal(mem.sent, notices.length);
-  assert.equal(Object.keys(mem.items).length, 65);
+  assert.equal(Object.keys(mem.items).length, 120);
 });
 
 test('regression: multi-batch drain rechecks recipient availability and stamps actual attempt time per batch', async (t) => {
@@ -1787,4 +1788,206 @@ test('regression: multi-batch drain rechecks recipient availability and stamps a
     assert.equal(updated?.state, 'queued', 'batch 2 (only 2m old) must NOT prematurely age to unconfirmed');
   }
   assert.equal(Object.keys(mem2.items).length, total, 'all remaining batch 3 items must now be delivered');
+});
+
+test('regression: multi-batch drain uses incremental board reads with linear cumulative read bytes', async (t) => {
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const measureBoardReadBytes = async (count) => {
+    const { dir, put, step } = fixture(t);
+    const now = Date.now();
+    const name = `ag-read-scale-${count}`;
+    put('wake.json', JSON.stringify({
+      targets: [{ name, via: 'antigravity', conversation: `conv-read-${count}`, agents: ['antigravity'], directOnly: true }],
+      options: { quietSec: 60, retryMin: 10, maxTries: 2, maxPerDay: 100 },
+    }));
+    const mailLines = [];
+    const eventLines = [];
+    for (let i = 0; i < count; i++) {
+      mailLines.push(JSON.stringify({ id: `rd-${i}`, to: 'antigravity', from: 'codex', kind: 'question', text: `mail payload ${i} ${'a'.repeat(80)}`, at: now - 120_000 - (count - i) * 10 }));
+      eventLines.push(JSON.stringify({ ts: new Date(now - 120_000 - (count - i) * 10).toISOString(), type: 'handoff_written', fromAgent: 'codex', toAgent: 'antigravity', id: `ev-${i}` }));
+    }
+    put('mail.jsonl', mailLines.join('\n') + '\n');
+    put('events.jsonl', eventLines.join('\n') + '\n');
+
+    const mailPath = join(dir, 'mail.jsonl');
+    const eventsPath = join(dir, 'events.jsonl');
+    const origReadFileSync = fs.readFileSync;
+    const origOpen = fs.openSync;
+    const origReadSync = fs.readSync;
+    const origClose = fs.closeSync;
+    const trackedFds = new Set();
+    let totalReadBytes = 0;
+    let sendCalls = 0;
+    try {
+      fs.readFileSync = (file, opts) => {
+        const res = origReadFileSync(file, opts);
+        if (file === mailPath || file === eventsPath) {
+          totalReadBytes += Buffer.isBuffer(res) ? res.length : Buffer.byteLength(String(res), 'utf8');
+        }
+        return res;
+      };
+      fs.openSync = (file, flags, mode) => {
+        const fd = origOpen(file, flags, mode);
+        if (file === mailPath || file === eventsPath) trackedFds.add(fd);
+        return fd;
+      };
+      fs.readSync = (fd, ...rest) => {
+        const n = origReadSync(fd, ...rest);
+        if (trackedFds.has(fd) && n > 0) totalReadBytes += n;
+        return n;
+      };
+      fs.closeSync = (fd) => {
+        trackedFds.delete(fd);
+        return origClose(fd);
+      };
+      syncBuiltinESMExports();
+
+      const row = await step(async () => { sendCalls++; return { queued: true }; });
+      assert.equal(row.action, 'queued');
+      assert.equal(row.mail.length, count);
+      assert.ok(sendCalls >= 2, `expected multi-batch drain for ${count} items, got ${sendCalls}`);
+    } finally {
+      fs.readFileSync = origReadFileSync;
+      fs.openSync = origOpen;
+      fs.readSync = origReadSync;
+      fs.closeSync = origClose;
+      syncBuiltinESMExports();
+    }
+    return totalReadBytes;
+  };
+
+  const bytes150 = await measureBoardReadBytes(150);
+  const bytes600 = await measureBoardReadBytes(600);
+  assert.ok(bytes150 > 0, 'expected positive board read measurement');
+  const ratio = bytes600 / bytes150;
+  assert.ok(ratio < 5.5, `expected linear cumulative board reads (~4x for 4x backlog), got ${ratio.toFixed(2)}x (${bytes150} -> ${bytes600})`);
+
+  // Incremental refresh must still detect a newly appended recipient event in events.jsonl between batches.
+  const { dir, put, step } = fixture(t);
+  const now = Date.now();
+  put('wake.json', JSON.stringify({
+    targets: [{ name: 'ag-inc-event', via: 'antigravity', conversation: 'conv-inc-event', agents: ['antigravity'], directOnly: true }],
+    options: { quietSec: 60, retryMin: 10, maxTries: 2, maxPerDay: 10 },
+  }));
+  const mailLines = [];
+  for (let i = 0; i < 180; i++) {
+    mailLines.push(JSON.stringify({ id: `evb-${i}`, to: 'antigravity', from: 'codex', kind: 'question', text: `item ${i}`, at: now - 120_000 - (180 - i) * 10 }));
+  }
+  put('mail.jsonl', mailLines.join('\n') + '\n');
+  put('events.jsonl', JSON.stringify({ ts: new Date(now - 120_000).toISOString(), type: 'handoff_written', fromAgent: 'codex', toAgent: 'antigravity' }) + '\n');
+
+  let sends = 0;
+  const stopped = await step(async () => {
+    sends++;
+    if (sends === 1) {
+      fs.appendFileSync(join(dir, 'events.jsonl'), JSON.stringify({ ts: new Date(Date.now()).toISOString(), type: 'handoff_written', fromAgent: 'antigravity', toAgent: 'codex' }) + '\n');
+    }
+    return { queued: true };
+  });
+  assert.equal(sends, 1, 'newly appended recipient event in events.jsonl must stop subsequent batches');
+  assert.ok(stopped.mail.length < 180);
+});
+
+test('regression: mid-drain acknowledgement and review resolution skip later batch items without dispatching', async (t) => {
+  const { dir, put, step } = fixture(t);
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const now = Date.now();
+  const route = { name: 'ag-mid-revalidate', via: 'antigravity', conversation: 'conv-mid-reval', agents: ['antigravity'], directOnly: true };
+  // quietSec: 0 ensures the recipient remains idle after the ack/verdict so batch 2 still runs for genuinely pending items.
+  put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+
+  const baseAt = now - 120_000;
+  for (let i = 0; i < 120; i++) {
+    put(`handoffs/b1-${i}.json`, {
+      id: `b1-${i}`,
+      fromAgent: 'codex',
+      toAgent: 'antigravity',
+      mode: 'handoff',
+      createdAt: new Date(baseAt + i * 100).toISOString(),
+      goal: `batch 1 item ${i}`,
+    });
+  }
+  const ackTargetCreated = new Date(baseAt + 70_000).toISOString();
+  const revTargetCreated = new Date(baseAt + 71_000).toISOString();
+  const pendingTargetCreated = new Date(baseAt + 72_000).toISOString();
+  const reviewSha = 'a'.repeat(40);
+  put('handoffs/mid-ack-target.json', {
+    id: 'mid-ack-target',
+    fromAgent: 'codex',
+    toAgent: 'antigravity',
+    mode: 'handoff',
+    createdAt: ackTargetCreated,
+    goal: 'acknowledged during batch 1',
+  });
+  put('handoffs/mid-rev-target.json', {
+    id: 'mid-rev-target',
+    fromAgent: 'codex',
+    toAgent: 'antigravity',
+    mode: 'review',
+    commitSha: reviewSha,
+    createdAt: revTargetCreated,
+    goal: 'reviewed during batch 1',
+  });
+  put('handoffs/mid-still-pending.json', {
+    id: 'mid-still-pending',
+    fromAgent: 'codex',
+    toAgent: 'antigravity',
+    mode: 'handoff',
+    createdAt: pendingTargetCreated,
+    goal: 'genuinely pending for batch 2',
+  });
+
+  const ackId = 'wake-ack-' + createHash('sha256')
+    .update(JSON.stringify([['antigravity', 'conv-mid-reval'], 'handoff', 'mid-ack-target', ackTargetCreated, 'codex', 'antigravity']))
+    .digest('hex').slice(0, 16);
+
+  const notices = [];
+  const row = await step(async (_, text) => {
+    notices.push(text);
+    if (notices.length === 1) {
+      // During batch 1 send, record a matching ack for mid-ack-target and a review verdict for mid-rev-target.
+      put(`handoffs/${ackId}.json`, {
+        id: ackId,
+        fromAgent: 'antigravity',
+        toAgent: 'codex',
+        mode: 'ack',
+        createdAt: new Date(now + 1000).toISOString(),
+        goal: 'Received mid-ack-target',
+      });
+      fs.appendFileSync(join(dir, 'reviews.jsonl'), JSON.stringify({
+        schemaVersion: 1,
+        reviewId: 'rev-mid-1',
+        ts: new Date(now + 1000).toISOString(),
+        commitSha: reviewSha,
+        author: 'codex',
+        reviewer: 'antigravity',
+        verdict: 'approve',
+        summary: 'approved during batch 1',
+      }) + '\n');
+    }
+    return { queued: true };
+  });
+
+  assert.ok(notices.length >= 2, 'batch 2 must still send for mid-still-pending');
+  assert.equal(row.action, 'queued');
+  assert.ok(row.mail.includes('mid-still-pending'), 'unacknowledged item must still be delivered');
+  assert.equal(row.mail.includes('mid-ack-target'), false, 'handoff acknowledged during batch 1 must be skipped before batch 2');
+  assert.equal(row.mail.includes('mid-rev-target'), false, 'review handoff resolved during batch 1 must be skipped before batch 2');
+  assert.equal(notices.some(n => n.includes('mid-ack-target')), false, 'mid-ack-target must never appear in any sent notice');
+  assert.equal(notices.some(n => n.includes('mid-rev-target')), false, 'mid-rev-target must never appear in any sent notice');
+  const mem = JSON.parse(readFileSync(join(dir, 'wake/ag-mid-revalidate.json'), 'utf8'));
+  assert.equal(mem.items[ackId]?.state, 'confirmed', 'mid-drain acknowledgement must be persisted as confirmed');
 });
