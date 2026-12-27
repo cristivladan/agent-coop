@@ -9,6 +9,7 @@ import { test } from 'node:test';
 
 import * as wake from '../skills/agent-coop/scripts/coop-wake.mjs';
 import { deliver } from '../skills/agent-coop/scripts/wake-adapters.mjs';
+import { readWakeMemory } from '../skills/agent-coop/scripts/wake-state.mjs';
 
 const script = join(import.meta.dirname, '../skills/agent-coop/scripts/coop-wake.mjs');
 const status = join(import.meta.dirname, '../skills/agent-coop/scripts/coop-status.mjs');
@@ -1283,4 +1284,141 @@ test('regression: torn trailing WAL record is compacted before appending so a se
   assert.equal(replaySent.length, 0, 'accepted torn-next batch must not replay after a second crash before compaction');
   assert.ok(['queued', 'sending'].includes(afterSecondCrash.action));
   assert.equal(existsSync(walPath), false, 'WAL must be compacted after second crash recovery');
+});
+
+test('regression: failed second batch WAL intent append does not poison finally snapshot or waste quota', async (t) => {
+  const { dir, put, step } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const route = { name: 'ag-wal-eio', via: 'antigravity', conversation: 'conv-wal-eio', agents: ['antigravity'], directOnly: true };
+  put('wake.json', JSON.stringify({ targets: [route], options: { ...options, maxPerDay: 5 } }));
+  const total = 120;
+  const mailLines = [];
+  for (let i = 0; i < total; i++) {
+    mailLines.push(JSON.stringify({ id: `eio-${i}`, to: 'antigravity', from: 'codex', kind: 'question', text: `batch item ${i}`, at: now - (total - i) * 10 }));
+  }
+  put('mail.jsonl', mailLines.join('\n') + '\n');
+
+  const memPath = join(dir, 'wake/ag-wal-eio.json');
+  const walPath = memPath + '.wal';
+  const origAppend = fs.appendFileSync;
+  let walAppendCalls = 0;
+  let firstPassSends = 0;
+  fs.appendFileSync = (file, data, opts) => {
+    if (file === walPath) {
+      walAppendCalls++;
+      // Allow batch 1 sending intent (1) and settled (2), fail batch 2 sending intent (3).
+      if (walAppendCalls === 3) {
+        const err = new Error('simulated WAL append EIO');
+        err.code = 'EIO';
+        throw err;
+      }
+    }
+    return origAppend(file, data, opts);
+  };
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(
+      () => step(async () => { firstPassSends++; return { queued: true }; }),
+      /simulated WAL append EIO/,
+    );
+  } finally {
+    fs.appendFileSync = origAppend;
+    syncBuiltinESMExports();
+  }
+
+  assert.equal(firstPassSends, 1, 'only batch 1 should have been sent before batch 2 intent append failed');
+  assert.equal(existsSync(walPath), false, 'finally must compact batch 1 and remove WAL');
+  const afterFail = JSON.parse(readFileSync(memPath, 'utf8'));
+  const afterFailItems = Object.values(afterFail.items);
+  assert.equal(afterFail.sent, 1, 'failed batch 2 intent append must not consume daily quota');
+  assert.ok(afterFailItems.length > 0 && afterFailItems.length < total, 'snapshot must retain only batch 1 items');
+  assert.ok(afterFailItems.every(i => i.state === 'queued'), 'failed batch 2 must not be committed as sending');
+  const batch1Ids = new Set(afterFailItems.map(i => i.id));
+
+  // Restart with healthy disk: batch 1 must not replay, and batch 2 must be delivered cleanly.
+  let secondPassSends = 0;
+  const recovered = await step(async () => { secondPassSends++; return { queued: true }; });
+  assert.equal(secondPassSends, 1, 'restart must send remaining batch 2');
+  assert.equal(recovered.action, 'queued');
+  assert.equal(recovered.mail.length, total - batch1Ids.size, 'restart must deliver every unsent batch 2 item');
+  assert.ok(recovered.mail.every(id => !batch1Ids.has(id)), 'batch 1 items must not replay on restart');
+  const finalMem = JSON.parse(readFileSync(memPath, 'utf8'));
+  assert.equal(finalMem.sent, 2, 'final daily quota count must equal the 2 actually sent batches');
+  assert.equal(Object.keys(finalMem.items).length, total);
+});
+
+test('regression: WAL replay during legacy migration preserves pendingLimitAcceptedAt across restart', async (t) => {
+  const { dir, put, step } = fixture(t);
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const legacyAt = now - 3 * 3600 * 1000;
+  const ts1 = now - 10_000;
+  const ts2 = now - 2_000;
+  const route = {
+    name: 'ag-wal-limit',
+    via: 'antigravity',
+    conversation: 'conv-wal-limit',
+    agents: ['antigravity'],
+    directOnly: true,
+    reviewPool: { reviewer: 'antigravity', maxParallel: 1, base: 'origin/main', maxPerDay: 1 },
+  };
+  put('wake.json', JSON.stringify({ targets: [route], options: { ...options, maxPerDay: 10 } }));
+  put('mail.jsonl', [
+    JSON.stringify({ id: 'wal-already-sent', to: 'antigravity', from: 'codex', kind: 'question', text: 'already journaled', at: ts1 }),
+    JSON.stringify({ id: 'wal-after-restart', to: 'antigravity', from: 'codex', kind: 'question', text: 'new after restart', at: ts2 }),
+  ].join('\n') + '\n');
+
+  const ack1 = 'wake-ack-' + createHash('sha256')
+    .update(JSON.stringify([['antigravity', 'conv-wal-limit'], 'mail', 'wal-already-sent', new Date(ts1).toISOString(), 'codex', 'antigravity']))
+    .digest('hex').slice(0, 16);
+  const memPath = join(dir, 'wake/ag-wal-limit.json');
+  const walPath = memPath + '.wal';
+  mkdirSync(join(dir, 'wake'), { recursive: true });
+  // Simulate pre-PR legacy state whose review-ledger flush failed during migration, followed by a crash after WAL append before compaction.
+  writeFileSync(memPath, JSON.stringify({
+    work: 'legacy-work',
+    tries: 1,
+    at: legacyAt,
+    day: new Date(now).toISOString().slice(0, 10),
+    sent: 1,
+    pendingLimitAccepted: ['limit-job-1'],
+  }));
+  writeFileSync(walPath, JSON.stringify({
+    day: new Date(now).toISOString().slice(0, 10),
+    sent: 2,
+    items: {
+      [ack1]: { id: 'wal-already-sent', from: 'codex', to: 'antigravity', created: ts1, at: now - 5_000, tries: 1, state: 'queued', queued: true, session: 'antigravity:conv-wal-limit' },
+    },
+  }) + '\n');
+
+  const replayed = readWakeMemory(memPath, null);
+  assert.equal(replayed.pendingLimitAcceptedAt, legacyAt, 'WAL replay must preserve legacy at as pendingLimitAcceptedAt before stripping legacy fields');
+  assert.equal(replayed.at, undefined);
+  assert.equal(replayed.work, undefined);
+  assert.equal(replayed.items[ack1]?.id, 'wal-already-sent');
+
+  const sent = [];
+  const row = await step(async (_, text) => { sent.push(text); return { queued: true }; });
+  assert.equal(row.action, 'queued');
+  assert.deepEqual(row.mail, ['wal-after-restart'], 'replayed WAL item must not replay while new item is delivered');
+  assert.equal(sent.length, 1);
+  const reviewLedger = JSON.parse(readFileSync(join(dir, 'wake/reviews/ag-wal-limit.json'), 'utf8'));
+  assert.equal(reviewLedger.limitFallbackAccepted['limit-job-1'], legacyAt, 'flushed review ledger must record original legacyAt, not restart time');
+  assert.equal(existsSync(walPath), false, 'WAL must be compacted after restart recovery');
+  const finalMem = JSON.parse(readFileSync(memPath, 'utf8'));
+  assert.equal(finalMem.pendingLimitAccepted, undefined);
+  assert.equal(finalMem.pendingLimitAcceptedAt, undefined);
+  assert.equal(finalMem.items[ack1]?.state, 'queued');
 });

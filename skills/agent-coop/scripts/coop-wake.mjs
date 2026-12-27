@@ -509,12 +509,11 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
       if (oversized.length) {
         const oversizedEntries = {};
         for (const m of oversized) {
-          const entry = { id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt),
+          oversizedEntries[m.ack] = { id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt),
             at: now, tries: options.maxTries, state: 'stuck', reason: 'oversized', session: sessionId };
-          items[m.ack] = entry;
-          oversizedEntries[m.ack] = entry;
         }
         appendWakeJournal(path, { day: memory.day, sent: memory.sent, items: oversizedEntries });
+        Object.assign(items, oversizedEntries);
         dirty = true;
       }
       if (!batch.length) {
@@ -529,14 +528,15 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
       }
       const sendingEntries = {};
       for (const m of batch) {
-        const entry = { id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt),
+        sendingEntries[m.ack] = { id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt),
           at: now, tries: (items[m.ack]?.tries ?? 0) + 1, state: 'sending', session: sessionId };
-        items[m.ack] = entry;
-        sendingEntries[m.ack] = entry;
       }
-      memory.sent++;
-      // Append O(batch) sending intent before spawning so a crash in this window cannot replay a possibly accepted message.
-      appendWakeJournal(path, { day: memory.day, sent: memory.sent, items: sendingEntries });
+      const nextSent = memory.sent + 1;
+      // Append O(batch) sending intent before mutating in-memory ledger or spawning, so a failed WAL append
+      // cannot poison the finally snapshot with an unsent `sending` batch or consumed quota.
+      appendWakeJournal(path, { day: memory.day, sent: nextSent, items: sendingEntries });
+      Object.assign(items, sendingEntries);
+      memory.sent = nextSent;
       dirty = true;
       attempted = true;
       let action, outcome;

@@ -42,6 +42,9 @@ export function readWakeMemory(path, fallback) {
     if (rec.items && typeof rec.items === 'object' && !Array.isArray(rec.items)) {
       base.items ??= {};
       Object.assign(base.items, rec.items);
+      if (base.pendingLimitAccepted?.length && Number.isFinite(base.at) && base.at > 0) {
+        base.pendingLimitAcceptedAt ??= base.at;
+      }
       delete base.work;
       delete base.tries;
       delete base.at;
