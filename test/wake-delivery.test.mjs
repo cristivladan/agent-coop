@@ -686,8 +686,8 @@ test('legacy migration rejects ID reuse when a deleted handoff and its surviving
   assert.equal(Object.values(mem.items).some(i => i.migrated), false, 'reused handoff ID across two write events must not suppress replacement');
 });
 
-test('legacy migration handles a large unmatched backlog in linear time without dropping unread items', async (t) => {
-  const { dir, configure, put, sent, step } = fixture(t);
+test('legacy migration handles a large unmatched backlog in linear time and bounds batches under Windows CLI limit until all items deliver', async (t) => {
+  const { dir, put, sent, step } = fixture(t);
   const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
   process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
   t.after(() => {
@@ -697,13 +697,14 @@ test('legacy migration handles a large unmatched backlog in linear time without 
   const now = Date.now();
   const legacyAt = now - 10_000;
   const day = new Date(now).toISOString().slice(0, 10);
-  configure([{
+  const agRoute = {
     name: 'ag-large-backlog',
     via: 'antigravity',
     conversation: 'conv-large-1',
     agents: ['antigravity'],
     directOnly: true,
-  }]);
+  };
+  put('wake.json', JSON.stringify({ targets: [agRoute], options: { ...options, maxPerDay: 50 } }));
   mkdirSync(join(dir, 'wake'), { recursive: true });
   const count = 400;
   const mailLines = [];
@@ -720,14 +721,52 @@ test('legacy migration handles a large unmatched backlog in linear time without 
   put('mail.jsonl', mailLines.join('\n') + '\n');
   put('wake/ag-large-backlog.json', { work: '0000000000000000', tries: 1, at: legacyAt, day, sent: 1 });
 
+  // Simulate realistic Windows CreateProcessW 32,767-char command-line ceiling (exe + flags + escaped notice).
+  const WIN_CMD_LIMIT = 32_767;
+  const OVERHEAD_CHARS = 512;
+  const delivered = new Set();
+  let failOnce = true;
+  const sendBounded = async (_, text) => {
+    assert.ok(text.length + OVERHEAD_CHARS <= WIN_CMD_LIMIT, `notice length ${text.length} exceeds Windows command-line limit`);
+    assert.ok(text.length <= wake.MAX_RECEIPT_NOTICE_CHARS, `notice length ${text.length} exceeds MAX_RECEIPT_NOTICE_CHARS`);
+    // Fail the second batch once with ENOENT to verify independent per-batch state without harming later batches.
+    if (sent.length === 1 && failOnce) {
+      failOnce = false;
+      throw Object.assign(new Error('transient launch failure'), { code: 'ENOENT' });
+    }
+    sent.push(text);
+    return { queued: true };
+  };
+
   const started = Date.now();
-  const sendAg = async (_, text) => { sent.push(text); return { queued: true }; };
-  const row = await step(sendAg);
+  let batches = 0;
+  let failedBatchSeen = false;
+  while (batches < 30) {
+    batches++;
+    const row = await step(sendBounded);
+    if (row.action === 'failed') {
+      failedBatchSeen = true;
+      // Age only the failed batch past retryMin so it retries independently on a subsequent pass.
+      const memFile = join(dir, 'wake/ag-large-backlog.json');
+      const mem = JSON.parse(readFileSync(memFile, 'utf8'));
+      const failedCount = Object.values(mem.items).filter(i => i.state === 'failed').length;
+      assert.ok(failedCount > 0 && failedCount < count, 'a failed batch must not mark untouched remaining items as failed');
+      for (const entry of Object.values(mem.items)) if (entry.state === 'failed') entry.at -= 120_000;
+      writeFileSync(memFile, JSON.stringify(mem));
+      continue;
+    }
+    if (row.action === 'queued' && sent.length > 0 && batches > 1 && row.mail.every(id => delivered.has(id))) break;
+    let added = 0;
+    for (const id of row.mail) {
+      if (!delivered.has(id)) { delivered.add(id); added++; }
+    }
+    if (added === 0) break;
+  }
   const elapsedMs = Date.now() - started;
-  assert.equal(row.action, 'queued');
-  assert.equal(row.mail.length, count);
-  assert.equal(sent.length, 1);
-  assert.ok(elapsedMs < 3000, `expected linear migration under 3s for ${count} unmatched items, took ${elapsedMs}ms`);
+  assert.equal(failedBatchSeen, true);
+  assert.ok(sent.length > 1, '400-item backlog must split across multiple bounded batches');
+  assert.equal(delivered.size, count, 'every single item in the 400-item backlog must eventually be delivered');
+  assert.ok(elapsedMs < 5000, `expected linear batched migration under 5s for ${count} items, took ${elapsedMs}ms`);
 });
 
 test('fabricated limitFallbackAcceptedAt on a board handoff cannot suppress delivery on Antigravity or Codex routes', async (t) => {
