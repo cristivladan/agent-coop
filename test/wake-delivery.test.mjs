@@ -1422,3 +1422,48 @@ test('regression: WAL replay during legacy migration preserves pendingLimitAccep
   assert.equal(finalMem.pendingLimitAcceptedAt, undefined);
   assert.equal(finalMem.items[ack1]?.state, 'queued');
 });
+
+test('regression: newline-terminated malformed final WAL record fails closed instead of replaying delivery', async (t) => {
+  const { dir, put, step } = fixture(t);
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const route = { name: 'ag-corrupt-wal', via: 'antigravity', conversation: 'conv-corrupt-wal', agents: ['antigravity'], directOnly: true };
+  put('wake.json', JSON.stringify({ targets: [route], options: { ...options, maxPerDay: 10 } }));
+  const ts1 = now - 6000;
+  const ts2 = now - 3000;
+  put('mail.jsonl', [
+    JSON.stringify({ id: 'corrupt-prev', to: 'antigravity', from: 'codex', kind: 'question', text: 'first batch', at: ts1 }),
+    JSON.stringify({ id: 'corrupt-next', to: 'antigravity', from: 'codex', kind: 'question', text: 'corrupted sending intent', at: ts2 }),
+  ].join('\n') + '\n');
+  const ack1 = 'wake-ack-' + createHash('sha256')
+    .update(JSON.stringify([['antigravity', 'conv-corrupt-wal'], 'mail', 'corrupt-prev', new Date(ts1).toISOString(), 'codex', 'antigravity']))
+    .digest('hex').slice(0, 16);
+  const validLine = JSON.stringify({
+    day: new Date(now).toISOString().slice(0, 10),
+    sent: 1,
+    items: { [ack1]: { id: 'corrupt-prev', from: 'codex', to: 'antigravity', created: ts1, at: now - 5000, tries: 1, state: 'queued', queued: true, session: 'antigravity:conv-corrupt-wal' } },
+  });
+  const memPath = join(dir, 'wake/ag-corrupt-wal.json');
+  const walPath = memPath + '.wal';
+  mkdirSync(join(dir, 'wake'), { recursive: true });
+
+  // A complete (newline-terminated) malformed final record must fail closed and never replay delivery.
+  writeFileSync(walPath, validLine + '\n{"day":"2026-12-27","sent":2,"items":{"corrupt":\n');
+  assert.throws(() => readWakeMemory(memPath, {}), /\.wal: invalid JSON/);
+  let sends = 0;
+  await assert.rejects(
+    () => step(async () => { sends++; return { queued: true }; }),
+    /\.wal: invalid JSON/,
+  );
+  assert.equal(sends, 0, 'pass must fail closed on newline-terminated corrupt WAL record without sending');
+
+  // A complete non-object JSON record must also fail closed.
+  writeFileSync(walPath, validLine + '\nnull\n');
+  assert.throws(() => readWakeMemory(memPath, {}), /\.wal: invalid JSON/);
+});

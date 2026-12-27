@@ -31,11 +31,14 @@ export function readWakeMemory(path, fallback) {
     let rec;
     try { rec = JSON.parse(line); }
     catch {
-      // Ignore only a torn trailing line from a crash mid-append before send(); fail closed on mid-file corruption.
-      if (idx === lines.length - 1 || lines.slice(idx + 1).every(l => !l.trim())) break;
+      // Ignore only an unterminated trailing fragment from a crash mid-append before send();
+      // fail closed on any complete (newline-terminated) or mid-file corrupted record.
+      if (idx === lines.length - 1) break;
       throw new Error(path.split(/[\\/]/).pop() + '.wal: invalid JSON');
     }
-    if (!rec || typeof rec !== 'object') continue;
+    if (!rec || typeof rec !== 'object' || Array.isArray(rec)) {
+      throw new Error(path.split(/[\\/]/).pop() + '.wal: invalid JSON');
+    }
     if (!base || typeof base !== 'object') base = {};
     if (typeof rec.day === 'string') base.day = rec.day;
     if (Number.isSafeInteger(rec.sent)) base.sent = rec.sent;
