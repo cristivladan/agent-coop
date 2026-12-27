@@ -1023,3 +1023,65 @@ test('regression: switching a receipt route to architect mode or a non-receipt a
     assert.equal(dry.receipt, '', `non-receipt route (${nextRoute.via}, architect=${Boolean(nextRoute.architect)}) must not expose stale lastReceipt`);
   }
 });
+
+test('regression: receiptPass drains multi-batch backlogs in a single pass with linear send and ledger work', async (t) => {
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const runDrain = async (count) => {
+    const { dir, put, step } = fixture(t);
+    const now = Date.now();
+    const route = {
+      name: `ag-e2e-scale-${count}`,
+      via: 'antigravity',
+      conversation: `conv-e2e-scale-${count}`,
+      agents: ['antigravity'],
+      directOnly: true,
+    };
+    put('wake.json', JSON.stringify({ targets: [route], options: { ...options, maxPerDay: 100 } }));
+    const mailLines = [];
+    for (let i = 0; i < count; i++) {
+      mailLines.push(JSON.stringify({
+        id: `e2e-${i}`,
+        to: 'antigravity',
+        from: 'codex',
+        kind: 'question',
+        text: `work item ${i}`,
+        at: now - (count - i) * 10,
+      }));
+    }
+    put('mail.jsonl', mailLines.join('\n') + '\n');
+
+    const delivered = new Set();
+    const boundErrors = [];
+    let sendCalls = 0;
+    const send = async (_, text) => {
+      sendCalls++;
+      if (text.length > wake.MAX_RECEIPT_NOTICE_CHARS) {
+        boundErrors.push(`notice ${sendCalls} exceeded MAX_RECEIPT_NOTICE_CHARS (${text.length})`);
+      }
+      for (const [, id] of text.matchAll(/For (e2e-\d+) use --from/g)) delivered.add(id);
+      return { queued: true };
+    };
+
+    // Single pass must drain the entire multi-batch backlog without forcing repeated full-board rescans.
+    const row = await step(send);
+    assert.deepEqual(boundErrors, []);
+    assert.equal(row.action, 'queued');
+    assert.equal(delivered.size, count, `single receiptPass must drain all ${count} items without quadratic multi-pass rescans`);
+    assert.ok(sendCalls > 1, `${count} items must span multiple bounded batches`);
+    const mem = JSON.parse(readFileSync(join(dir, `wake/ag-e2e-scale-${count}.json`), 'utf8'));
+    assert.equal(mem.sent, sendCalls);
+    assert.equal(Object.keys(mem.items).length, count);
+    return { sendCalls };
+  };
+
+  const small = await runDrain(150);
+  const large = await runDrain(600);
+  const ratio = large.sendCalls / small.sendCalls;
+  assert.ok(ratio >= 3 && ratio <= 5, `expected ~4x sends for 4x backlog, got ${ratio.toFixed(2)}x (${small.sendCalls} -> ${large.sendCalls})`);
+});
