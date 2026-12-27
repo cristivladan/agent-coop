@@ -3498,3 +3498,261 @@ test('regression: architect mode without pool does not resend older same-SHA dup
   assert.equal(sent2[0].includes('arch-dup-older'), false);
   assert.equal(sent2[0].includes('arch-dup-later'), false);
 });
+
+test('regression: architect mode with review pool respects board-only ACK without local memory and does not relaunch', async (t) => {
+  const { dir, put } = fixture(t);
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const sha = 'a'.repeat(40);
+  const createdAt = new Date(now - 30_000).toISOString();
+  const route = {
+    name: 'ag-arch-board-ack',
+    via: 'antigravity',
+    conversation: 'conv-arch-board-ack',
+    agents: ['antigravity'],
+    directOnly: true,
+    architect: true,
+    reviewPool: { reviewer: 'antigravity', maxParallel: 2, base: 'origin/main', maxPerDay: 5, since: new Date(now - 120_000).toISOString() },
+  };
+  put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+  put('handoffs/pr-board-ack.json', {
+    id: 'pr-board-ack', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: sha,
+    createdAt, goal: 'Review PR already ACKed on board without local memory',
+  });
+  const ackId = 'wake-ack-' + createHash('sha256')
+    .update(JSON.stringify([['antigravity', 'conv-arch-board-ack'], 'handoff', 'pr-board-ack', createdAt, 'codex', 'antigravity']))
+    .digest('hex').slice(0, 16);
+  // Board-only ACK with NO local wake/ag-arch-board-ack.json memory and NO events.jsonl activity.
+  put(`handoffs/${ackId}.json`, {
+    id: ackId, fromAgent: 'antigravity', toAgent: 'codex', mode: 'ack',
+    createdAt: new Date(now - 10_000).toISOString(), goal: 'Received pr-board-ack',
+  });
+
+  let poolLaunches = 0;
+  const [row] = (await wake.pass(dir, {}, {
+    send: async () => ({ queued: true }),
+    listPrs: async () => [],
+    session: async () => { poolLaunches++; return JSON.stringify({ sha, verdict: 'approve', summary: 'duplicate relaunch' }); },
+  })).report;
+
+  assert.equal(poolLaunches, 0, 'board-only ACK must block pool relaunch in architect mode');
+  assert.equal(row.reviews ?? undefined, undefined, 'confirmed board-only ACK must remove job from review pool requests');
+  assert.deepEqual(row.mail, [], 'board-only ACK must not fall back to primary mail delivery');
+});
+
+test('regression: architect mode with retained confirmed receipt delivers newer same-SHA follow-up in both pool and non-pool routes', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const sha = 'b'.repeat(40);
+  const oldCreated = new Date(now - 90_000).toISOString();
+  const olderDupCreated = new Date(now - 100_000).toISOString();
+  const followupCreated = new Date(now - 30_000).toISOString();
+  const sentAt = now - 80_000;
+  const confirmedAt = now - 75_000;
+
+  // 1) Review-pool architect route: confirmed earlier receipt must not suppress newer same-SHA follow-up into 'primary'.
+  const fPool = fixture(t);
+  const poolRoute = {
+    name: 'ag-arch-conf-pool',
+    via: 'antigravity',
+    conversation: 'conv-arch-conf-pool',
+    agents: ['antigravity'],
+    directOnly: true,
+    architect: true,
+    reviewPool: { reviewer: 'antigravity', maxParallel: 2, base: 'origin/main', maxPerDay: 5, since: new Date(now - 120_000).toISOString() },
+  };
+  fPool.put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [poolRoute], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+  fPool.put('handoffs/rev-old.json', { id: 'rev-old', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: sha, createdAt: oldCreated, goal: 'Initial review' });
+  fPool.put('handoffs/rev-older-dup.json', { id: 'rev-older-dup', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: sha, createdAt: olderDupCreated, goal: 'Older duplicate before confirmation' });
+  fPool.put('handoffs/rev-followup.json', { id: 'rev-followup', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: sha, createdAt: followupCreated, goal: 'Newer follow-up after confirmation' });
+  const ackOldPool = 'wake-ack-' + createHash('sha256')
+    .update(JSON.stringify([['antigravity', 'conv-arch-conf-pool'], 'handoff', 'rev-old', oldCreated, 'codex', 'antigravity']))
+    .digest('hex').slice(0, 16);
+  mkdirSync(join(fPool.dir, 'wake'), { recursive: true });
+  writeFileSync(join(fPool.dir, 'wake/ag-arch-conf-pool.json'), JSON.stringify({
+    day: new Date(now).toISOString().slice(0, 10),
+    sent: 1,
+    items: {
+      [ackOldPool]: {
+        id: 'rev-old', from: 'codex', to: 'antigravity', created: Date.parse(oldCreated),
+        at: sentAt, tries: 1, state: 'confirmed', confirmedAt, session: 'antigravity:conv-arch-conf-pool',
+      },
+    },
+  }));
+  const [poolRow] = (await wake.pass(fPool.dir, { 'dry-run': true }, { listPrs: async () => [] })).report;
+  assert.equal(poolRow.reviews?.length, 1, 'newer same-SHA follow-up must remain a review-pool request');
+  assert.deepEqual(poolRow.reviews[0].ids, ['rev-followup'], 'confirmed old receipt and pre-confirmation duplicate must be filtered out');
+  assert.notEqual(poolRow.reviews[0].state, 'primary', 'newer follow-up must not be suppressed into primary by an older confirmed receipt');
+
+  // 2) Non-pool architect route: confirmed earlier receipt must not suppress newer same-SHA follow-up in decide().
+  const fNoPool = fixture(t);
+  const noPoolRoute = {
+    name: 'ag-arch-conf-nopool',
+    via: 'antigravity',
+    conversation: 'conv-arch-conf-nopool',
+    agents: ['antigravity'],
+    directOnly: true,
+    architect: true,
+  };
+  fNoPool.put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [noPoolRoute], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+  fNoPool.put('handoffs/rev-old.json', { id: 'rev-old', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: sha, createdAt: oldCreated, goal: 'Initial review' });
+  fNoPool.put('handoffs/rev-older-dup.json', { id: 'rev-older-dup', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: sha, createdAt: olderDupCreated, goal: 'Older duplicate before confirmation' });
+  fNoPool.put('handoffs/rev-followup.json', { id: 'rev-followup', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: sha, createdAt: followupCreated, goal: 'Newer follow-up after confirmation' });
+  const ackOldNoPool = 'wake-ack-' + createHash('sha256')
+    .update(JSON.stringify([['antigravity', 'conv-arch-conf-nopool'], 'handoff', 'rev-old', oldCreated, 'codex', 'antigravity']))
+    .digest('hex').slice(0, 16);
+  mkdirSync(join(fNoPool.dir, 'wake'), { recursive: true });
+  writeFileSync(join(fNoPool.dir, 'wake/ag-arch-conf-nopool.json'), JSON.stringify({
+    day: new Date(now).toISOString().slice(0, 10),
+    sent: 1,
+    items: {
+      [ackOldNoPool]: {
+        id: 'rev-old', from: 'codex', to: 'antigravity', created: Date.parse(oldCreated),
+        at: sentAt, tries: 1, state: 'confirmed', confirmedAt, session: 'antigravity:conv-arch-conf-nopool',
+      },
+    },
+  }));
+  const sentNoPool = [];
+  const [noPoolRow] = (await wake.pass(fNoPool.dir, {}, {
+    send: async (_, text) => { sentNoPool.push(text); return { queued: true }; },
+    listPrs: async () => [],
+  })).report;
+  assert.equal(noPoolRow.action, 'send');
+  assert.deepEqual(noPoolRow.mail, ['rev-followup'], 'non-pool architect mode must deliver newer same-SHA follow-up after prior confirmation');
+  assert.equal(sentNoPool.length, 1);
+  assert.match(sentNoPool[0], /rev-followup/);
+  assert.doesNotMatch(sentNoPool[0], /rev-old\b|rev-older-dup/);
+});
+
+test('regression: WAL sending intent torn immediately before trailing newline is ignored without consuming quota or marking unknown', async (t) => {
+  const { dir, put, step } = fixture(t);
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const day = new Date(now).toISOString().slice(0, 10);
+  const ts1 = now - 10_000;
+  const ts2 = now - 5_000;
+  const route = { name: 'ag-wal-no-nl', via: 'antigravity', conversation: 'conv-wal-no-nl', agents: ['antigravity'], directOnly: true };
+  put('wake.json', JSON.stringify({ targets: [route], options: { ...options, maxPerDay: 5 } }));
+  put('mail.jsonl', [
+    JSON.stringify({ id: 'm-done', to: 'antigravity', from: 'codex', kind: 'question', text: 'already committed', at: ts1 }),
+    JSON.stringify({ id: 'm-torn', to: 'antigravity', from: 'codex', kind: 'question', text: 'torn right before newline', at: ts2 }),
+  ].join('\n') + '\n');
+  const ackDone = 'wake-ack-' + createHash('sha256')
+    .update(JSON.stringify([['antigravity', 'conv-wal-no-nl'], 'mail', 'm-done', new Date(ts1).toISOString(), 'codex', 'antigravity']))
+    .digest('hex').slice(0, 16);
+  const ackTorn = 'wake-ack-' + createHash('sha256')
+    .update(JSON.stringify([['antigravity', 'conv-wal-no-nl'], 'mail', 'm-torn', new Date(ts2).toISOString(), 'codex', 'antigravity']))
+    .digest('hex').slice(0, 16);
+  const memPath = join(dir, 'wake/ag-wal-no-nl.json');
+  const walPath = memPath + '.wal';
+  mkdirSync(join(dir, 'wake'), { recursive: true });
+
+  // Sole WAL record torn right before '\n' (valid JSON, no trailing newline) must not replay or consume quota.
+  const tornIntent = JSON.stringify({
+    gen: 1, day, sent: 1,
+    items: { [ackTorn]: { id: 'm-torn', from: 'codex', to: 'antigravity', created: ts2, at: now - 1000, tries: 1, state: 'sending', session: 'antigravity:conv-wal-no-nl' } },
+  });
+  writeFileSync(walPath, tornIntent);
+  const soloRecovered = readWakeMemory(memPath, {});
+  assert.equal(soloRecovered.sent, undefined, 'unterminated sole WAL record must not consume quota');
+  assert.equal(soloRecovered.items?.[ackTorn], undefined, 'unterminated sole WAL sending intent must not be replayed');
+
+  // Complete batch 1 record followed by batch 2 sending intent torn right before '\n'.
+  const completeBatch1 = JSON.stringify({
+    gen: 1, day, sent: 1,
+    items: { [ackDone]: { id: 'm-done', from: 'codex', to: 'antigravity', created: ts1, at: now - 2000, tries: 1, state: 'queued', queued: true, session: 'antigravity:conv-wal-no-nl' } },
+  });
+  const tornBatch2 = JSON.stringify({
+    gen: 1, day, sent: 2,
+    items: { [ackTorn]: { id: 'm-torn', from: 'codex', to: 'antigravity', created: ts2, at: now - 1000, tries: 1, state: 'sending', session: 'antigravity:conv-wal-no-nl' } },
+  });
+  writeFileSync(walPath, completeBatch1 + '\n' + tornBatch2);
+
+  const mem = readWakeMemory(memPath, {});
+  assert.equal(mem.sent, 1, 'torn batch 2 sending intent without trailing newline must not charge quota');
+  assert.equal(mem.items[ackDone]?.state, 'queued');
+  assert.equal(mem.items[ackTorn], undefined, 'torn batch 2 sending intent without trailing newline must not mark item sending');
+
+  const sent = [];
+  const res = await step(async (_, text) => { sent.push(text); return { queued: true }; });
+  assert.equal(res.action, 'queued');
+  assert.deepEqual(res.mail, ['m-torn'], 'unsent item from torn WAL record must be delivered on restart');
+  assert.equal(sent.length, 1);
+  assert.doesNotMatch(sent[0], /m-done/);
+  assert.equal(existsSync(walPath), false, 'WAL must be compacted and unlinked');
+  const finalMem = JSON.parse(readFileSync(memPath, 'utf8'));
+  assert.equal(finalMem.sent, 2, 'final quota must equal only the 2 actually sent batches');
+  assert.equal(finalMem.items[ackTorn]?.state, 'queued');
+});
+
+test('regression: heartbeat EIO after committed multi-batch receiptPass still preserves all batches in wake/log.jsonl', async (t) => {
+  const { dir, put, step } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const route = { name: 'ag-hb-eio', via: 'antigravity', conversation: 'conv-hb-eio', agents: ['antigravity'], directOnly: true };
+  put('wake.json', JSON.stringify({ targets: [route], options: { ...options, maxPerDay: 10 } }));
+  const total = 240;
+  const mailLines = [];
+  for (let i = 0; i < total; i++) {
+    mailLines.push(JSON.stringify({ id: `hb-${i}`, to: 'antigravity', from: 'codex', kind: 'question', text: `multi batch item ${i}`, at: now - (total - i) * 10 }));
+  }
+  put('mail.jsonl', mailLines.join('\n') + '\n');
+
+  const serviceTmpPrefix = join(dir, 'wake/ag-hb-eio.service.json.tmp.');
+  const origWriteFileSync = fs.writeFileSync;
+  let sendCount = 0;
+  fs.writeFileSync = (file, ...rest) => {
+    if (typeof file === 'string' && file.startsWith(serviceTmpPrefix)) {
+      const err = new Error('simulated heartbeat EIO');
+      err.code = 'EIO';
+      throw err;
+    }
+    return origWriteFileSync(file, ...rest);
+  };
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(
+      () => step(async () => { sendCount++; return { queued: true }; }),
+      /simulated heartbeat EIO/,
+    );
+  } finally {
+    fs.writeFileSync = origWriteFileSync;
+    syncBuiltinESMExports();
+  }
+
+  assert.ok(sendCount >= 3, `expected at least 3 batches, got ${sendCount}`);
+  const mem = JSON.parse(readFileSync(join(dir, 'wake/ag-hb-eio.json'), 'utf8'));
+  assert.equal(Object.keys(mem.items).length, total, 'all batches must be committed in wake memory');
+  const logLines = readFileSync(join(dir, 'wake/log.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.equal(logLines.length, 1, 'audit log must record the committed batches even if heartbeat throws EIO');
+  assert.equal(logLines[0].mail.length, total, 'audit log must contain every delivered item across all committed batches');
+
+  // Subsequent healthy recovery must not replay any already-committed batch.
+  let retrySends = 0;
+  const after = await step(async () => { retrySends++; return { queued: true }; });
+  assert.equal(retrySends, 0);
+  assert.equal(after.action, 'queued');
+});

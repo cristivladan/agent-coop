@@ -117,15 +117,15 @@ export function readWakeMemory(path, fallback) {
   let maxReplayedGen = 0;
   const lines = rawWal.split('\n');
   let applied = false;
-  for (let idx = 0; idx < lines.length; idx++) {
+  // Every complete WAL record written by appendWakeJournal is newline-terminated ('\n').
+  // Ignore any unterminated trailing fragment after the final '\n' (including valid JSON torn immediately
+  // before '\n' prior to fsync/send), and fail closed on any malformed newline-terminated record.
+  for (let idx = 0; idx < lines.length - 1; idx++) {
     const line = lines[idx].trim();
     if (!line) continue;
     let rec;
     try { rec = JSON.parse(line); }
     catch {
-      // Ignore only an unterminated trailing fragment from a crash mid-append before send();
-      // fail closed on any complete (newline-terminated) or mid-file corrupted record.
-      if (idx === lines.length - 1) break;
       throw new Error(walName + ': invalid JSON');
     }
     validateWalRecord(rec, walName);

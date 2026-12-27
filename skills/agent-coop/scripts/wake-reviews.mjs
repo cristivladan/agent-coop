@@ -413,13 +413,13 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     if (onlyVerdicts) return true;
     const created = Date.parse(h.createdAt);
     if (!(created > cutoff)) return false;
-    if (consumed?.(h)) return false;
     const id = key(author, reviewer, sha);
     const sentAt = confirmedDispatch?.(h);
     if (Number.isFinite(sentAt)) {
       confirmedThrough.set(id, Math.max(confirmedThrough.get(id) ?? 0, sentAt));
       return false;
     }
+    if (consumed?.(h)) return false;
     const request = groups.get(id) ?? { id, author, reviewer, sha, handoffs: [] };
     request.handoffs.push(h);
     groups.set(id, request);

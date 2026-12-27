@@ -546,6 +546,18 @@ function splitForDelivery(dir, board, target, now, options, openPrHeads, repo) {
     ? board.handoffs.filter(h => h.mode === 'ack' || !target.agents.includes(h.toAgent) || !isHandoffSnapshotStale(h, board.handoffPaths))
     : board.handoffs;
   const freshBoard = liveHandoffs === board.handoffs ? board : { ...board, handoffs: liveHandoffs };
+  const receiptTarget = sessionId ? target : (target.architect ? receiptIdentityTarget(target) : null);
+  const items = receiptTarget ? (readWakeMemory(join(dir, 'wake', target.name + '.json'), {}).items ?? {}) : null;
+  const ackFor = receiptTarget ? (h) => receiptAckId(receiptTarget, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent) : null;
+  const acks = receiptTarget ? new Map(freshBoard.handoffs.filter(h => h.mode === 'ack').map(h => [h.id, h])) : null;
+  const confirmedDispatch = receiptTarget ? (h) => {
+    const id = ackFor(h);
+    const sentAt = items[id]?.at ?? Date.parse(h.createdAt);
+    if (items[id]?.state === 'confirmed') return sentAt;
+    const reply = resolveLiveAck(dir, id, acks, freshBoard.handoffPaths);
+    if (reply?.fromAgent === h.toAgent && reply.toAgent === h.fromAgent
+        && Date.parse(reply.createdAt) >= sentAt) return sentAt;
+  } : undefined;
   if (!sessionId) {
     const active = new Map(target.agents.map(a => [a, lastActive(freshBoard, [a])]));
     const consumed = h => {
@@ -553,35 +565,23 @@ function splitForDelivery(dir, board, target, now, options, openPrHeads, repo) {
       const created = Date.parse(h.createdAt);
       return (!target.reviewPool || created <= Date.parse(target.reviewPool.since)) && created <= active.get(h.toAgent);
     };
-    const retainedTarget = target.architect ? receiptIdentityTarget(target) : null;
-    const retainedItems = retainedTarget ? (readWakeMemory(join(dir, 'wake', target.name + '.json'), {}).items ?? {}) : null;
-    const retainedAckFor = retainedTarget ? (h) => receiptAckId(retainedTarget, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent) : null;
     return splitReviews(freshBoard, target, now, options, {
       consumed,
+      confirmedDispatch,
       openPrHeads,
       persistedSuperseded,
       repo,
-      trackedItems: retainedItems,
-      ackFor: retainedAckFor,
+      trackedItems: items,
+      ackFor,
     });
   }
-  const items = readWakeMemory(join(dir, 'wake', target.name + '.json'), {}).items ?? {};
-  const acks = new Map(freshBoard.handoffs.filter(h => h.mode === 'ack').map(h => [h.id, h]));
-  const confirmedDispatch = h => {
-    const id = receiptAckId(target, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent);
-    const sentAt = items[id]?.at ?? Date.parse(h.createdAt);
-    if (items[id]?.state === 'confirmed') return sentAt;
-    const reply = resolveLiveAck(dir, id, acks, freshBoard.handoffPaths);
-    if (reply?.fromAgent === h.toAgent && reply.toAgent === h.fromAgent
-        && Date.parse(reply.createdAt) >= sentAt) return sentAt;
-  };
   return splitReviews(freshBoard, target, now, options, {
     confirmedDispatch,
     openPrHeads,
     persistedSuperseded,
     repo,
     trackedItems: items,
-    ackFor: (h) => receiptAckId(target, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent),
+    ackFor,
   });
 }
 
@@ -1080,14 +1080,22 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
         };
       } else {
         // When a receipt-capable route is temporarily in architect mode, exclude already accepted/ambiguous
-        // same-session receipts from decide() so queued mail/handoffs are never resent alongside PR notices.
+        // same-session receipts (and live board ACKs even without local memory) from decide() so queued or
+        // confirmed mail/handoffs are never resent alongside PR notices.
         const receiptTarget = target.architect ? receiptIdentityTarget(target) : null;
         let decideBoard = board;
-        if (receiptTarget && memory?.items && typeof memory.items === 'object' && !Array.isArray(memory.items)) {
+        if (receiptTarget) {
+          const retainedItems = (memory?.items && typeof memory.items === 'object' && !Array.isArray(memory.items)) ? memory.items : null;
+          const acks = new Map(board.handoffs.filter(h => h.mode === 'ack').map(h => [h.id, h]));
           const isRetainedDispatched = (kind, id, createdAt, from, to) => {
             const ack = receiptAckId(receiptTarget, kind, id, createdAt, from, to);
-            const item = ack ? memory.items[ack] : null;
-            return Boolean(item && item.state !== 'failed' && !(item.state === 'stuck' && !item.queued));
+            if (!ack) return false;
+            const item = retainedItems?.[ack];
+            if (item && item.state !== 'failed' && !(item.state === 'stuck' && !item.queued)) return true;
+            const reply = resolveLiveAck(dir, ack, acks, board.handoffPaths);
+            const minAt = item?.at ?? Date.parse(createdAt);
+            return Boolean(reply && reply.fromAgent === to && reply.toAgent === from
+              && Number.isFinite(Date.parse(reply.createdAt)) && Date.parse(reply.createdAt) >= minAt);
           };
           decideBoard = {
             ...board,
@@ -1159,6 +1167,11 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
       const reported = { target: target.name, ...row, ...(dry ? wakeHealth(dir, target.name, now, target) : {}) };
       report.push(reported);
       if (!dry) {
+        // Append the audit log before updating the heartbeat file so a heartbeat EIO never leaves
+        // already-committed batches unlogged.
+        if (attempted) {
+          appendFileSync(join(home, 'log.jsonl'), JSON.stringify({ ts: new Date(now).toISOString(), target: target.name, ...row }) + '\n');
+        }
         const heartbeat = () => {
           const critical = reviewAttention(board, reviews, Boolean(flags['review-only']));
           const skipped = supersededNotice(reviews);
@@ -1176,9 +1189,6 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
         };
         heartbeat();
         if (!background && reviews.length) finalHeartbeats.push(heartbeat);
-        if (attempted) {
-          appendFileSync(join(home, 'log.jsonl'), JSON.stringify({ ts: new Date(now).toISOString(), target: target.name, ...row }) + '\n');
-        }
       }
     }
     // A one-shot worker has no following pass to publish settled job states.
