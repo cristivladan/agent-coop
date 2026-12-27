@@ -2812,3 +2812,65 @@ test('regression: missing legacy limit-fallback handoff identity is never inferr
   assert.equal(sent.length, 1);
   assert.match(sent[0], /pr44-survivor/);
 });
+
+test('regression: matching legacy review fallback backlog migrates in linear time and persists all proven handoff identities', async t => {
+  const { dir, configure, put, request, step, sent } = fixture(t);
+  const { cwd } = repository(dir, 1);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const base = Date.now();
+  const legacyAt = base - 5000;
+  configure([{
+    name: 'ag-review-backlog',
+    via: 'antigravity',
+    conversation: 'conv-rev-backlog-1',
+    agents: ['antigravity'],
+    reviewPool: { ...pool, since: new Date(base - 60_000).toISOString(), maxPerDay: 2 },
+  }]);
+  const { createHash } = await import('node:crypto');
+  const count = 120;
+  const ids = [];
+  const limitAccepted = {};
+  for (let i = 0; i < count; i++) {
+    const sha = i.toString(16).padStart(40, 'a');
+    const id = `pr${1000 + i}-rev`;
+    ids.push(id);
+    request(id, {
+      fromAgent: 'codex',
+      toAgent: 'antigravity',
+      commitSha: sha,
+      goal: `Review PR #${1000 + i}`,
+      createdAt: new Date(legacyAt - (count - i) * 10).toISOString(),
+    });
+    const jobId = createHash('sha256').update(JSON.stringify(['codex', 'antigravity', sha]).toLowerCase()).digest('hex');
+    limitAccepted[jobId] = legacyAt;
+  }
+  const legacyWork = createHash('sha256').update(JSON.stringify([ids, null])).digest('hex').slice(0, 16);
+  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+  put('wake/ag-review-backlog.json', {
+    work: legacyWork,
+    tries: 1,
+    at: legacyAt,
+    day: new Date(base).toISOString().slice(0, 10),
+    sent: 1,
+  });
+  put('wake/reviews/ag-review-backlog.json', {
+    day: '2020-01-01',
+    sent: 0,
+    items: {},
+    limitFallbackAccepted: limitAccepted,
+  });
+
+  const started = Date.now();
+  const [row] = await step({ send: async (_, text) => { sent.push(text); return { queued: true }; } }, { cwd });
+  const elapsedMs = Date.now() - started;
+  assert.equal(sent.length, 0, 'all proven legacy fallback reviews must migrate without replaying');
+  assert.ok(['queued', 'unconfirmed'].includes(row.action));
+  const ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/ag-review-backlog.json'), 'utf8'));
+  assert.equal(Object.keys(ledger.limitFallbackHandoffs ?? {}).length, count, 'every proven fallback handoff identity must be persisted');
+  assert.ok(elapsedMs < 3000, `expected linear review-backlog migration under 3s for ${count} reviews, took ${elapsedMs}ms`);
+});

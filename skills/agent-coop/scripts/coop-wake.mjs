@@ -337,9 +337,10 @@ function legacyAcceptedAcks(target, sessionId, memory, board, rawBoard, options)
       && (!e.commitSha || e.commitSha === h.commitSha));
     if (!sameIdentity) addId(e.id);
   }
-  if (!legacyPending.every(m => countById.get(m.id) === 1)) return accepted;
   for (const m of legacyPending) {
-    accepted.add('wake-ack-' + hash([sessionId, m.kind, m.id, m.createdAt, m.from, m.to]));
+    if (countById.get(m.id) === 1) {
+      accepted.add('wake-ack-' + hash([sessionId, m.kind, m.id, m.createdAt, m.from, m.to]));
+    }
   }
   return accepted;
 }
@@ -459,6 +460,17 @@ async function receiptPass({ dir, path, target, board, rawBoard = board, reviews
   const all = pending(board, target.agents, now, { ...options, receipts: true, directOnly: target.directOnly, since: Date.parse(target.since) || 0 });
   const migratedAccepted = migrating ? legacyAcceptedAcks(target, sessionId, legacySnapshot, board, rawBoard, options) : null;
   const trustedLimitAccepted = board.trustedLimitAccepted instanceof Map ? board.trustedLimitAccepted : null;
+  const limitFallbacksByHandoffId = new Map();
+  if (migratedAccepted?.size) {
+    for (const r of reviews) {
+      if (r.state !== 'primary' || !r.limitFallbackId || !Array.isArray(r.ids)) continue;
+      for (const id of r.ids) {
+        const list = limitFallbacksByHandoffId.get(id);
+        if (list) list.push(r.limitFallbackId);
+        else limitFallbacksByHandoffId.set(id, [r.limitFallbackId]);
+      }
+    }
+  }
   const provenLimitIdentities = {};
   const due = [];
   for (const m of all) {
@@ -474,10 +486,8 @@ async function receiptPass({ dir, path, target, board, rawBoard = board, reviews
         at: acceptedAt, queued: true, migrated: true, state };
       if (!confirm(ack, items[ack])) dirty = true;
       if (migratedAccepted?.has(ack) && identity) {
-        for (const r of reviews) {
-          if (r.state === 'primary' && r.limitFallbackId && r.ids?.includes(m.id)) {
-            provenLimitIdentities[r.limitFallbackId] = identity;
-          }
+        for (const limitId of limitFallbacksByHandoffId.get(m.id) ?? []) {
+          provenLimitIdentities[limitId] = identity;
         }
       }
       continue;

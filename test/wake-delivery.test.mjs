@@ -882,3 +882,48 @@ test('legacy migration does not treat an approximate timestamp match within five
   const mem = JSON.parse(readFileSync(join(dir, 'wake/ag-near-ts.json'), 'utf8'));
   assert.equal(Object.values(mem.items).some(i => i.migrated), false);
 });
+
+test('mixed legacy batch preserves uniquely identified delivered handoff while delivering colliding ID', async (t) => {
+  const { dir, configure, handoff, put, sent, step } = fixture(t);
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const legacyAt = now - 10_000;
+  const day = new Date(now).toISOString().slice(0, 10);
+  configure([{
+    name: 'ag-mixed-batch',
+    via: 'antigravity',
+    conversation: 'conv-mixed-1',
+    agents: ['antigravity'],
+    directOnly: true,
+  }]);
+  mkdirSync(join(dir, 'wake'), { recursive: true });
+  // Legacy batch delivered ["unique-1", "collide-1"], where "collide-1" has a conflicting write event
+  // while "unique-1" is uniquely identifiable.
+  handoff('unique-1', { fromAgent: 'codex', toAgent: 'antigravity', createdAt: new Date(legacyAt - 4000).toISOString(), goal: 'already delivered' });
+  handoff('collide-1', { fromAgent: 'codex', toAgent: 'antigravity', createdAt: new Date(legacyAt - 2000).toISOString(), goal: 'colliding replacement' });
+  put('events.jsonl', JSON.stringify({
+    ts: new Date(legacyAt - 6000).toISOString(),
+    type: 'handoff_written',
+    id: 'collide-1',
+    fromAgent: 'codex',
+    toAgent: 'antigravity',
+  }) + '\n');
+  const legacyWork = createHash('sha256').update(JSON.stringify([['unique-1', 'collide-1'], null])).digest('hex').slice(0, 16);
+  put('wake/ag-mixed-batch.json', { work: legacyWork, tries: 1, at: legacyAt, day, sent: 1 });
+
+  const sendAg = async (_, text) => { sent.push(text); return { queued: true }; };
+  const row = await step(sendAg);
+  assert.equal(row.action, 'queued');
+  assert.deepEqual(row.mail, ['collide-1'], 'only the colliding item should be sent; unique-1 must not replay');
+  assert.equal(sent.length, 1);
+  assert.doesNotMatch(sent[0], /unique-1/);
+  const mem = JSON.parse(readFileSync(join(dir, 'wake/ag-mixed-batch.json'), 'utf8'));
+  const migratedIds = Object.values(mem.items).filter(i => i.migrated).map(i => i.id);
+  assert.deepEqual(migratedIds, ['unique-1']);
+});
