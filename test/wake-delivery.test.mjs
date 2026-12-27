@@ -5695,3 +5695,230 @@ test('regression: removing an acknowledged fallback original does not requeue a 
     assert.deepEqual(p3.mail, ['rev-post-3']);
   }
 });
+
+test('regression: follow-up fallback delivery advances session acceptance cutoff so removing ACKed follow-up does not requeue covered sibling on Antigravity or Codex', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const cases = [
+    {
+      label: 'antigravity-followup-advance',
+      route: { name: 'ag-fup-adv', via: 'antigravity', conversation: 'conv-fup-1', agents: ['antigravity'], directOnly: true },
+      sessionId: 'antigravity:conv-fup-1',
+      ns: ['antigravity', 'conv-fup-1'],
+      reviewer: 'antigravity',
+      fromAgent: 'codex',
+    },
+    {
+      label: 'codex-followup-advance',
+      route: { name: 'cx-fup-adv', via: 'codex', thread: 'thread-fup-1', agents: ['codex'], directOnly: true },
+      sessionId: 'codex:thread-fup-1',
+      ns: 'thread-fup-1',
+      reviewer: 'codex',
+      fromAgent: 'antigravity',
+    },
+  ];
+
+  for (const c of cases) {
+    const { dir, put } = fixture(t);
+    const now = Date.now();
+    const sha = 'd'.repeat(40);
+    const jobId = createHash('sha256').update(JSON.stringify([c.fromAgent, c.reviewer, sha]).toLowerCase()).digest('hex');
+    const route = {
+      ...c.route,
+      reviewPool: { reviewer: c.reviewer, maxParallel: 2, base: 'origin/main', maxPerDay: 5 },
+    };
+    put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+    mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+    // Prior capped fallback was accepted at now - 20s; original is already ACKed & removed.
+    const initialAcceptAt = now - 20_000;
+    const ledgerPath = join(dir, `wake/reviews/${c.route.name}.json`);
+    writeFileSync(ledgerPath, JSON.stringify({
+      day: new Date(now).toISOString().slice(0, 10),
+      sent: 1,
+      items: {},
+      limitFallbackAccepted: { [jobId]: { sessions: { [c.sessionId]: initialAcceptAt } } },
+    }));
+    // Two strictly newer follow-ups arrive before Pass 1 dispatch (at now - 5s and now - 3s).
+    const fup1Created = new Date(now - 5000).toISOString();
+    const fup2Created = new Date(now - 3000).toISOString();
+    put('handoffs/rev-fup-1.json', { id: 'rev-fup-1', fromAgent: c.fromAgent, toAgent: c.reviewer, mode: 'review', commitSha: sha, createdAt: fup1Created, goal: 'Follow-up 1' });
+    put('handoffs/rev-fup-2.json', { id: 'rev-fup-2', fromAgent: c.fromAgent, toAgent: c.reviewer, mode: 'review', commitSha: sha, createdAt: fup2Created, goal: 'Follow-up 2' });
+
+    // Pass 1: delivers rev-fup-1 to primary at `now` and must advance session acceptance cutoff past rev-fup-2!
+    let primarySends = 0;
+    let poolLaunches = 0;
+    const [p1] = (await wake.pass(dir, {}, {
+      send: async () => { primarySends++; return { queued: true }; },
+      session: async () => { poolLaunches++; return JSON.stringify({ sha, verdict: 'approve', summary: 'duplicate' }); },
+    })).report;
+    assert.equal(p1.action, 'queued');
+    assert.deepEqual(p1.mail, ['rev-fup-1']);
+    assert.equal(primarySends, 1);
+    assert.equal(poolLaunches, 0);
+
+    // Agent ACKs rev-fup-1 and rev-fup-1 is removed from handoffs/ (leaving rev-fup-2 created before Pass 1 dispatch).
+    const ackFup1 = 'wake-ack-' + createHash('sha256')
+      .update(JSON.stringify([c.ns, 'handoff', 'rev-fup-1', fup1Created, c.fromAgent, c.reviewer]))
+      .digest('hex').slice(0, 16);
+    put(`handoffs/${ackFup1}.json`, { id: ackFup1, fromAgent: c.reviewer, toAgent: c.fromAgent, mode: 'ack', createdAt: new Date(Date.now() + 1000).toISOString(), goal: 'Received rev-fup-1' });
+    rmSync(join(dir, 'handoffs/rev-fup-1.json'));
+
+    // Pass 2: rev-fup-2 was already covered by Pass 1's follow-up dispatch -> MUST NOT be requeued!
+    const [p2] = (await wake.pass(dir, {}, {
+      send: async () => { primarySends++; return { queued: true }; },
+      session: async () => { poolLaunches++; return JSON.stringify({ sha, verdict: 'approve', summary: 'duplicate' }); },
+    })).report;
+    assert.equal(poolLaunches, 0);
+    assert.equal(primarySends, 1, `${c.label}: follow-up dispatch must advance session cutoff so covered sibling rev-fup-2 is not requeued`);
+    assert.equal(p2.action, 'none');
+  }
+});
+
+test('regression: moving reviewPool.since forward and equal-timestamp siblings respect session acceptance cutoff without requeuing on Antigravity or Codex', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const cases = [
+    {
+      label: 'antigravity-since-eq',
+      route: { name: 'ag-since-eq', via: 'antigravity', conversation: 'conv-since-1', agents: ['antigravity'], directOnly: true },
+      sessionId: 'antigravity:conv-since-1',
+      reviewer: 'antigravity',
+      fromAgent: 'codex',
+    },
+    {
+      label: 'codex-since-eq',
+      route: { name: 'cx-since-eq', via: 'codex', thread: 'thread-since-1', agents: ['codex'], directOnly: true },
+      sessionId: 'codex:thread-since-1',
+      reviewer: 'codex',
+      fromAgent: 'antigravity',
+    },
+  ];
+
+  for (const c of cases) {
+    const { dir, put } = fixture(t);
+    const now = Date.now();
+    const sha = 'e'.repeat(40);
+    const jobId = createHash('sha256').update(JSON.stringify([c.fromAgent, c.reviewer, sha]).toLowerCase()).digest('hex');
+    const acceptAt = now - 5000;
+    const baseRoute = {
+      ...c.route,
+      reviewPool: { reviewer: c.reviewer, maxParallel: 2, base: 'origin/main', maxPerDay: 5, since: new Date(now - 60_000).toISOString() },
+    };
+    put('wake.json', JSON.stringify({ targets: [baseRoute], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+    mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+    writeFileSync(join(dir, `wake/reviews/${c.route.name}.json`), JSON.stringify({
+      day: new Date(now).toISOString().slice(0, 10),
+      sent: 1,
+      items: {},
+      limitFallbackAccepted: { [jobId]: { sessions: { [c.sessionId]: acceptAt } } },
+    }));
+    // Sibling created at the EXACT same millisecond as acceptAt!
+    put('handoffs/rev-eq.json', { id: 'rev-eq', fromAgent: c.fromAgent, toAgent: c.reviewer, mode: 'review', commitSha: sha, createdAt: new Date(acceptAt).toISOString(), goal: 'Equal-timestamp sibling' });
+
+    let primarySends = 0;
+    let poolLaunches = 0;
+    const [p1] = (await wake.pass(dir, {}, {
+      send: async () => { primarySends++; return { queued: true }; },
+      session: async () => { poolLaunches++; return JSON.stringify({ sha, verdict: 'approve', summary: 'duplicate' }); },
+    })).report;
+    assert.equal(poolLaunches, 0);
+    assert.equal(primarySends, 0, `${c.label}: sibling created at exact dispatch timestamp (=== acceptAt) must not be requeued`);
+    assert.equal(p1.action, 'none');
+
+    // Move reviewPool.since forward past acceptAt (triggering job.prePool = true) -> MUST STILL suppress covered sibling!
+    put('wake.json', JSON.stringify({
+      targets: [{ ...baseRoute, reviewPool: { ...baseRoute.reviewPool, since: new Date(now - 1000).toISOString() } }],
+      options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 },
+    }));
+    const [p2] = (await wake.pass(dir, {}, {
+      send: async () => { primarySends++; return { queued: true }; },
+      session: async () => { poolLaunches++; return JSON.stringify({ sha, verdict: 'approve', summary: 'duplicate' }); },
+    })).report;
+    assert.equal(poolLaunches, 0);
+    assert.equal(primarySends, 0, `${c.label}: advancing reviewPool.since past acceptAt must not bypass session fallback coverage`);
+    assert.equal(p2.action, 'none');
+  }
+});
+
+test('regression: WAL sending item with malformed non-string session fails validation fail-closed and never makes same-SHA sibling pool-ready', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const cases = [
+    {
+      label: 'antigravity-bad-session',
+      route: { name: 'ag-bad-sess', via: 'antigravity', conversation: 'conv-bad-sess', agents: ['antigravity'], directOnly: true },
+      ns: ['antigravity', 'conv-bad-sess'],
+      reviewer: 'antigravity',
+      fromAgent: 'codex',
+    },
+    {
+      label: 'codex-bad-session',
+      route: { name: 'cx-bad-sess', via: 'codex', thread: 'thread-bad-sess', agents: ['codex'], directOnly: true },
+      ns: 'thread-bad-sess',
+      reviewer: 'codex',
+      fromAgent: 'antigravity',
+    },
+  ];
+
+  for (const c of cases) {
+    const { dir, put } = fixture(t);
+    const now = Date.now();
+    const sha = 'f'.repeat(40);
+    const jobId = createHash('sha256').update(JSON.stringify([c.fromAgent, c.reviewer, sha]).toLowerCase()).digest('hex');
+    const route = {
+      ...c.route,
+      reviewPool: { reviewer: c.reviewer, maxParallel: 2, base: 'origin/main', maxPerDay: 5 },
+    };
+    put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+    mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+    writeFileSync(join(dir, `wake/reviews/${c.route.name}.json`), JSON.stringify({ day: new Date(now).toISOString().slice(0, 10), sent: 0, items: {} }));
+    const created1 = now - 60_000;
+    const ack1 = 'wake-ack-' + createHash('sha256')
+      .update(JSON.stringify([c.ns, 'handoff', 'rev-bad-1', new Date(created1).toISOString(), c.fromAgent, c.reviewer]))
+      .digest('hex').slice(0, 16);
+    put('handoffs/rev-bad-2.json', { id: 'rev-bad-2', fromAgent: c.fromAgent, toAgent: c.reviewer, mode: 'review', commitSha: sha, createdAt: new Date(now - 30_000).toISOString(), goal: 'Same-SHA sibling' });
+    const walPath = join(dir, `wake/${c.route.name}.json.wal`);
+    writeFileSync(walPath, JSON.stringify({
+      gen: 1,
+      day: new Date(now).toISOString().slice(0, 10),
+      sent: 1,
+      items: {
+        [ack1]: {
+          id: 'rev-bad-1',
+          from: c.fromAgent,
+          to: c.reviewer,
+          created: created1,
+          at: now - 20_000,
+          tries: 1,
+          state: 'sending',
+          session: {},
+          limitFallbackId: jobId,
+        },
+      },
+    }) + '\n');
+
+    await assert.rejects(
+      () => wake.pass(dir, { 'dry-run': true }, {}),
+      /invalid record/,
+      `${c.label}: WAL item with session={} must fail validation fail-closed instead of letting sibling become pool-ready`,
+    );
+  }
+});

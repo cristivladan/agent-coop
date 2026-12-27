@@ -74,6 +74,7 @@ function validateReceiptItem(ack, item, errName, { requireAt = false } = {}) {
       || (item.tries !== undefined && (!Number.isSafeInteger(item.tries) || item.tries < 0))
       || (item.from !== undefined && typeof item.from !== 'string')
       || (item.to !== undefined && typeof item.to !== 'string')
+      || (item.session !== undefined && (typeof item.session !== 'string' || !item.session))
       || (item.limitFallbackId !== undefined && (typeof item.limitFallbackId !== 'string' || !/^[0-9a-f]{64}$/.test(item.limitFallbackId)))) {
     throw new Error(errName);
   }
@@ -267,7 +268,7 @@ export function readWakeMemory(path, fallback) {
         if (isPlainObject(meta.sessions)) {
           cur.sessions = isPlainObject(cur.sessions) ? { ...cur.sessions } : {};
           for (const [s, t] of Object.entries(meta.sessions)) {
-            if (!Number.isFinite(cur.sessions[s])) cur.sessions[s] = t;
+            if (!Number.isFinite(cur.sessions[s]) || t > cur.sessions[s]) cur.sessions[s] = t;
           }
         }
         base.pendingLimitAcceptedMeta[id] = cur;

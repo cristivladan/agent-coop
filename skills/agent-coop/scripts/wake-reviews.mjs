@@ -734,7 +734,7 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
         const at = Number.isFinite(item.at) && item.at > 0
           ? item.at
           : (Number.isFinite(item.confirmedAt) && item.confirmedAt > 0 ? item.confirmedAt : now);
-        if (!confirmedItemLimitFallbacks.has(item.limitFallbackId) || at < confirmedItemLimitFallbacks.get(item.limitFallbackId)) {
+        if (!confirmedItemLimitFallbacks.has(item.limitFallbackId) || at > confirmedItemLimitFallbacks.get(item.limitFallbackId)) {
           confirmedItemLimitFallbacks.set(item.limitFallbackId, at);
         }
       } else if (item.state !== 'reviewed') {
@@ -860,6 +860,18 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
       }
       knownSuperseded = null;
     }
+    const ledgerAccepted = limitAcceptedInfo(state.limitFallbackAccepted?.[id], sessionId);
+    const pendingAccepted = confirmedLimitMeta?.[id]
+      ? limitAcceptedInfo(confirmedLimitMeta[id], sessionId)
+      : (confirmedLimitIds?.has(id) ? { at: confirmedLimitAt ?? now, sessionScoped: false } : null);
+    const itemAcceptedAt = sessionId ? (confirmedItemLimitFallbacks.get(id) ?? null) : null;
+    const sessionTimes = [
+      ledgerAccepted?.sessionScoped ? ledgerAccepted.at : null,
+      pendingAccepted?.sessionScoped ? pendingAccepted.at : null,
+      itemAcceptedAt,
+    ].filter(Number.isFinite);
+    const sessionAcceptedAt = sessionTimes.length ? Math.max(...sessionTimes) : null;
+    const acceptedAt = sessionAcceptedAt ?? ledgerAccepted?.at ?? pendingAccepted?.at ?? null;
     if (job.prePool) {
       // These requests may go to the primary, but must never start a pool
       // session or replay a launch that is still active or interrupted.
@@ -867,6 +879,15 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
         jobs.push({ ...row, jobId: id, ...knownSuperseded, state: entry.state });
       } else if (knownSuperseded) {
         jobs.push({ ...row, jobId: id, ...knownSuperseded, state: 'superseded' });
+      } else if (sessionId && unresolvedLimitFallbacks.has(id)) {
+        jobs.push({ ...row, jobId: id, state: 'primary' });
+      } else if (sessionAcceptedAt !== null) {
+        // Advancing reviewPool.since must not bypass prior session fallback coverage.
+        const uncovered = job.handoffs.filter(h => Date.parse(h.createdAt) > sessionAcceptedAt);
+        if (uncovered.length) {
+          board.handoffs.push(pickGroupHandoff(uncovered, previousItems, handoffAckId));
+          jobs.push({ ...row, ids: uncovered.map(h => h.id), state: 'primary', fallback: 'primary', limitFallbackId: id });
+        }
       } else {
         board.handoffs.push(pickGroupHandoff(job.handoffs, previousItems, handoffAckId));
       }
@@ -917,15 +938,6 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
       Object.assign(row, knownSuperseded, { state: 'superseded' });
       continue;
     }
-    const ledgerAccepted = limitAcceptedInfo(state.limitFallbackAccepted?.[id], sessionId);
-    const pendingAccepted = confirmedLimitMeta?.[id]
-      ? limitAcceptedInfo(confirmedLimitMeta[id], sessionId)
-      : (confirmedLimitIds?.has(id) ? { at: confirmedLimitAt ?? now, sessionScoped: false } : null);
-    const itemAcceptedAt = sessionId ? (confirmedItemLimitFallbacks.get(id) ?? null) : null;
-    const sessionAcceptedAt = (ledgerAccepted?.sessionScoped ? ledgerAccepted.at : null)
-      ?? (pendingAccepted?.sessionScoped ? pendingAccepted.at : null)
-      ?? itemAcceptedAt;
-    const acceptedAt = sessionAcceptedAt ?? ledgerAccepted?.at ?? pendingAccepted?.at ?? null;
     if (acceptedAt !== null) {
       row.state = 'primary';
       // Keep the fallback visible to decide() until consumed or reviewed (retries are bounded by decide()'s maxTries),
@@ -933,10 +945,14 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
       // Prefer the original cap-fallback timestamp so delayed acceptance never shifts createdAt forward.
       if (!reviewOnly) {
         if (sessionAcceptedAt !== null) {
-          // This receipt session already accepted a fallback at `sessionAcceptedAt`: suppress pre-dispatch siblings
-          // (e.g., if the ACKed original disappeared) while still surfacing strictly newer post-dispatch follow-ups.
-          const uncovered = job.handoffs.filter(h => Date.parse(h.createdAt) >= sessionAcceptedAt);
-          if (uncovered.length) pushFallback({ ...job, handoffs: uncovered }, state.limitFallbackAt?.[id] ?? acceptedAt, row);
+          // This receipt session already accepted a fallback at `sessionAcceptedAt`: suppress pre-dispatch and
+          // equal-timestamp siblings (e.g., if the ACKed original disappeared) while surfacing strictly newer
+          // post-dispatch follow-ups and advancing session coverage when they deliver.
+          const uncovered = job.handoffs.filter(h => Date.parse(h.createdAt) > sessionAcceptedAt);
+          if (uncovered.length) {
+            pushFallback({ ...job, handoffs: uncovered }, state.limitFallbackAt?.[id] ?? acceptedAt, row);
+            row.limitFallbackId = id;
+          }
         } else {
           pushFallback(job, state.limitFallbackAt?.[id] ?? acceptedAt, row);
         }
@@ -1035,7 +1051,7 @@ export function recordLimitFallbackAccepted(dir, targetName, entries, fallbackAt
     const prev = state.limitFallbackAccepted[id];
     if (prev && typeof prev === 'object' && !Array.isArray(prev)) {
       if (!prev.sessions || typeof prev.sessions !== 'object' || Array.isArray(prev.sessions)) prev.sessions = {};
-      if (!Number.isFinite(prev.sessions[session])) prev.sessions[session] = at;
+      if (!Number.isFinite(prev.sessions[session]) || at > prev.sessions[session]) prev.sessions[session] = at;
     } else {
       state.limitFallbackAccepted[id] = {
         ...(Number.isFinite(prev) ? { at: prev } : {}),

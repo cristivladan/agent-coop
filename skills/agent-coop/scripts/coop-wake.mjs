@@ -741,7 +741,7 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
         const ownerSession = typeof curItem.session === 'string' && curItem.session ? curItem.session : sessionId;
         if (ownerSession) {
           cur.sessions ??= {};
-          cur.sessions[ownerSession] ??= acceptAt;
+          cur.sessions[ownerSession] = Math.max(cur.sessions[ownerSession] ?? 0, acceptAt);
         } else {
           cur.at ??= acceptAt;
         }
@@ -978,7 +978,7 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
         const limitFallbackByHandoff = new Map();
         if (reviews.length) {
           for (const r of reviews) {
-            if (r.state === 'limit' && r.fallback === 'primary' && r.limitFallbackId && r.ids?.length) {
+            if ((r.state === 'limit' || r.state === 'primary') && r.fallback === 'primary' && r.limitFallbackId && r.ids?.length) {
               for (const hid of r.ids) limitFallbackByHandoff.set(hid, r.limitFallbackId);
             }
           }
@@ -1043,7 +1043,7 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
             deliveredHandoffs.push(...batchHandoffIds);
             if (reviews.length) {
               batchAccepted = reviews
-                .filter(r => r.state === 'limit' && r.fallback === 'primary' && r.limitFallbackId
+                .filter(r => (r.state === 'limit' || r.state === 'primary') && r.fallback === 'primary' && r.limitFallbackId
                   && r.ids?.some(id => batchHandoffIds.includes(id)))
                 .map(r => r.limitFallbackId);
               if (batchAccepted.length) {
@@ -1052,7 +1052,7 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
                 for (const lid of batchAccepted) {
                   const cur = memory.pendingLimitAcceptedMeta[lid] ??= {};
                   cur.sessions ??= {};
-                  cur.sessions[sessionId] ??= batchNow;
+                  cur.sessions[sessionId] = Math.max(cur.sessions[sessionId] ?? 0, batchNow);
                   batchAcceptedMeta[lid] = { sessions: { [sessionId]: cur.sessions[sessionId] } };
                 }
               }
@@ -1247,7 +1247,7 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
           const next = prev ? { ...(Number.isFinite(prev.at) ? { at: prev.at } : {}), ...(prev.sessions ? { sessions: { ...prev.sessions } } : {}) } : {};
           if (r.session) {
             next.sessions ??= {};
-            next.sessions[r.session] ??= r.at;
+            next.sessions[r.session] = Math.max(next.sessions[r.session] ?? 0, r.at);
           } else {
             next.at ??= r.at;
           }
@@ -1296,7 +1296,7 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
         };
         if (!dry && delivery.deliveredHandoffs?.length) {
           const accepted = reviews
-            .filter(r => r.state === 'limit' && r.fallback === 'primary' && r.limitFallbackId
+            .filter(r => (r.state === 'limit' || r.state === 'primary') && r.fallback === 'primary' && r.limitFallbackId
               && r.ids?.some(id => delivery.deliveredHandoffs.includes(id)))
             .map(r => r.limitFallbackId);
           if (accepted.length) {
@@ -1307,7 +1307,7 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
                 const meta = mem?.pendingLimitAcceptedMeta?.[id];
                 if (!meta) return { id, sessions: { [routeSession]: now } };
                 const sessions = { ...(meta.sessions ?? {}) };
-                sessions[routeSession] ??= now;
+                sessions[routeSession] = Math.max(sessions[routeSession] ?? 0, now);
                 return { id, ...(Number.isFinite(meta.at) ? { at: meta.at } : {}), sessions };
               });
               recordLimitFallbackAccepted(dir, target.name, entries, now, routeSession);
