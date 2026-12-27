@@ -5257,7 +5257,7 @@ test('regression: confirm replacing items[id] during expiry with failed review l
         from: 'codex',
         to: 'antigravity',
         created: createdOld,
-        at: now - 60_000,
+        at: createdOld + 1000,
         tries: 1,
         state: 'sending',
         session: 'antigravity:conv-exp-ack',
@@ -5524,5 +5524,174 @@ test('regression: ACK arriving between top-of-pass recovery and splitForDelivery
     }
     assert.ok(ackLookups >= 2, `${c.label}: test must exercise both top-of-pass miss and splitForDelivery hit`);
     assert.equal((dryRow.reviews ?? []).find(r => r.sha === sha)?.state, 'primary', `${c.label}: ACK arriving between recovery and splitForDelivery must still keep same-SHA sibling on primary`);
+  }
+});
+
+test('regression: recently attempted unknown fallback whose handoff createdAt aged past maxAgeHours is retained so late ACK prevents duplicate pool review on Antigravity and Codex', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const cases = [
+    {
+      label: 'antigravity-recent-unknown',
+      route: { name: 'ag-age-unk', via: 'antigravity', conversation: 'conv-age-1', agents: ['antigravity'], directOnly: true },
+      sessionId: 'antigravity:conv-age-1',
+      ns: ['antigravity', 'conv-age-1'],
+      reviewer: 'antigravity',
+      fromAgent: 'codex',
+    },
+    {
+      label: 'codex-recent-unknown',
+      route: { name: 'cx-age-unk', via: 'codex', thread: 'thread-age-1', agents: ['codex'], directOnly: true },
+      sessionId: 'codex:thread-age-1',
+      ns: 'thread-age-1',
+      reviewer: 'codex',
+      fromAgent: 'antigravity',
+    },
+  ];
+
+  for (const c of cases) {
+    const { dir, put } = fixture(t);
+    const now = Date.now();
+    const sha = 'b'.repeat(40);
+    const jobId = createHash('sha256').update(JSON.stringify([c.fromAgent, c.reviewer, sha]).toLowerCase()).digest('hex');
+    const fullRoute = {
+      ...c.route,
+      reviewPool: { reviewer: c.reviewer, maxParallel: 2, base: 'origin/main', maxPerDay: 5 },
+    };
+    put('wake.json', JSON.stringify({ targets: [fullRoute], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+    mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+    const reviewLedgerPath = join(dir, `wake/reviews/${c.route.name}.json`);
+    writeFileSync(reviewLedgerPath, JSON.stringify({ day: new Date(now).toISOString().slice(0, 10), sent: 0, items: {} }));
+    const createdOld = now - 25 * 3600_000;
+    const recentAttemptAt = now - 5 * 60_000;
+    const ack1 = 'wake-ack-' + createHash('sha256')
+      .update(JSON.stringify([c.ns, 'handoff', 'rev-age-1', new Date(createdOld).toISOString(), c.fromAgent, c.reviewer]))
+      .digest('hex').slice(0, 16);
+    const memPath = join(dir, `wake/${c.route.name}.json`);
+    writeFileSync(memPath, JSON.stringify({
+      day: new Date(now).toISOString().slice(0, 10),
+      sent: 1,
+      walGen: 1,
+      items: {
+        [ack1]: {
+          id: 'rev-age-1',
+          from: c.fromAgent,
+          to: c.reviewer,
+          created: createdOld,
+          at: recentAttemptAt,
+          tries: 1,
+          state: 'unknown',
+          session: c.sessionId,
+          limitFallbackId: jobId,
+        },
+      },
+    }));
+
+    // Pass 1 (before ACK arrives): handoff createdAt is >24h old, but attempt `at` is only 5m old -> must NOT be pruned!
+    await wake.pass(dir, {}, { send: async () => ({ queued: true }) });
+    const memAfterPass1 = JSON.parse(readFileSync(memPath, 'utf8'));
+    assert.ok(memAfterPass1.items?.[ack1], `${c.label}: recently attempted unknown fallback must not be pruned just because original handoff createdAt aged past maxAgeHours`);
+
+    // Pass 2: late valid ACK arrives together with a newer same-SHA sibling -> must recover acceptance and NEVER become pool-ready.
+    put(`handoffs/${ack1}.json`, { id: ack1, fromAgent: c.reviewer, toAgent: c.fromAgent, mode: 'ack', createdAt: new Date(now + 1000).toISOString(), goal: 'Late ACK for aged unknown fallback' });
+    put('handoffs/rev-age-2.json', { id: 'rev-age-2', fromAgent: c.fromAgent, toAgent: c.reviewer, mode: 'review', commitSha: sha, createdAt: new Date(now + 2000).toISOString(), goal: 'Same-SHA sibling after late ACK' });
+    let poolLaunches = 0;
+    const [p2] = (await wake.pass(dir, {}, {
+      send: async () => ({ queued: true }),
+      session: async () => { poolLaunches++; return JSON.stringify({ sha, verdict: 'approve', summary: 'duplicate' }); },
+    })).report;
+    assert.equal(poolLaunches, 0, `${c.label}: late ACK for retained unknown fallback must block duplicate pool launch`);
+    assert.equal((p2.reviews ?? []).find(r => r.sha === sha)?.state, 'primary');
+    const ledger = JSON.parse(readFileSync(reviewLedgerPath, 'utf8'));
+    assert.ok(Number.isFinite(ledger.limitFallbackAccepted?.[jobId]?.sessions?.[c.sessionId]), `${c.label}: recovered acceptance must be recorded in review ledger`);
+  }
+});
+
+test('regression: removing an acknowledged fallback original does not requeue a pre-dispatch same-SHA sibling or burn extra quota on Antigravity or Codex', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const cases = [
+    {
+      label: 'antigravity-pre-sibling',
+      route: { name: 'ag-pre-sib', via: 'antigravity', conversation: 'conv-pre-1', agents: ['antigravity'], directOnly: true },
+      ns: ['antigravity', 'conv-pre-1'],
+      reviewer: 'antigravity',
+      fromAgent: 'codex',
+    },
+    {
+      label: 'codex-pre-sibling',
+      route: { name: 'cx-pre-sib', via: 'codex', thread: 'thread-pre-1', agents: ['codex'], directOnly: true },
+      ns: 'thread-pre-1',
+      reviewer: 'codex',
+      fromAgent: 'antigravity',
+    },
+  ];
+
+  for (const c of cases) {
+    const { dir, put } = fixture(t);
+    const now = Date.now();
+    const sha = 'c'.repeat(40);
+    const baseRoute = {
+      ...c.route,
+      reviewPool: { reviewer: c.reviewer, maxParallel: 2, base: 'origin/main', maxPerDay: 1 },
+    };
+    put('wake.json', JSON.stringify({ targets: [baseRoute], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+    mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+    writeFileSync(join(dir, `wake/reviews/${c.route.name}.json`), JSON.stringify({ day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} }));
+    const created1 = new Date(now - 30_000).toISOString();
+    const created2 = new Date(now - 20_000).toISOString();
+    put('handoffs/rev-pre-1.json', { id: 'rev-pre-1', fromAgent: c.fromAgent, toAgent: c.reviewer, mode: 'review', commitSha: sha, createdAt: created1, goal: 'Pre-dispatch original' });
+    put('handoffs/rev-pre-2.json', { id: 'rev-pre-2', fromAgent: c.fromAgent, toAgent: c.reviewer, mode: 'review', commitSha: sha, createdAt: created2, goal: 'Pre-dispatch sibling' });
+
+    // Pass 1: hits pool cap and delivers rev-pre-1 to primary (recording session acceptance at dispatch time).
+    let primarySends = 0;
+    const [p1] = (await wake.pass(dir, {}, { send: async () => { primarySends++; return { queued: true }; } })).report;
+    assert.equal(p1.action, 'queued');
+    assert.deepEqual(p1.mail, ['rev-pre-1']);
+    assert.equal(primarySends, 1);
+
+    // Agent ACKs rev-pre-1, rev-pre-1 is removed from handoffs/ (leaving pre-dispatch sibling rev-pre-2), and pool cap rises.
+    const ack1 = 'wake-ack-' + createHash('sha256')
+      .update(JSON.stringify([c.ns, 'handoff', 'rev-pre-1', created1, c.fromAgent, c.reviewer]))
+      .digest('hex').slice(0, 16);
+    put(`handoffs/${ack1}.json`, { id: ack1, fromAgent: c.reviewer, toAgent: c.fromAgent, mode: 'ack', createdAt: new Date(Date.now() + 1000).toISOString(), goal: 'Received rev-pre-1' });
+    rmSync(join(dir, 'handoffs/rev-pre-1.json'));
+    put('wake.json', JSON.stringify({
+      targets: [{ ...baseRoute, reviewPool: { ...baseRoute.reviewPool, maxPerDay: 5 } }],
+      options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 },
+    }));
+
+    // Pass 2: pre-dispatch sibling rev-pre-2 was already covered by dispatch -> MUST NOT be requeued to primary or launched in pool!
+    let poolLaunches = 0;
+    const [p2] = (await wake.pass(dir, {}, {
+      send: async () => { primarySends++; return { queued: true }; },
+      session: async () => { poolLaunches++; return JSON.stringify({ sha, verdict: 'approve', summary: 'duplicate' }); },
+    })).report;
+    assert.equal(poolLaunches, 0, `${c.label}: pre-dispatch sibling must not launch in pool`);
+    assert.equal(primarySends, 1, `${c.label}: pre-dispatch sibling must not be requeued to primary or consume extra quota after ACKed original disappears`);
+    assert.equal(p2.action, 'none');
+    assert.equal((p2.reviews ?? []).find(r => r.sha === sha)?.state, 'primary');
+
+    // Pass 3: a genuinely NEW post-dispatch follow-up IS still delivered once to primary (without pool relaunch).
+    put('handoffs/rev-post-3.json', { id: 'rev-post-3', fromAgent: c.fromAgent, toAgent: c.reviewer, mode: 'review', commitSha: sha, createdAt: new Date(Date.now() + 5000).toISOString(), goal: 'Post-dispatch follow-up' });
+    const [p3] = (await wake.pass(dir, {}, {
+      send: async () => { primarySends++; return { queued: true }; },
+      session: async () => { poolLaunches++; return JSON.stringify({ sha, verdict: 'approve', summary: 'duplicate' }); },
+    })).report;
+    assert.equal(poolLaunches, 0);
+    assert.equal(primarySends, 2, `${c.label}: post-dispatch follow-up must still deliver once to primary`);
+    assert.deepEqual(p3.mail, ['rev-post-3']);
   }
 });

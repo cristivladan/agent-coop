@@ -728,7 +728,11 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
       }
     }
     const curItem = items[id];
-    if (curItem.created < cutoff) {
+    const itemAgeAt = Math.max(
+      Number.isFinite(curItem.created) ? curItem.created : -Infinity,
+      Number.isFinite(curItem.at) ? curItem.at : -Infinity,
+    );
+    if (itemAgeAt < cutoff) {
       if (curItem.limitFallbackId && curItem.state === 'confirmed') {
         memory.pendingLimitAccepted = [...new Set([...(memory.pendingLimitAccepted ?? []), curItem.limitFallbackId])];
         memory.pendingLimitAcceptedMeta ??= {};
