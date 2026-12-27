@@ -466,6 +466,8 @@ async function receiptPass({ dir, path, target, board, rawBoard = board, reviews
   if (memory.day !== day) Object.assign(memory, { day, sent: 0 });
   const acks = new Map(board.handoffs.filter(h => h.mode === 'ack').map(h => [h.id, h]));
   const cutoff = now - options.maxAgeHours * HOUR;
+  const all = pending(board, target.agents, now, { ...options, receipts: true, directOnly: target.directOnly, since: Date.parse(target.since) || 0 });
+  const currentSessionAcks = new Set(all.map(m => receiptAckId(target, m.kind, m.id, m.createdAt, m.from, m.to)));
   function confirm(id, item) {
     const reply = acks.get(id);
     if (!reply || reply.fromAgent !== item.to || reply.toAgent !== item.from) return false;
@@ -473,7 +475,17 @@ async function receiptPass({ dir, path, target, board, rawBoard = board, reviews
     if (!Number.isFinite(at) || at < (item.at ?? item.created)) return false;
     const { reason: _reason, ...rest } = item;
     items[id] = { ...rest, state: 'confirmed', confirmedAt: at };
-    if (at >= (memory.lastReceipt?.at ?? 0)) memory.lastReceipt = { id: item.id, at };
+    const isCurrent = currentSessionAcks.has(id) || receiptMatchesSession(id, item, target);
+    const entrySession = typeof item.session === 'string' ? item.session : (isCurrent ? sessionId : null);
+    if (entrySession) {
+      memory.lastReceipts ??= {};
+      if (at >= (memory.lastReceipts[entrySession]?.at ?? 0)) {
+        memory.lastReceipts[entrySession] = { id: item.id, at };
+      }
+    }
+    if (isCurrent && (memory.lastReceipt?.session !== sessionId || at >= (memory.lastReceipt?.at ?? 0))) {
+      memory.lastReceipt = { id: item.id, at, session: sessionId };
+    }
     dirty = true;
     return true;
   }
@@ -492,7 +504,6 @@ async function receiptPass({ dir, path, target, board, rawBoard = board, reviews
     }
     if (item.created < cutoff) { delete items[id]; dirty = true; }
   }
-  const all = pending(board, target.agents, now, { ...options, receipts: true, directOnly: target.directOnly, since: Date.parse(target.since) || 0 });
   const migratedAccepted = migrating ? legacyAcceptedAcks(target, legacySnapshot, board, rawBoard, options) : null;
   const trustedLimitAccepted = board.trustedLimitAccepted instanceof Map ? board.trustedLimitAccepted : null;
   const limitFallbacksByHandoffId = new Map();
@@ -507,11 +518,9 @@ async function receiptPass({ dir, path, target, board, rawBoard = board, reviews
     }
   }
   const provenLimitIdentities = {};
-  const currentSessionAcks = new Set();
   const due = [];
   for (const m of all) {
     const ack = receiptAckId(target, m.kind, m.id, m.createdAt, m.from, m.to);
-    currentSessionAcks.add(ack);
     const entry = items[ack];
     const identity = m.kind === 'handoff' ? receiptIdentity(target, 'handoff', m.id, m.createdAt, m.from, m.to) : null;
     const ledgerAcceptedAt = trustedLimitAccepted && identity ? trustedLimitAccepted.get(identity) : undefined;

@@ -1088,3 +1088,51 @@ test('regression: switching a route from Codex to Antigravity with the same ID a
   const settled = await step(sendOk);
   assert.equal(settled.action, 'none');
 });
+
+test('regression: late old-session acknowledgement does not overwrite or appear as current session lastReceipt diagnostics', async (t) => {
+  const { dir, configure, handoff, sent, step } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const baseRoute = {
+    name: 'ag-last-receipt',
+    via: 'antigravity',
+    conversation: 'conv-receipt-1',
+    agents: ['antigravity'],
+    directOnly: true,
+  };
+  configure([baseRoute]);
+  handoff('old-conv-msg', { fromAgent: 'codex', toAgent: 'antigravity', goal: 'Delivered to conv 1' });
+
+  const sendOk = async (_, text) => { sent.push(text); return { queued: true }; };
+  assert.equal((await step(sendOk)).action, 'queued');
+  const oldAck = sent[0].match(/wake-ack-[a-f0-9]+/)?.[0];
+  assert.ok(oldAck);
+
+  // Switch to conv-receipt-2 WITHOUT deleting route memory; conv-receipt-2 receives old-conv-msg too.
+  configure([{ ...baseRoute, conversation: 'conv-receipt-2' }]);
+  assert.equal((await step(sendOk)).action, 'queued');
+  const newAck = sent[1].match(/wake-ack-[a-f0-9]+/)?.[0];
+  assert.ok(newAck && newAck !== oldAck);
+
+  // Before conv-receipt-2 acknowledges anything, a late acknowledgement arrives for conv-receipt-1.
+  handoff(oldAck, { mode: 'ack', fromAgent: 'antigravity', toAgent: 'codex', createdAt: new Date(Date.now() + 5000).toISOString() });
+  await step(sendOk);
+  const [dryBeforeNewAck] = (await wake.pass(dir, { 'dry-run': true }, { send: async () => { throw new Error('dry'); } })).report;
+  assert.equal(dryBeforeNewAck.receipt, '', 'late old-session ack must not appear as current session lastReceipt');
+
+  // Now conv-receipt-2 acknowledges a newer item, and an even later old-session ack must not replace it.
+  handoff('new-conv-msg', { fromAgent: 'codex', toAgent: 'antigravity', goal: 'Second item on conv 2' });
+  assert.equal((await step(sendOk)).action, 'queued');
+  const newAck2 = sent[2].match(/wake-ack-[a-f0-9]+/)?.[0];
+  assert.ok(newAck2);
+  handoff(newAck2, { mode: 'ack', fromAgent: 'antigravity', toAgent: 'codex', createdAt: new Date(Date.now() + 1000).toISOString() });
+  await step(sendOk);
+
+  const [dryAfterNewAck] = (await wake.pass(dir, { 'dry-run': true }, { send: async () => { throw new Error('dry'); } })).report;
+  assert.match(dryAfterNewAck.receipt, /Last receipt · new-conv-msg ·/, 'current session must display its own confirmed last receipt');
+  assert.doesNotMatch(dryAfterNewAck.receipt, /old-conv-msg/);
+});

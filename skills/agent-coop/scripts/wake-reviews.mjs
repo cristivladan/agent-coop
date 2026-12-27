@@ -668,6 +668,7 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
   board.trustedLimitAccepted = trustedLimitAccepted;
   const legacyFallbackAt = new Map();
   board.legacyFallbackAt = legacyFallbackAt;
+  const previousItems = previous.items ?? {};
   const fallbackIdentity = (h) => receiptIdentity(target, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent);
   const maxPerDay = target.reviewPool.maxPerDay ?? options.maxPerDay;
   const pushFallback = (job, at, row, { limitAcceptedAt, limitAcceptedIdentity } = {}) => {
@@ -676,6 +677,7 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     const receipts = Boolean(receiptSessionId(target)) && !waitingFor;
     const fallback = receipts
       ? ((typeof limitAcceptedIdentity === 'string' && job.handoffs.find(h => fallbackIdentity(h) === limitAcceptedIdentity))
+        || job.handoffs.find(h => Object.hasOwn(previousItems, handoffAckId(h)))
         || (legacyMemory ? job.handoffs.at(-1) : job.handoffs[0]))
       : job.handoffs.findLast(h => !waitingFor || waitingFor.includes(h.toAgent));
     if (fallback) {

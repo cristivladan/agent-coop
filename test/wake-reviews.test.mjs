@@ -3291,3 +3291,73 @@ test('regression: pre-upgrade Codex stuck entry without reason or queued flag is
   assert.equal(recovered.reviews.find(r => r.sha === sha)?.state, 'reviewed');
   assert.equal(sent.length, 0);
 });
+
+test('regression: unproven multi-handoff fallback failing with ENOENT during legacy migration preserves selected handoff, retry backoff, and attempt count', async t => {
+  const { dir, configure, put, request, step, sent } = fixture(t);
+  const { cwd, commits: [sha] } = repository(dir, 1);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const base = Date.now();
+  const legacyAt = base - 5000;
+  const today = new Date(base).toISOString().slice(0, 10);
+  configure([{
+    name: 'ag-multi-enoent',
+    via: 'antigravity',
+    conversation: 'conv-multi-enoent-1',
+    agents: ['antigravity'],
+    reviewPool: { ...pool, since: new Date(base - 30_000).toISOString(), maxPerDay: 1 },
+  }], { retryMin: 5, maxTries: 2 });
+  // Two review handoffs grouped under one review job; legacy memory has an UNPROVEN/mismatched work hash.
+  request('pr94-first', { fromAgent: 'codex', toAgent: 'antigravity', commitSha: sha, goal: 'Review PR #94 first', createdAt: new Date(legacyAt - 4000).toISOString() });
+  request('pr94-last', { fromAgent: 'codex', toAgent: 'antigravity', commitSha: sha, goal: 'Review PR #94 last', createdAt: new Date(legacyAt - 2000).toISOString() });
+  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+  put('wake/ag-multi-enoent.json', {
+    work: '0000000000000000',
+    tries: 1,
+    at: legacyAt,
+    day: today,
+    sent: 1,
+    conversation: 'conv-multi-enoent-1',
+  });
+  put('wake/reviews/ag-multi-enoent.json', { day: today, sent: 1, items: {} });
+
+  let attempts = 0;
+  const failEnoent = async (_, text) => {
+    attempts++;
+    sent.push(text);
+    throw Object.assign(new Error('missing language_server.exe'), { code: 'ENOENT' });
+  };
+
+  // Pass 1 (migration): legacyMemory selects pr94-last; ENOENT leaves it failed with tries=1.
+  const [pass1] = await step({ send: failEnoent }, { cwd });
+  assert.equal(pass1.action, 'failed');
+  assert.deepEqual(pass1.mail, ['pr94-last']);
+  assert.equal(attempts, 1);
+
+  // Pass 2 (immediately after, before retryMin): must keep pr94-last and respect backoff instead of switching to pr94-first.
+  const [pass2] = await step({ send: failEnoent }, { cwd });
+  assert.equal(pass2.action, 'failed');
+  assert.deepEqual(pass2.mail, ['pr94-last']);
+  assert.equal(attempts, 1, 'must not immediately send pr94-first and bypass retryMin backoff');
+
+  // Age pr94-last past retryMin: Pass 3 retries pr94-last and increments tries to 2 (reaching maxTries=2 -> stuck).
+  const memPath = join(dir, 'wake/ag-multi-enoent.json');
+  const mem = JSON.parse(readFileSync(memPath, 'utf8'));
+  for (const item of Object.values(mem.items)) item.at -= 6 * 60_000;
+  put('wake/ag-multi-enoent.json', mem);
+
+  const [pass3] = await step({ send: failEnoent }, { cwd });
+  assert.equal(pass3.action, 'stuck');
+  assert.deepEqual(pass3.mail, ['pr94-last']);
+  assert.equal(attempts, 2);
+  const finalMem = JSON.parse(readFileSync(memPath, 'utf8'));
+  assert.equal(Object.keys(finalMem.items).length, 1, 'must not create a duplicate item for pr94-first');
+  const only = Object.values(finalMem.items)[0];
+  assert.equal(only.id, 'pr94-last');
+  assert.equal(only.tries, 2);
+  assert.equal(only.state, 'stuck');
+});

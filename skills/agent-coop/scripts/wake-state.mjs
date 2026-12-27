@@ -179,7 +179,29 @@ export function wakeHealth(dir, name, now, target = null) {
         && !pending.some(i => i.state === beat.action)) {
       states.unshift(beat.why ? `${beat.action} (${beat.why})` : beat.action);
     }
-    const last = memory?.lastReceipt;
+    const sessionId = receiptSessionId(target);
+    let last = null;
+    if (sessionId) {
+      if (memory?.lastReceipts?.[sessionId]) {
+        last = memory.lastReceipts[sessionId];
+      } else if (memory?.lastReceipt) {
+        const legacyLast = memory.lastReceipt;
+        if (typeof legacyLast.session === 'string') {
+          if (legacyLast.session === sessionId) last = legacyLast;
+        } else {
+          const entries = Object.entries(memory.items ?? {});
+          const hasCurrentMatch = entries.some(([ack, i]) => receiptMatchesSession(ack, i, target)
+            && i.id === legacyLast.id && i.state === 'confirmed');
+          const hasForeignMatch = entries.some(([ack, i]) => !receiptMatchesSession(ack, i, target)
+            && i.id === legacyLast.id);
+          if (hasCurrentMatch || (!hasForeignMatch && entries.every(([ack, i]) => receiptMatchesSession(ack, i, target)))) {
+            last = legacyLast;
+          }
+        }
+      }
+    } else {
+      last = memory?.lastReceipt ?? null;
+    }
     return { service, delivery: [...new Set(states)].join(' / '),
       receipt: last ? 'Last receipt · ' + last.id + ' · ' + new Date(last.at).toISOString() : '' };
   } catch { return { service: 'Invalid worker state', delivery: '', receipt: '' }; }
