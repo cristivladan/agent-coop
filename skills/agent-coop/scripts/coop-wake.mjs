@@ -375,7 +375,7 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
   if (memory.day !== day) Object.assign(memory, { day, sent: 0 });
   // Compact any recovered WAL (including a torn trailing fragment from an earlier crash) before appending new records.
   if (hadWal && !dry) {
-    commitWakeMemory(path, memory, write);
+    commitWakeMemory(path, memory);
     dirty = false;
   }
   const acks = new Map(board.handoffs.filter(h => h.mode === 'ack').map(h => [h.id, h]));
@@ -467,7 +467,7 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
     .map(([, i]) => i);
   const idle = { action: open[0]?.state ?? 'none', mail: open.map(i => i.id), prs: [] };
   if (!due.length) {
-    if (dirty && !dry) commitWakeMemory(path, memory, write);
+    if (dirty && !dry) commitWakeMemory(path, memory);
     return idle;
   }
   const cli = fileURLToPath(new URL('./coop.mjs', import.meta.url));
@@ -570,7 +570,7 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
     }
     return { mail: deliveredMail, prs: [], action: lastAction, attempted };
   } finally {
-    if (dirty) commitWakeMemory(path, memory, write);
+    if (dirty) commitWakeMemory(path, memory);
   }
 }
 
@@ -654,7 +654,7 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
           recordLimitFallbackAccepted(dir, target.name, memory.pendingLimitAccepted, fallbackAcceptedAt);
           delete memory.pendingLimitAccepted;
           delete memory.pendingLimitAcceptedAt;
-          commitWakeMemory(path, memory, write);
+          commitWakeMemory(path, memory);
         } catch {
           pendingLimitFlushFailed = true;
         }

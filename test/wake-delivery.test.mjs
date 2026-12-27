@@ -9,7 +9,7 @@ import { test } from 'node:test';
 
 import * as wake from '../skills/agent-coop/scripts/coop-wake.mjs';
 import { deliver } from '../skills/agent-coop/scripts/wake-adapters.mjs';
-import { readWakeMemory } from '../skills/agent-coop/scripts/wake-state.mjs';
+import { commitWakeMemory, readWakeMemory } from '../skills/agent-coop/scripts/wake-state.mjs';
 
 const script = join(import.meta.dirname, '../skills/agent-coop/scripts/coop-wake.mjs');
 const status = join(import.meta.dirname, '../skills/agent-coop/scripts/coop-status.mjs');
@@ -1113,6 +1113,10 @@ test('regression: incremental durable persistence keeps cumulative serialized by
     const memPrefix = join(dir, 'wake', name + '.json');
     const origWrite = fs.writeFileSync;
     const origAppend = fs.appendFileSync;
+    const origOpen = fs.openSync;
+    const origWriteSync = fs.writeSync;
+    const origClose = fs.closeSync;
+    const trackedFds = new Set();
     let totalBytes = 0;
     let sawDurableSendingDuringSend = false;
     try {
@@ -1123,6 +1127,20 @@ test('regression: incremental durable persistence keeps cumulative serialized by
       fs.appendFileSync = (file, data, opts) => {
         if (typeof file === 'string' && file.startsWith(memPrefix)) totalBytes += Buffer.byteLength(String(data), 'utf8');
         return origAppend(file, data, opts);
+      };
+      fs.openSync = (file, flags, mode) => {
+        const fd = origOpen(file, flags, mode);
+        if (typeof file === 'string' && file.startsWith(memPrefix)) trackedFds.add(fd);
+        return fd;
+      };
+      fs.writeSync = (fd, ...rest) => {
+        const written = origWriteSync(fd, ...rest);
+        if (trackedFds.has(fd)) totalBytes += written;
+        return written;
+      };
+      fs.closeSync = (fd) => {
+        trackedFds.delete(fd);
+        return origClose(fd);
       };
       syncBuiltinESMExports();
 
@@ -1142,6 +1160,9 @@ test('regression: incremental durable persistence keeps cumulative serialized by
     } finally {
       fs.writeFileSync = origWrite;
       fs.appendFileSync = origAppend;
+      fs.openSync = origOpen;
+      fs.writeSync = origWriteSync;
+      fs.closeSync = origClose;
       syncBuiltinESMExports();
     }
     return totalBytes;
@@ -1149,6 +1170,7 @@ test('regression: incremental durable persistence keeps cumulative serialized by
 
   const bytes150 = await measureDrainBytes(150);
   const bytes600 = await measureDrainBytes(600);
+  assert.ok(bytes150 > 0, 'expected positive serialized byte measurement');
   // With incremental WAL + one final snapshot, 4x backlog writes ~4x bytes (quadratic whole-ledger writes are ~10x-16x).
   const ratio = bytes600 / bytes150;
   assert.ok(ratio < 5.5, `expected linear cumulative serialized bytes (~4x for 4x backlog), got ${ratio.toFixed(2)}x (${bytes150} -> ${bytes600})`);
@@ -1306,11 +1328,19 @@ test('regression: failed second batch WAL intent append does not poison finally 
 
   const memPath = join(dir, 'wake/ag-wal-eio.json');
   const walPath = memPath + '.wal';
-  const origAppend = fs.appendFileSync;
+  const origOpen = fs.openSync;
+  const origWriteSync = fs.writeSync;
+  const origClose = fs.closeSync;
+  const walFds = new Set();
   let walAppendCalls = 0;
   let firstPassSends = 0;
-  fs.appendFileSync = (file, data, opts) => {
-    if (file === walPath) {
+  fs.openSync = (file, flags, mode) => {
+    const fd = origOpen(file, flags, mode);
+    if (file === walPath) walFds.add(fd);
+    return fd;
+  };
+  fs.writeSync = (fd, ...rest) => {
+    if (walFds.has(fd)) {
       walAppendCalls++;
       // Allow batch 1 sending intent (1) and settled (2), fail batch 2 sending intent (3).
       if (walAppendCalls === 3) {
@@ -1319,7 +1349,11 @@ test('regression: failed second batch WAL intent append does not poison finally 
         throw err;
       }
     }
-    return origAppend(file, data, opts);
+    return origWriteSync(fd, ...rest);
+  };
+  fs.closeSync = (fd) => {
+    walFds.delete(fd);
+    return origClose(fd);
   };
   syncBuiltinESMExports();
   try {
@@ -1328,7 +1362,9 @@ test('regression: failed second batch WAL intent append does not poison finally 
       /simulated WAL append EIO/,
     );
   } finally {
-    fs.appendFileSync = origAppend;
+    fs.openSync = origOpen;
+    fs.writeSync = origWriteSync;
+    fs.closeSync = origClose;
     syncBuiltinESMExports();
   }
 
@@ -1465,5 +1501,180 @@ test('regression: newline-terminated malformed final WAL record fails closed ins
 
   // A complete non-object JSON record must also fail closed.
   writeFileSync(walPath, validLine + '\nnull\n');
-  assert.throws(() => readWakeMemory(memPath, {}), /\.wal: invalid JSON/);
+  assert.throws(() => readWakeMemory(memPath, {}), /\.wal: invalid (?:JSON|record)/);
+});
+
+test('regression: structurally invalid WAL objects fail closed instead of skipping sending intents', async (t) => {
+  const { dir, put, step } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const route = { name: 'ag-schema-wal', via: 'antigravity', conversation: 'conv-schema-wal', agents: ['antigravity'], directOnly: true };
+  put('wake.json', JSON.stringify({ targets: [route], options: { ...options, maxPerDay: 10 } }));
+  put('mail.jsonl', JSON.stringify({ id: 'schema-1', to: 'antigravity', from: 'codex', kind: 'question', text: 'do not replay', at: now - 3000 }) + '\n');
+
+  const memPath = join(dir, 'wake/ag-schema-wal.json');
+  const walPath = memPath + '.wal';
+  mkdirSync(join(dir, 'wake'), { recursive: true });
+
+  const invalidRecords = [
+    '{"day":"2026-12-27","sent":2,"items":null}',
+    '{"day":"2026-12-27","sent":2}',
+    '{"day":"2026-12-27","sent":2,"items":[]}',
+    '{"day":"2026-12-27","sent":2,"items":{}}',
+    '{"day":"2026-12-27","sent":"two","items":{"wake-ack-1":{"id":"schema-1","state":"sending","at":1700000000000}}}',
+    '{"day":"bad-day","sent":1,"items":{"wake-ack-1":{"id":"schema-1","state":"sending","at":1700000000000}}}',
+    '{"items":{"wake-ack-1":null}}',
+    '{"items":{"wake-ack-1":{"id":"schema-1","state":"bogus","at":1700000000000}}}',
+    '{"items":{"wake-ack-1":{"id":"schema-1","state":"sending"}}}',
+  ];
+
+  for (const raw of invalidRecords) {
+    writeFileSync(walPath, raw + '\n');
+    assert.throws(
+      () => readWakeMemory(memPath, {}),
+      /\.wal: invalid record/,
+      `malformed WAL object must fail closed: ${raw}`,
+    );
+  }
+
+  // Verify pass() fails closed on {"day":"2026-12-27","sent":2,"items":null} and never replays delivery.
+  writeFileSync(walPath, '{"day":"2026-12-27","sent":2,"items":null}\n');
+  let sends = 0;
+  await assert.rejects(
+    () => step(async () => { sends++; return { queued: true }; }),
+    /\.wal: invalid record/,
+  );
+  assert.equal(sends, 0, 'pass must fail closed on structurally invalid WAL object without sending');
+});
+
+test('regression: WAL sending intents are fsynced before send() and compacted snapshot is fsynced and renamed before WAL unlink', async (t) => {
+  const { dir, put, step } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const route = { name: 'ag-fsync-order', via: 'antigravity', conversation: 'conv-fsync-order', agents: ['antigravity'], directOnly: true };
+  put('wake.json', JSON.stringify({ targets: [route], options: { ...options, maxPerDay: 10 } }));
+  put('mail.jsonl', JSON.stringify({ id: 'fsync-1', to: 'antigravity', from: 'codex', kind: 'question', text: 'durable order', at: now - 2000 }) + '\n');
+
+  const memPath = join(dir, 'wake/ag-fsync-order.json');
+  const walPath = memPath + '.wal';
+  const origOpen = fs.openSync;
+  const origWrite = fs.writeSync;
+  const origFsync = fs.fsyncSync;
+  const origClose = fs.closeSync;
+  const origRename = fs.renameSync;
+  const origUnlink = fs.unlinkSync;
+  const fdKinds = new Map();
+  const events = [];
+
+  fs.openSync = (file, flags, mode) => {
+    const fd = origOpen(file, flags, mode);
+    if (typeof file === 'string') {
+      if (file === walPath) fdKinds.set(fd, 'wal');
+      else if (file.startsWith(memPath + '.tmp.')) fdKinds.set(fd, 'tmp');
+      else if (file === memPath) fdKinds.set(fd, 'snapshot');
+    }
+    return fd;
+  };
+  fs.writeSync = (fd, ...rest) => {
+    const kind = fdKinds.get(fd);
+    if (kind) events.push(`${kind}:write`);
+    return origWrite(fd, ...rest);
+  };
+  fs.fsyncSync = (fd) => {
+    const kind = fdKinds.get(fd);
+    if (kind) events.push(`${kind}:fsync`);
+    return origFsync(fd);
+  };
+  fs.closeSync = (fd) => {
+    fdKinds.delete(fd);
+    return origClose(fd);
+  };
+  fs.renameSync = (from, to) => {
+    if (to === memPath) events.push('snapshot:rename');
+    return origRename(from, to);
+  };
+  fs.unlinkSync = (file) => {
+    if (file === walPath) events.push('wal:unlink');
+    return origUnlink(file);
+  };
+  syncBuiltinESMExports();
+  try {
+    const row = await step(async () => {
+      events.push('send');
+      return { queued: true };
+    });
+    assert.equal(row.action, 'queued');
+  } finally {
+    fs.openSync = origOpen;
+    fs.writeSync = origWrite;
+    fs.fsyncSync = origFsync;
+    fs.closeSync = origClose;
+    fs.renameSync = origRename;
+    fs.unlinkSync = origUnlink;
+    syncBuiltinESMExports();
+  }
+
+  const sendIdx = events.indexOf('send');
+  const firstWalWriteIdx = events.indexOf('wal:write');
+  const firstWalFsyncIdx = events.indexOf('wal:fsync');
+  const tmpWriteIdx = events.indexOf('tmp:write');
+  const tmpFsyncIdx = events.indexOf('tmp:fsync');
+  const renameIdx = events.indexOf('snapshot:rename');
+  const walUnlinkIdx = events.indexOf('wal:unlink');
+
+  assert.ok(firstWalWriteIdx !== -1 && firstWalFsyncIdx !== -1 && sendIdx !== -1, `expected WAL write+fsync before send, got ${JSON.stringify(events)}`);
+  assert.ok(firstWalWriteIdx < firstWalFsyncIdx && firstWalFsyncIdx < sendIdx, `sending intent must be written and fsynced before send(): ${JSON.stringify(events)}`);
+  assert.ok(tmpWriteIdx !== -1 && tmpFsyncIdx !== -1 && renameIdx !== -1 && walUnlinkIdx !== -1, `expected tmp write+fsync+rename before WAL unlink, got ${JSON.stringify(events)}`);
+  assert.ok(sendIdx < tmpWriteIdx && tmpWriteIdx < tmpFsyncIdx && tmpFsyncIdx < renameIdx && renameIdx < walUnlinkIdx, `snapshot must be fsynced and renamed before unlinking WAL: ${JSON.stringify(events)}`);
+
+  // If snapshot fsync fails during compaction, commitWakeMemory must leave the WAL intact instead of unlinking it.
+  writeFileSync(walPath, JSON.stringify({
+    day: new Date(now).toISOString().slice(0, 10),
+    sent: 1,
+    items: { 'wake-ack-keep': { id: 'fsync-keep', from: 'codex', to: 'antigravity', created: now - 2000, at: now - 1000, tries: 1, state: 'queued', queued: true, session: 'antigravity:conv-fsync-order' } },
+  }) + '\n');
+  let unlinkedWalOnFsyncFailure = false;
+  fs.openSync = (file, flags, mode) => {
+    const fd = origOpen(file, flags, mode);
+    if (typeof file === 'string' && file.startsWith(memPath + '.tmp.')) fdKinds.set(fd, 'tmp');
+    return fd;
+  };
+  fs.fsyncSync = (fd) => {
+    if (fdKinds.get(fd) === 'tmp') {
+      const err = new Error('simulated snapshot fsync EIO');
+      err.code = 'EIO';
+      throw err;
+    }
+    return origFsync(fd);
+  };
+  fs.closeSync = (fd) => {
+    fdKinds.delete(fd);
+    return origClose(fd);
+  };
+  fs.unlinkSync = (file) => {
+    if (file === walPath) unlinkedWalOnFsyncFailure = true;
+    return origUnlink(file);
+  };
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => commitWakeMemory(memPath, { day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} }), /simulated snapshot fsync EIO/);
+  } finally {
+    fs.openSync = origOpen;
+    fs.fsyncSync = origFsync;
+    fs.closeSync = origClose;
+    fs.unlinkSync = origUnlink;
+    syncBuiltinESMExports();
+  }
+  assert.equal(unlinkedWalOnFsyncFailure, false, 'WAL must not be unlinked when snapshot fsync fails');
+  assert.equal(existsSync(walPath), true, 'WAL must remain on disk when snapshot fsync fails');
 });

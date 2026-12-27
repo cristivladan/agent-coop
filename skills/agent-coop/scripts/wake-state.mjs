@@ -1,7 +1,93 @@
 // Local configuration, worker ownership and sanitized dashboard diagnostics.
 import { createHash, randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmdirSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+
+const VALID_WAL_STATES = new Set(['sending', 'queued', 'resumed', 'resume_failed', 'failed', 'unknown', 'unconfirmed', 'stuck', 'confirmed', 'reviewed']);
+const isPlainObject = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+const isTransientWinFs = (e) => e && ['EPERM', 'EBUSY', 'EACCES'].includes(e.code);
+
+function retryFs(fn, maxRetries = 12) {
+  let lastErr;
+  for (let i = 0; i < maxRetries; i++) {
+    try { return fn(); }
+    catch (err) {
+      lastErr = err;
+      if (!isTransientWinFs(err) || i === maxRetries - 1) throw err;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
+    }
+  }
+  throw lastErr;
+}
+
+function writeAllSync(fd, text) {
+  const buf = Buffer.from(text, 'utf8');
+  let offset = 0;
+  while (offset < buf.length) {
+    offset += writeSync(fd, buf, offset, buf.length - offset);
+  }
+}
+
+function syncDirectory(dir) {
+  let fd;
+  try {
+    fd = openSync(dir, 'r');
+    fsyncSync(fd);
+  } catch (e) {
+    if (!['EISDIR', 'EPERM', 'EACCES', 'EINVAL', 'EBADF'].includes(e.code)) throw e;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+function durableAtomicWriteJson(filePath, data) {
+  const dir = dirname(filePath);
+  mkdirSync(dir, { recursive: true });
+  const tmpPath = `${filePath}.tmp.${process.pid}.${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+  const content = JSON.stringify(data, null, 2) + '\n';
+  try {
+    const fd = openSync(tmpPath, 'wx');
+    try {
+      writeAllSync(fd, content);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    retryFs(() => renameSync(tmpPath, filePath));
+    syncDirectory(dir);
+  } catch (err) {
+    try { unlinkSync(tmpPath); } catch {}
+    throw err;
+  }
+}
+
+function validateWalRecord(rec, walName) {
+  if (!isPlainObject(rec)) throw new Error(walName + ': invalid record');
+  for (const k of Object.keys(rec)) {
+    if (!['day', 'sent', 'items'].includes(k)) throw new Error(walName + ': invalid record');
+  }
+  if (rec.day !== undefined && (typeof rec.day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(rec.day))) {
+    throw new Error(walName + ': invalid record');
+  }
+  if (rec.sent !== undefined && (!Number.isSafeInteger(rec.sent) || rec.sent < 0)) {
+    throw new Error(walName + ': invalid record');
+  }
+  if (!isPlainObject(rec.items)) throw new Error(walName + ': invalid record');
+  const entries = Object.entries(rec.items);
+  if (!entries.length) throw new Error(walName + ': invalid record');
+  for (const [ack, item] of entries) {
+    if (!ack || !isPlainObject(item)
+        || typeof item.id !== 'string' || !item.id
+        || typeof item.state !== 'string' || !VALID_WAL_STATES.has(item.state)
+        || !Number.isFinite(item.at)
+        || (item.created !== undefined && !Number.isFinite(item.created))
+        || (item.tries !== undefined && (!Number.isSafeInteger(item.tries) || item.tries < 0))
+        || (item.from !== undefined && typeof item.from !== 'string')
+        || (item.to !== undefined && typeof item.to !== 'string')) {
+      throw new Error(walName + ': invalid record');
+    }
+  }
+}
 
 export function readJson(file, fallback) {
   try { return JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, '')); }
@@ -23,6 +109,7 @@ export function readWakeMemory(path, fallback) {
     if (e.code !== 'ENOENT') throw e;
   }
   if (!rawWal) return base ?? fallback;
+  const walName = path.split(/[\\/]/).pop() + '.wal';
   const lines = rawWal.split('\n');
   let applied = false;
   for (let idx = 0; idx < lines.length; idx++) {
@@ -34,39 +121,59 @@ export function readWakeMemory(path, fallback) {
       // Ignore only an unterminated trailing fragment from a crash mid-append before send();
       // fail closed on any complete (newline-terminated) or mid-file corrupted record.
       if (idx === lines.length - 1) break;
-      throw new Error(path.split(/[\\/]/).pop() + '.wal: invalid JSON');
+      throw new Error(walName + ': invalid JSON');
     }
-    if (!rec || typeof rec !== 'object' || Array.isArray(rec)) {
-      throw new Error(path.split(/[\\/]/).pop() + '.wal: invalid JSON');
+    validateWalRecord(rec, walName);
+    if (!isPlainObject(base)) base = {};
+    if (rec.day !== undefined) base.day = rec.day;
+    if (rec.sent !== undefined) base.sent = rec.sent;
+    if (!isPlainObject(base.items)) base.items = {};
+    Object.assign(base.items, rec.items);
+    if (base.pendingLimitAccepted?.length && Number.isFinite(base.at) && base.at > 0) {
+      base.pendingLimitAcceptedAt ??= base.at;
     }
-    if (!base || typeof base !== 'object') base = {};
-    if (typeof rec.day === 'string') base.day = rec.day;
-    if (Number.isSafeInteger(rec.sent)) base.sent = rec.sent;
-    if (rec.items && typeof rec.items === 'object' && !Array.isArray(rec.items)) {
-      base.items ??= {};
-      Object.assign(base.items, rec.items);
-      if (base.pendingLimitAccepted?.length && Number.isFinite(base.at) && base.at > 0) {
-        base.pendingLimitAcceptedAt ??= base.at;
-      }
-      delete base.work;
-      delete base.tries;
-      delete base.at;
-    }
+    delete base.work;
+    delete base.tries;
+    delete base.at;
     applied = true;
   }
   return applied ? base : (base ?? fallback);
 }
 
-/** Append an O(batch) durable record to the per-target WAL journal before or after send(). */
+/** Append and fsync an O(batch) durable record to the per-target WAL journal before or after send(). */
 export function appendWakeJournal(path, record) {
-  appendFileSync(path + '.wal', JSON.stringify(record) + '\n', 'utf8');
+  const walPath = path + '.wal';
+  validateWalRecord(record, walPath.split(/[\\/]/).pop());
+  const dir = dirname(walPath);
+  mkdirSync(dir, { recursive: true });
+  const created = !existsSync(walPath);
+  const fd = openSync(walPath, 'a');
+  try {
+    writeAllSync(fd, JSON.stringify(record) + '\n');
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  if (created) syncDirectory(dir);
 }
 
-/** Atomically compact target wake memory and remove the superseded WAL journal. */
-export function commitWakeMemory(path, memory, writeFn) {
-  writeFn(path, memory);
-  try { unlinkSync(path + '.wal'); }
-  catch (e) { if (e.code !== 'ENOENT') throw e; }
+/** Atomically write and fsync target wake memory, sync directory, then remove the superseded WAL journal. */
+export function commitWakeMemory(path, memory, writeFn = null) {
+  if (typeof writeFn === 'function') {
+    writeFn(path, memory);
+    const fd = openSync(path, 'r+');
+    try { fsyncSync(fd); } finally { closeSync(fd); }
+    syncDirectory(dirname(path));
+  } else {
+    durableAtomicWriteJson(path, memory);
+  }
+  const walPath = path + '.wal';
+  try {
+    retryFs(() => unlinkSync(walPath));
+    syncDirectory(dirname(walPath));
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e;
+  }
 }
 
 export const hasWakeJournal = (path) => existsSync(path + '.wal');
