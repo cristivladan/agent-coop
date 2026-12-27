@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { atomicWriteJson as save, readReviewsStrict, recordReview, validateReviewEvent } from './coop.mjs';
 import { spawnWithStdinTimeout } from './summon.mjs';
-import { readJson, readWakeMemory, receiptAckId, receiptIdentityTarget, receiptMatchesSession, receiptSessionId } from './wake-state.mjs';
+import { isValidReceiptSession, readJson, readWakeMemory, receiptAckId, receiptIdentityTarget, receiptMatchesSession, receiptSessionId } from './wake-state.mjs';
 import { codexPath } from './wake-adapters.mjs';
 
 const run = promisify(execFile);
@@ -663,7 +663,7 @@ function isValidLimitAcceptedEntry(val) {
     if (!isPlainObject(val.sessions)) return false;
     const entries = Object.entries(val.sessions);
     if (!entries.length) return false;
-    if (entries.some(([s, t]) => !s || !Number.isFinite(t))) return false;
+    if (entries.some(([s, t]) => !isValidReceiptSession(s) || !Number.isFinite(t))) return false;
   }
   return true;
 }
@@ -692,8 +692,22 @@ const isRetryableDiff = entry => entry?.state === 'diff-unavailable'
   && Number.isFinite(entry.nextRetryAt);
 
 export function scheduleReviews(args) {
+  const savedHandoffLen = args.board.handoffs.length;
+  const savedPathKeys = args.board.handoffPaths ? new Set(args.board.handoffPaths.keys()) : null;
+  const savedAwaiting = args.board.awaitingReceipt ? new Set(args.board.awaitingReceipt) : null;
+  const savedReviewLimit = args.board.reviewLimit;
   try { return scheduleJobs(args); }
   catch {
+    const added = args.board.handoffs.splice(savedHandoffLen);
+    if (args.board.handoffPaths && savedPathKeys) {
+      for (const h of added) {
+        if (!savedPathKeys.has(h)) args.board.handoffPaths.delete(h);
+      }
+    }
+    if (savedAwaiting) args.board.awaitingReceipt = savedAwaiting;
+    else delete args.board.awaitingReceipt;
+    if (savedReviewLimit !== undefined) args.board.reviewLimit = savedReviewLimit;
+    else delete args.board.reviewLimit;
     args.board.reviewError = 'Review state unavailable for ' + args.target.name + ' (inspect wake/reviews)';
     return [];
   }
@@ -955,6 +969,7 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
           }
         } else {
           pushFallback(job, state.limitFallbackAt?.[id] ?? acceptedAt, row);
+          if (sessionId) row.limitFallbackId = id;
         }
       }
       continue;

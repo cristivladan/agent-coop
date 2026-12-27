@@ -2693,7 +2693,8 @@ test('regression: upgrading real pre-PR Antigravity route flushes pendingLimitAc
   const limitAck = sent[0].match(/wake-ack-[a-f0-9]+/)?.[0];
   assert.ok(limitAck);
   const ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/ag-upgrade.json'), 'utf8'));
-  assert.equal(ledger.limitFallbackAccepted?.[limitId], legacyAt, 'pendingLimitAccepted must be flushed with original legacyAt');
+  assert.equal(ledger.limitFallbackAccepted?.[limitId]?.at, legacyAt, 'pendingLimitAccepted must be flushed preserving original legacyAt');
+  assert.ok(Number.isFinite(ledger.limitFallbackAccepted?.[limitId]?.sessions?.['antigravity:conv-upgrade-1']), 'post-upgrade receipt delivery must also record session coverage');
   const mem = JSON.parse(readFileSync(join(dir, 'wake/ag-upgrade.json'), 'utf8'));
   assert.equal(mem.pendingLimitAccepted, undefined, 'flushed pendingLimitAccepted must be cleared from target memory');
   assert.equal(mem.work, undefined);

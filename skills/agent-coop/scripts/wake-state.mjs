@@ -61,6 +61,13 @@ function durableAtomicWriteJson(filePath, data) {
   }
 }
 
+export function isValidReceiptSession(s) {
+  if (typeof s !== 'string') return false;
+  if (s.startsWith('codex:')) return s.slice(6).trim().length > 0;
+  if (s.startsWith('antigravity:')) return s.slice(12).trim().length > 0;
+  return false;
+}
+
 function validateReceiptItem(ack, item, errName, { requireAt = false } = {}) {
   if (!ack || !isPlainObject(item)
       || typeof item.id !== 'string' || !item.id
@@ -74,7 +81,7 @@ function validateReceiptItem(ack, item, errName, { requireAt = false } = {}) {
       || (item.tries !== undefined && (!Number.isSafeInteger(item.tries) || item.tries < 0))
       || (item.from !== undefined && typeof item.from !== 'string')
       || (item.to !== undefined && typeof item.to !== 'string')
-      || (item.session !== undefined && (typeof item.session !== 'string' || !item.session))
+      || (item.session !== undefined && !isValidReceiptSession(item.session))
       || (item.limitFallbackId !== undefined && (typeof item.limitFallbackId !== 'string' || !/^[0-9a-f]{64}$/.test(item.limitFallbackId)))) {
     throw new Error(errName);
   }
@@ -108,7 +115,7 @@ function validatePendingLimitMeta(val, errName) {
       const entries = Object.entries(meta.sessions);
       if (!entries.length) throw new Error(errName);
       for (const [s, t] of entries) {
-        if (!s || !Number.isFinite(t) || t <= 0) throw new Error(errName);
+        if (!isValidReceiptSession(s) || !Number.isFinite(t) || t <= 0) throw new Error(errName);
       }
     }
   }

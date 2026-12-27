@@ -5922,3 +5922,208 @@ test('regression: WAL sending item with malformed non-string session fails valid
     );
   }
 });
+
+test('regression: review-ledger save failure in scheduleJobs rolls back pushed fallbacks so no untracked primary delivery causes duplicate pool launch on Antigravity or Codex', async (t) => {
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const cases = [
+    {
+      label: 'antigravity-save-eio',
+      route: { name: 'ag-save-eio', via: 'antigravity', conversation: 'conv-save-eio', agents: ['antigravity'], directOnly: true },
+      reviewer: 'antigravity',
+      fromAgent: 'codex',
+    },
+    {
+      label: 'codex-save-eio',
+      route: { name: 'cx-save-eio', via: 'codex', thread: 'thread-save-eio', agents: ['codex'], directOnly: true },
+      reviewer: 'codex',
+      fromAgent: 'antigravity',
+    },
+  ];
+
+  for (const c of cases) {
+    const { dir, put } = fixture(t);
+    const now = Date.now();
+    const sha = '1'.repeat(40);
+    const baseRoute = {
+      ...c.route,
+      reviewPool: { reviewer: c.reviewer, maxParallel: 2, base: 'origin/main', maxPerDay: 1 },
+    };
+    put('wake.json', JSON.stringify({ targets: [baseRoute], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+    mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+    const ledgerPath = join(dir, `wake/reviews/${c.route.name}.json`);
+    writeFileSync(ledgerPath, JSON.stringify({ day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} }));
+    put('handoffs/rev-save-1.json', { id: 'rev-save-1', fromAgent: c.fromAgent, toAgent: c.reviewer, mode: 'review', commitSha: sha, createdAt: new Date(now - 20_000).toISOString(), goal: 'Capped fallback hitting ledger save EIO' });
+
+    const origWriteFileSync = fs.writeFileSync;
+    fs.writeFileSync = (file, ...rest) => {
+      if (typeof file === 'string' && file.startsWith(ledgerPath + '.tmp.')) {
+        const err = new Error('simulated review ledger save EIO');
+        err.code = 'EIO';
+        throw err;
+      }
+      return origWriteFileSync(file, ...rest);
+    };
+    syncBuiltinESMExports();
+    let primarySends = 0;
+    let p1;
+    try {
+      [p1] = (await wake.pass(dir, {}, {
+        send: async () => { primarySends++; return { queued: true }; },
+      })).report;
+    } finally {
+      fs.writeFileSync = origWriteFileSync;
+      syncBuiltinESMExports();
+    }
+    assert.ok(p1.reviewError, `${c.label}: ledger save failure must report reviewError`);
+    assert.equal(primarySends, 0, `${c.label}: ledger save failure must roll back pushed fallback instead of delivering untracked to primary`);
+    assert.equal(p1.action, 'none');
+  }
+});
+
+test('regression: legacy numeric limitFallbackAccepted gains session coverage on receipt delivery so removing ACKed original does not requeue covered sibling on Antigravity or Codex', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const cases = [
+    {
+      label: 'antigravity-legacy-upgrade-cov',
+      route: { name: 'ag-leg-cov', via: 'antigravity', conversation: 'conv-leg-1', agents: ['antigravity'], directOnly: true },
+      sessionId: 'antigravity:conv-leg-1',
+      ns: ['antigravity', 'conv-leg-1'],
+      reviewer: 'antigravity',
+      fromAgent: 'codex',
+    },
+    {
+      label: 'codex-legacy-upgrade-cov',
+      route: { name: 'cx-leg-cov', via: 'codex', thread: 'thread-leg-1', agents: ['codex'], directOnly: true },
+      sessionId: 'codex:thread-leg-1',
+      ns: 'thread-leg-1',
+      reviewer: 'codex',
+      fromAgent: 'antigravity',
+    },
+  ];
+
+  for (const c of cases) {
+    const { dir, put } = fixture(t);
+    const now = Date.now();
+    const sha = '2'.repeat(40);
+    const jobId = createHash('sha256').update(JSON.stringify([c.fromAgent, c.reviewer, sha]).toLowerCase()).digest('hex');
+    const legacyAt = now - 60_000;
+    const route = {
+      ...c.route,
+      reviewPool: { reviewer: c.reviewer, maxParallel: 2, base: 'origin/main', maxPerDay: 5 },
+    };
+    put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+    mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+    const ledgerPath = join(dir, `wake/reviews/${c.route.name}.json`);
+    // Legacy numeric acceptance (no sessions map yet).
+    writeFileSync(ledgerPath, JSON.stringify({
+      day: new Date(now).toISOString().slice(0, 10),
+      sent: 1,
+      items: {},
+      limitFallbackAccepted: { [jobId]: legacyAt },
+    }));
+    const created1 = new Date(now - 30_000).toISOString();
+    const created2 = new Date(now - 20_000).toISOString();
+    put('handoffs/rev-leg-1.json', { id: 'rev-leg-1', fromAgent: c.fromAgent, toAgent: c.reviewer, mode: 'review', commitSha: sha, createdAt: created1, goal: 'Legacy original' });
+    put('handoffs/rev-leg-2.json', { id: 'rev-leg-2', fromAgent: c.fromAgent, toAgent: c.reviewer, mode: 'review', commitSha: sha, createdAt: created2, goal: 'Covered sibling' });
+
+    // Pass 1: delivers rev-leg-1 on receipt route and upgrades ledger entry to include session coverage while preserving legacyAt.
+    let primarySends = 0;
+    let poolLaunches = 0;
+    const [p1] = (await wake.pass(dir, {}, {
+      send: async () => { primarySends++; return { queued: true }; },
+      session: async () => { poolLaunches++; return JSON.stringify({ sha, verdict: 'approve', summary: 'duplicate' }); },
+    })).report;
+    assert.equal(p1.action, 'queued');
+    assert.deepEqual(p1.mail, ['rev-leg-1']);
+    assert.equal(primarySends, 1);
+    assert.equal(poolLaunches, 0);
+    const ledger1 = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+    assert.equal(ledger1.limitFallbackAccepted?.[jobId]?.at, legacyAt, `${c.label}: legacyAt must be preserved`);
+    assert.ok(Number.isFinite(ledger1.limitFallbackAccepted?.[jobId]?.sessions?.[c.sessionId]), `${c.label}: receipt delivery must add session coverage to legacy numeric acceptance`);
+
+    // Agent ACKs rev-leg-1 and rev-leg-1 disappears -> covered sibling rev-leg-2 MUST NOT be requeued!
+    const ack1 = 'wake-ack-' + createHash('sha256')
+      .update(JSON.stringify([c.ns, 'handoff', 'rev-leg-1', created1, c.fromAgent, c.reviewer]))
+      .digest('hex').slice(0, 16);
+    put(`handoffs/${ack1}.json`, { id: ack1, fromAgent: c.reviewer, toAgent: c.fromAgent, mode: 'ack', createdAt: new Date(Date.now() + 1000).toISOString(), goal: 'Received rev-leg-1' });
+    rmSync(join(dir, 'handoffs/rev-leg-1.json'));
+
+    const [p2] = (await wake.pass(dir, {}, {
+      send: async () => { primarySends++; return { queued: true }; },
+      session: async () => { poolLaunches++; return JSON.stringify({ sha, verdict: 'approve', summary: 'duplicate' }); },
+    })).report;
+    assert.equal(poolLaunches, 0);
+    assert.equal(primarySends, 1, `${c.label}: covered sibling rev-leg-2 must not be requeued after ACKed legacy original disappears`);
+    assert.equal(p2.action, 'none');
+  }
+});
+
+test('regression: WAL sending item with whitespace-only or empty adapter session fails validation fail-closed on Antigravity and Codex', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  for (const badSession of ['   ', 'codex:', 'codex:   ', 'antigravity:', 'antigravity:  ', 'other:abc']) {
+    const { dir, put } = fixture(t);
+    const now = Date.now();
+    const sha = '3'.repeat(40);
+    const jobId = createHash('sha256').update(JSON.stringify(['codex', 'antigravity', sha]).toLowerCase()).digest('hex');
+    const route = {
+      name: 'ag-bad-sess-str',
+      via: 'antigravity',
+      conversation: 'conv-bad-sess-str',
+      agents: ['antigravity'],
+      directOnly: true,
+      reviewPool: { reviewer: 'antigravity', maxParallel: 2, base: 'origin/main', maxPerDay: 5 },
+    };
+    put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+    mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+    writeFileSync(join(dir, 'wake/reviews/ag-bad-sess-str.json'), JSON.stringify({ day: new Date(now).toISOString().slice(0, 10), sent: 0, items: {} }));
+    const created1 = now - 60_000;
+    const ack1 = 'wake-ack-' + createHash('sha256')
+      .update(JSON.stringify([['antigravity', 'conv-bad-sess-str'], 'handoff', 'rev-ws-1', new Date(created1).toISOString(), 'codex', 'antigravity']))
+      .digest('hex').slice(0, 16);
+    put('handoffs/rev-ws-2.json', { id: 'rev-ws-2', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: sha, createdAt: new Date(now - 30_000).toISOString(), goal: 'Same-SHA sibling' });
+    writeFileSync(join(dir, 'wake/ag-bad-sess-str.json.wal'), JSON.stringify({
+      gen: 1,
+      day: new Date(now).toISOString().slice(0, 10),
+      sent: 1,
+      items: {
+        [ack1]: {
+          id: 'rev-ws-1',
+          from: 'codex',
+          to: 'antigravity',
+          created: created1,
+          at: now - 20_000,
+          tries: 1,
+          state: 'sending',
+          session: badSession,
+          limitFallbackId: jobId,
+        },
+      },
+    }) + '\n');
+
+    await assert.rejects(
+      () => wake.pass(dir, { 'dry-run': true }, {}),
+      /invalid record/,
+      `WAL item with malformed session ${JSON.stringify(badSession)} must fail validation fail-closed`,
+    );
+  }
+});
