@@ -307,15 +307,28 @@ function legacyAcceptedAcks(target, sessionId, memory, rawBoard, options) {
   if (!legacyPending.length || hash([legacyPending.map(m => m.id), null]) !== memory.work) return accepted;
 
   const countById = new Map();
-  const seenHandoffIds = new Set();
+  const handoffsById = new Map();
   const addId = (id) => { if (typeof id === 'string') countById.set(id, (countById.get(id) ?? 0) + 1); };
-  for (const h of rawHandoffs) { addId(h.id); seenHandoffIds.add(h.id); }
+  for (const h of rawHandoffs) {
+    addId(h.id);
+    if (typeof h.id === 'string') (handoffsById.get(h.id) ?? handoffsById.set(h.id, []).get(h.id)).push(h);
+  }
   for (const m of rawMail) addId(m.id);
+  const writesById = new Map();
   for (const e of rawEvents) {
-    if (e.type === 'handoff_written' && typeof e.id === 'string' && !seenHandoffIds.has(e.id)) {
-      seenHandoffIds.add(e.id);
+    if (e.type !== 'handoff_written' || typeof e.id !== 'string') continue;
+    const n = (writesById.get(e.id) ?? 0) + 1;
+    writesById.set(e.id, n);
+    const matching = handoffsById.get(e.id);
+    if (!matching || n > matching.length) {
       addId(e.id);
+      continue;
     }
+    const evAt = Date.parse(e.ts);
+    const sameIdentity = matching.some(h => (!e.fromAgent || e.fromAgent === h.fromAgent)
+      && (!e.toAgent || e.toAgent === h.toAgent)
+      && (!Number.isFinite(evAt) || Math.abs(evAt - Date.parse(h.createdAt)) <= 5000));
+    if (!sameIdentity) addId(e.id);
   }
   if (!legacyPending.every(m => countById.get(m.id) === 1)) return accepted;
   for (const m of legacyPending) {

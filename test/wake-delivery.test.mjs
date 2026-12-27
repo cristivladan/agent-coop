@@ -644,6 +644,48 @@ test('legacy migration does not drop an unread mail when a delivered handoff sha
   assert.equal(Object.values(mem.items).some(i => i.migrated), false, 'deleted handoff with same ID must not suppress unread mail');
 });
 
+test('legacy migration rejects ID reuse when a deleted handoff and its surviving replacement both have write events before legacyAt', async (t) => {
+  const { dir, configure, handoff, put, sent, step } = fixture(t);
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const legacyAt = now - 10_000;
+  const day = new Date(now).toISOString().slice(0, 10);
+  configure([{
+    name: 'ag-reused-handoff',
+    via: 'antigravity',
+    conversation: 'conv-reused-h-1',
+    agents: ['antigravity'],
+    directOnly: true,
+  }]);
+  mkdirSync(join(dir, 'wake'), { recursive: true });
+  const originalTs = new Date(legacyAt - 8000).toISOString();
+  const replacementTs = new Date(legacyAt - 2000).toISOString();
+  // Original handoff "reuse-1" was delivered and deleted; replacement "reuse-1" survives on disk.
+  // Both write events predate legacyAt.
+  handoff('reuse-1', { fromAgent: 'codex', toAgent: 'antigravity', createdAt: replacementTs, goal: 'unread replacement handoff' });
+  put('events.jsonl', [
+    JSON.stringify({ ts: originalTs, type: 'handoff_written', id: 'reuse-1', fromAgent: 'codex', toAgent: 'antigravity' }),
+    JSON.stringify({ ts: replacementTs, type: 'handoff_written', id: 'reuse-1', fromAgent: 'codex', toAgent: 'antigravity' }),
+  ].join('\n') + '\n');
+  const legacyWork = createHash('sha256').update(JSON.stringify([['reuse-1'], null])).digest('hex').slice(0, 16);
+  put('wake/ag-reused-handoff.json', { work: legacyWork, tries: 1, at: legacyAt, day, sent: 1 });
+
+  const sendAg = async (_, text) => { sent.push(text); return { queued: true }; };
+  const row = await step(sendAg);
+  assert.equal(row.action, 'queued');
+  assert.deepEqual(row.mail, ['reuse-1']);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], /unread replacement handoff/);
+  const mem = JSON.parse(readFileSync(join(dir, 'wake/ag-reused-handoff.json'), 'utf8'));
+  assert.equal(Object.values(mem.items).some(i => i.migrated), false, 'reused handoff ID across two write events must not suppress replacement');
+});
+
 test('legacy migration handles a large unmatched backlog in linear time without dropping unread items', async (t) => {
   const { dir, configure, put, sent, step } = fixture(t);
   const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
