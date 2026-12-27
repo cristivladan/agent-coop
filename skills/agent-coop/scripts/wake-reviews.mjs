@@ -648,10 +648,34 @@ async function runReview({ dir, cwd, job, target, config, session }) {
 // An unreadable job ledger may contain an outstanding launch. Preserve
 // the evidence and hold only this pool. Never reset it or replay the jobs.
 const jobStates = new Set(['running', 'unknown', 'reviewed', 'failed', 'diff-unavailable', 'needs-review']);
+const isPlainObject = v => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+function isValidLimitAcceptedEntry(val) {
+  if (Number.isFinite(val)) return true;
+  if (!isPlainObject(val)) return false;
+  for (const k of Object.keys(val)) {
+    if (k !== 'at' && k !== 'sessions') return false;
+  }
+  const hasAt = val.at !== undefined;
+  const hasSessions = val.sessions !== undefined;
+  if (!hasAt && !hasSessions) return false;
+  if (hasAt && !Number.isFinite(val.at)) return false;
+  if (hasSessions) {
+    if (!isPlainObject(val.sessions)) return false;
+    const entries = Object.entries(val.sessions);
+    if (!entries.length) return false;
+    if (entries.some(([s, t]) => !s || !Number.isFinite(t))) return false;
+  }
+  return true;
+}
 function loadJobs(file) {
   const state = readJson(file, { items: {} });
-  if (!state?.items || typeof state.items !== 'object' || Array.isArray(state.items)
+  if (!isPlainObject(state) || !isPlainObject(state.items)
       || (state.day !== undefined && (!Number.isSafeInteger(state.sent) || state.sent < 0))
+      || (state.limitFallbackAt !== undefined && (!isPlainObject(state.limitFallbackAt)
+        || Object.entries(state.limitFallbackAt).some(([id, at]) => !id || !Number.isFinite(at))))
+      || (state.limitFallbackAccepted !== undefined && (!isPlainObject(state.limitFallbackAccepted)
+        || Object.entries(state.limitFallbackAccepted).some(([id, val]) => !id || !isValidLimitAcceptedEntry(val))))
+      || (state.superseded !== undefined && !isPlainObject(state.superseded))
       || Object.entries(state.items).some(([id, job]) => !/^[0-9a-f]{64}$/.test(id)
         || !jobStates.has(job?.state) || !Number.isFinite(job.at)
         || (job.reason !== undefined && !diffReasons.has(job.reason))

@@ -73,7 +73,8 @@ function validateReceiptItem(ack, item, errName, { requireAt = false } = {}) {
       || (item.created !== undefined && !Number.isFinite(item.created))
       || (item.tries !== undefined && (!Number.isSafeInteger(item.tries) || item.tries < 0))
       || (item.from !== undefined && typeof item.from !== 'string')
-      || (item.to !== undefined && typeof item.to !== 'string')) {
+      || (item.to !== undefined && typeof item.to !== 'string')
+      || (item.limitFallbackId !== undefined && (typeof item.limitFallbackId !== 'string' || !/^[0-9a-f]{64}$/.test(item.limitFallbackId)))) {
     throw new Error(errName);
   }
 }

@@ -5078,3 +5078,140 @@ test('regression: idle non-architect pass preserves architect PR throttle so tog
   assert.equal(p3.action, 'stuck', 'toggling architect off and back on must preserve PR throttle under maxTries=1');
   assert.equal(sends, 1, 'PR #601 must not be sent twice after idle non-architect pass');
 });
+
+test('regression: crash after primary acceptance before WAL settlement preserves limitFallbackId in intent and recovers acceptance on ACK without duplicate pool review', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const { dir, put } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const sha = '4'.repeat(40);
+  const route = {
+    name: 'ag-crash-ack',
+    via: 'antigravity',
+    conversation: 'conv-crash-ack',
+    agents: ['antigravity'],
+    directOnly: true,
+    architect: true,
+    reviewPool: { reviewer: 'antigravity', maxParallel: 2, base: 'origin/main', maxPerDay: 1 },
+  };
+  put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+  const reviewLedgerPath = join(dir, 'wake/reviews/ag-crash-ack.json');
+  writeFileSync(reviewLedgerPath, JSON.stringify({ day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} }));
+  const created1 = new Date(now - 20_000).toISOString();
+  put('handoffs/rev-crash-1.json', { id: 'rev-crash-1', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: sha, createdAt: created1, goal: 'Capped review before crash' });
+
+  // Pass 1: capture exact on-disk intent WAL inside send() (simulating SIGKILL immediately after primary acceptance,
+  // before settlement WAL or finally checkpoint can run).
+  const memPath = join(dir, 'wake/ag-crash-ack.json');
+  const walPath = memPath + '.wal';
+  let capturedWal = null;
+  await wake.pass(dir, {}, {
+    send: async () => {
+      capturedWal = readFileSync(walPath, 'utf8');
+      return { queued: true };
+    },
+  });
+  assert.ok(capturedWal, 'intent WAL must be durably written before send()');
+  // Restore exact post-send / pre-settlement crash disk state (no snapshot, no review-ledger acceptance, only intent WAL).
+  rmSync(memPath, { force: true });
+  writeFileSync(walPath, capturedWal);
+  writeFileSync(reviewLedgerPath, JSON.stringify({ day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} }));
+
+  // Agent sends valid ACK for rev-crash-1, a newer same-SHA sibling arrives, and pool cap rises to 5.
+  const ack1 = 'wake-ack-' + createHash('sha256')
+    .update(JSON.stringify([['antigravity', 'conv-crash-ack'], 'handoff', 'rev-crash-1', created1, 'codex', 'antigravity']))
+    .digest('hex').slice(0, 16);
+  put(`handoffs/${ack1}.json`, { id: ack1, fromAgent: 'antigravity', toAgent: 'codex', mode: 'ack', createdAt: new Date(now + 1000).toISOString(), goal: 'Received rev-crash-1' });
+  put('handoffs/rev-crash-2.json', { id: 'rev-crash-2', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: sha, createdAt: new Date(now + 2000).toISOString(), goal: 'Same-SHA sibling after crash' });
+  put('wake.json', JSON.stringify({
+    targets: [{ ...route, reviewPool: { ...route.reviewPool, maxPerDay: 5 } }],
+    options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 },
+  }));
+
+  // Dry-run must already see recovered acceptance on primary (never ready).
+  const [dryRow] = (await wake.pass(dir, { 'dry-run': true }, {})).report;
+  assert.equal((dryRow.reviews ?? []).find(r => r.sha === sha)?.state, 'primary', 'dry-run must recover acceptance from ACKed sending intent');
+
+  // Real pass must flush recovered acceptance to review ledger and MUST NOT launch duplicate pool review.
+  let poolLaunches = 0;
+  const [p2] = (await wake.pass(dir, {}, {
+    send: async () => ({ queued: true }),
+    session: async () => { poolLaunches++; return JSON.stringify({ sha, verdict: 'approve', summary: 'duplicate' }); },
+  })).report;
+  assert.equal(poolLaunches, 0, 'valid ACK after pre-settlement crash must prevent duplicate pool review for same-SHA sibling');
+  assert.equal((p2.reviews ?? []).find(r => r.sha === sha)?.state, 'primary');
+  const ledger = JSON.parse(readFileSync(reviewLedgerPath, 'utf8'));
+  const acceptedEntries = Object.values(ledger.limitFallbackAccepted ?? {});
+  assert.equal(acceptedEntries.length, 1, 'recovered acceptance must be persisted in review ledger');
+  assert.ok(Number.isFinite(acceptedEntries[0]?.sessions?.['antigravity:conv-crash-ack']));
+  const mem = JSON.parse(readFileSync(join(dir, 'wake/ag-crash-ack.json'), 'utf8'));
+  assert.equal(mem.items?.[ack1]?.limitFallbackId, undefined, 'recovered limitFallbackId must be cleared from item after ledger flush');
+});
+
+test('regression: array-valued limitFallbackAccepted in review ledger fails closed without clearing pendingLimitAccepted or launching duplicate review', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const { dir, put } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const sha = '5'.repeat(40);
+  const jobId = createHash('sha256').update(JSON.stringify(['codex', 'antigravity', sha]).toLowerCase()).digest('hex');
+  const route = {
+    name: 'ag-array-ledger',
+    via: 'antigravity',
+    conversation: 'conv-array-ledger',
+    agents: ['antigravity'],
+    directOnly: true,
+    architect: true,
+    reviewPool: { reviewer: 'antigravity', maxParallel: 2, base: 'origin/main', maxPerDay: 5 },
+  };
+  put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+  const reviewLedgerPath = join(dir, 'wake/reviews/ag-array-ledger.json');
+  // Corrupted array-valued limitFallbackAccepted in review ledger!
+  writeFileSync(reviewLedgerPath, JSON.stringify({ day: new Date(now).toISOString().slice(0, 10), sent: 0, items: {}, limitFallbackAccepted: [] }));
+  const memPath = join(dir, 'wake/ag-array-ledger.json');
+  writeFileSync(memPath, JSON.stringify({
+    day: new Date(now).toISOString().slice(0, 10),
+    sent: 1,
+    walGen: 1,
+    items: {},
+    pendingLimitAccepted: [jobId],
+    pendingLimitAcceptedMeta: { [jobId]: { sessions: { 'antigravity:conv-array-ledger': now - 5000 } } },
+  }));
+  put('handoffs/rev-arr.json', { id: 'rev-arr', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: sha, createdAt: new Date(now - 2000).toISOString(), goal: 'Review with corrupted ledger' });
+
+  let poolLaunches = 0;
+  const [p1] = (await wake.pass(dir, {}, {
+    send: async () => ({ queued: true }),
+    session: async () => { poolLaunches++; return JSON.stringify({ sha, verdict: 'approve', summary: 'duplicate' }); },
+  })).report;
+  assert.equal(poolLaunches, 0, 'corrupted array-valued review ledger must fail closed and never launch duplicate review');
+  assert.ok(p1.reviewError, 'corrupted array-valued review ledger must report reviewError');
+  const memAfterFail = JSON.parse(readFileSync(memPath, 'utf8'));
+  assert.deepEqual(memAfterFail.pendingLimitAccepted, [jobId], 'pendingLimitAccepted must NOT be cleared when review ledger has array-valued limitFallbackAccepted');
+  assert.ok(memAfterFail.pendingLimitAcceptedMeta?.[jobId], 'pendingLimitAcceptedMeta must remain intact until valid flush succeeds');
+
+  // Once the corrupted ledger is repaired, pendingLimitAccepted flushes cleanly and blocks duplicate pool runs.
+  writeFileSync(reviewLedgerPath, JSON.stringify({ day: new Date(now).toISOString().slice(0, 10), sent: 0, items: {} }));
+  const [p2] = (await wake.pass(dir, {}, {
+    send: async () => ({ queued: true }),
+    session: async () => { poolLaunches++; return JSON.stringify({ sha, verdict: 'approve', summary: 'duplicate' }); },
+  })).report;
+  assert.equal(poolLaunches, 0);
+  assert.equal((p2.reviews ?? []).find(r => r.sha === sha)?.state, 'primary');
+  const memAfterRepair = JSON.parse(readFileSync(memPath, 'utf8'));
+  assert.equal(memAfterRepair.pendingLimitAccepted, undefined);
+  const ledgerAfterRepair = JSON.parse(readFileSync(reviewLedgerPath, 'utf8'));
+  assert.ok(Number.isFinite(ledgerAfterRepair.limitFallbackAccepted?.[jobId]?.sessions?.['antigravity:conv-array-ledger']));
+});

@@ -526,8 +526,10 @@ async function reviewSnapshot(dir, targets, config, options, { listPrs = listPul
 }
 
 function savedSuperseded(dir, target) {
-  try { return readJson(join(dir, 'wake', 'reviews', target.name + '.json'), {}).superseded; }
-  catch { /* Handled by scheduleReviews. */ }
+  try {
+    const sup = readJson(join(dir, 'wake', 'reviews', target.name + '.json'), {}).superseded;
+    return sup && typeof sup === 'object' && !Array.isArray(sup) ? sup : undefined;
+  } catch { /* Handled by scheduleReviews. */ }
 }
 
 function resolveLiveAck(dir, id, acks, handoffPaths) {
@@ -726,6 +728,19 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
       }
     }
     if (item.created < cutoff) {
+      if (item.limitFallbackId && item.state === 'confirmed') {
+        memory.pendingLimitAccepted = [...new Set([...(memory.pendingLimitAccepted ?? []), item.limitFallbackId])];
+        memory.pendingLimitAcceptedMeta ??= {};
+        const cur = memory.pendingLimitAcceptedMeta[item.limitFallbackId] ??= {};
+        const acceptAt = Number.isFinite(item.at) && item.at > 0 ? item.at : (Number.isFinite(item.confirmedAt) && item.confirmedAt > 0 ? item.confirmedAt : now);
+        const ownerSession = typeof item.session === 'string' && item.session ? item.session : sessionId;
+        if (ownerSession) {
+          cur.sessions ??= {};
+          cur.sessions[ownerSession] ??= acceptAt;
+        } else {
+          cur.at ??= acceptAt;
+        }
+      }
       if (memory.lastReceipt && typeof memory.lastReceipt.session !== 'string'
           && memory.lastReceipt.id === item.id && item.state === 'confirmed' && item.confirmedAt === memory.lastReceipt.at) {
         const ownerSession = typeof item.session === 'string'
@@ -955,10 +970,20 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
           if (memory.sent >= options.maxPerDay) return { mail: batchIds, prs: batchPrNums, action: 'limit' };
           if (!canDeliver(target)) return { mail: batchIds, prs: batchPrNums, action: 'unreachable', why: unreachableReason(target) };
         }
+        const limitFallbackByHandoff = new Map();
+        if (isArchitect && reviews.length) {
+          for (const r of reviews) {
+            if (r.state === 'limit' && r.fallback === 'primary' && r.limitFallbackId && r.ids?.length) {
+              for (const hid of r.ids) limitFallbackByHandoff.set(hid, r.limitFallbackId);
+            }
+          }
+        }
         const sendingEntries = {};
         for (const m of batch) {
+          const fallbackId = m.kind === 'handoff' ? limitFallbackByHandoff.get(m.id) : undefined;
           sendingEntries[m.ack] = { id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt),
-            at: batchNow, tries: (items[m.ack]?.tries ?? 0) + 1, state: 'sending', session: sessionId };
+            at: batchNow, tries: (items[m.ack]?.tries ?? 0) + 1, state: 'sending', session: sessionId,
+            ...(fallbackId ? { limitFallbackId: fallbackId } : {}) };
         }
         const nextSent = memory.sent + 1;
         // Append O(batch) sending intent (including PR throttle when untested PRs ride with this batch) before mutating
@@ -984,9 +1009,13 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
           if (action === 'failed') {
             item.reason = 'launch-failed';
             item.state = item.tries >= options.maxTries ? 'stuck' : 'failed';
+            delete item.limitFallbackId;
           } else {
             delete item.reason;
             item.state = action;
+            // Settlement records pendingLimitAccepted atomically on confirmed delivery; keep limitFallbackId only on ambiguous 'unknown'
+            // exits so a subsequent valid ACK can still recover primary acceptance.
+            if (action !== 'unknown') delete item.limitFallbackId;
           }
           settledEntries[m.ack] = item;
         }
@@ -1151,29 +1180,75 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
       const fallbackAcceptedAt = Number.isFinite(memory?.pendingLimitAcceptedAt) && memory.pendingLimitAcceptedAt > 0
         ? memory.pendingLimitAcceptedAt
         : Number.isFinite(memory?.at) && memory.at > 0 ? memory.at : now;
+      // Earlier routes and the GitHub lookup may have taken time. Recheck
+      // the verdict log immediately before recovering ACKs, scheduling, or enqueuing this route.
+      const snapshot = wakeSnapshot(dir, initial);
+      const snapshotAcks = new Map(snapshot.handoffs.filter(h => h.mode === 'ack').map(h => [h.id, h]));
+      const recoveredAckLimits = [];
+      if (memory?.items && typeof memory.items === 'object' && !Array.isArray(memory.items)) {
+        for (const [ack, item] of Object.entries(memory.items)) {
+          if (!item || typeof item.limitFallbackId !== 'string' || !item.limitFallbackId) continue;
+          if (item.state === 'failed' || item.state === 'stuck') continue;
+          let accepted = item.state === 'confirmed';
+          let replyAt = NaN;
+          if (!accepted) {
+            const reply = resolveLiveAck(dir, ack, snapshotAcks, snapshot.handoffPaths);
+            replyAt = reply ? Date.parse(reply.createdAt) : NaN;
+            const minAt = Number.isFinite(item.at) ? item.at : (Number.isFinite(item.created) ? item.created : -Infinity);
+            accepted = Boolean(reply && reply.fromAgent === item.to && reply.toAgent === item.from
+              && Number.isFinite(replyAt) && replyAt >= minAt);
+          }
+          if (!accepted) continue;
+          const acceptAt = Number.isFinite(item.at) && item.at > 0
+            ? item.at
+            : (Number.isFinite(item.confirmedAt) && item.confirmedAt > 0
+              ? item.confirmedAt
+              : (Number.isFinite(replyAt) && replyAt > 0 ? replyAt : now));
+          const entrySession = typeof item.session === 'string' && item.session ? item.session : receiptSessionId(receiptTarget);
+          recoveredAckLimits.push({ ack, id: item.limitFallbackId, at: acceptAt, session: entrySession });
+        }
+      }
       let pendingLimitFlushFailed = false;
-      // Flush any limit-fallback acceptances recovered from memory after a prior review-ledger write failure,
-      // including legacy Antigravity routes upgrading to per-ID receipt tracking.
-      if (!dry && memory?.pendingLimitAccepted?.length) {
+      // Flush any limit-fallback acceptances recovered from memory after a prior review-ledger write failure
+      // or a pre-settlement crash whose primary delivery was subsequently confirmed by a valid ACK.
+      if (!dry && (memory?.pendingLimitAccepted?.length || recoveredAckLimits.length)) {
         try {
-          const flushEntries = memory.pendingLimitAccepted.map(id => {
-            const meta = memory.pendingLimitAcceptedMeta?.[id];
-            return meta ? { id, ...meta } : { id, at: fallbackAcceptedAt };
-          });
+          const flushEntries = [
+            ...(memory?.pendingLimitAccepted ?? []).map(id => {
+              const meta = memory.pendingLimitAcceptedMeta?.[id];
+              return meta ? { id, ...meta } : { id, at: fallbackAcceptedAt };
+            }),
+            ...recoveredAckLimits.map(r => (r.session ? { id: r.id, sessions: { [r.session]: r.at } } : { id: r.id, at: r.at })),
+          ];
           recordLimitFallbackAccepted(dir, target.name, flushEntries, fallbackAcceptedAt);
           delete memory.pendingLimitAccepted;
           delete memory.pendingLimitAcceptedAt;
           delete memory.pendingLimitAcceptedMeta;
+          for (const r of recoveredAckLimits) delete memory.items[r.ack].limitFallbackId;
           commitWakeMemory(path, memory);
+          recoveredAckLimits.length = 0;
         } catch {
           pendingLimitFlushFailed = true;
         }
       }
-      const confirmedLimitIds = memory?.pendingLimitAccepted?.length ? new Set(memory.pendingLimitAccepted) : null;
-      const confirmedLimitMeta = memory?.pendingLimitAcceptedMeta ?? null;
-      // Earlier routes and the GitHub lookup may have taken time. Recheck
-      // the verdict log immediately before scheduling or enqueuing this route.
-      const snapshot = wakeSnapshot(dir, initial);
+      let confirmedLimitIds = memory?.pendingLimitAccepted?.length ? new Set(memory.pendingLimitAccepted) : null;
+      let confirmedLimitMeta = memory?.pendingLimitAcceptedMeta ? { ...memory.pendingLimitAcceptedMeta } : null;
+      if (recoveredAckLimits.length) {
+        confirmedLimitIds ??= new Set();
+        confirmedLimitMeta ??= {};
+        for (const r of recoveredAckLimits) {
+          confirmedLimitIds.add(r.id);
+          const prev = confirmedLimitMeta[r.id];
+          const next = prev ? { ...(Number.isFinite(prev.at) ? { at: prev.at } : {}), ...(prev.sessions ? { sessions: { ...prev.sessions } } : {}) } : {};
+          if (r.session) {
+            next.sessions ??= {};
+            next.sessions[r.session] ??= r.at;
+          } else {
+            next.at ??= r.at;
+          }
+          confirmedLimitMeta[r.id] = next;
+        }
+      }
       const routing = snapshot.reviewError ? { ...target, reviewPool: undefined } : target;
       const board = splitForDelivery(dir, snapshot, routing, now, options, openPrHeads, config.repo);
       if (pendingLimitFlushFailed) board.reviewError ??= 'Review state update failed for ' + target.name;
