@@ -18,7 +18,7 @@ import { claimWorker, isLegacyDeliveryMemory, loadWakeConfig, readJson, receiptS
 import { syncState } from './coop-sync.mjs';
 import { atomicWriteJson as write } from './coop.mjs';
 import { canDeliver, codexActivity, deliver, unreachableReason } from './wake-adapters.mjs';
-import { deliveryKey, recordLimitFallbackAccepted, reviewKeys, scheduleReviews, splitReviews } from './wake-reviews.mjs';
+import { deliveryKey, pendingReviewPrs, recordLimitFallbackAccepted, reviewKeys, scheduleReviews, splitReviews } from './wake-reviews.mjs';
 
 export { canDeliver, deliver };
 
@@ -56,9 +56,8 @@ export function readBoard(dir) {
 
 // A damaged review log disables automatic verdicts. Ordinary messages
 // and manual wait must still reach their recipients.
-function wakeSnapshot(dir) {
-  const board = readBoard(dir);
-  try { return { ...board, reviewed: reviewKeys(dir) }; }
+function wakeSnapshot(dir, board = readBoard(dir)) {
+  try { return { ...board, reviewed: reviewKeys(dir), reviewError: undefined }; }
   catch { return { ...board, reviewed: new Set(), reviewError: 'Review log unavailable' }; }
 }
 
@@ -209,10 +208,84 @@ function stateDir(flags) {
   return join(common, 'agent-coop');
 }
 
-async function openPrs(config) {
-  if (!config.repo) return [];
-  const { stdout } = await run('gh', ['pr', 'list', '-R', config.repo, '--limit', '50', '--json', 'number,headRefOid,labels,title'], { timeout: 60_000, windowsHide: true });
-  return JSON.parse(stdout).filter((p) => !(config.skipPrs ?? []).includes(p.number));
+export async function listPullRequests(config, numbers, architect, execute = run) {
+  const rows = [];
+  if (architect) {
+    try {
+      const { stdout } = await execute('gh', ['pr', 'list', '-R', config.repo, '--limit', '50', '--json', 'number,headRefOid,labels,title'], { timeout: 60_000, windowsHide: true });
+      rows.push(...JSON.parse(stdout));
+    } catch { /* The targeted review lookup can still succeed. */ }
+  }
+  // Absence from the open list never proves closure. Query only outstanding
+  // review numbers, using the local repository and validated integers.
+  if (!/^[\w.-]+\/[\w.-]+$/.test(config.repo)) return rows;
+  const [owner, name] = config.repo.split('/');
+  const missing = numbers.filter(n => !rows.some(p => p.number === n));
+  for (let i = 0; i < missing.length; i += 50) {
+    const batch = missing.slice(i, i + 50);
+    const fields = batch.map(n => `p${n}:pullRequest(number:${n}){number state headRefOid mergedAt closedAt}`).join(' ');
+    const query = 'query($owner:String!,$name:String!){repository(owner:$owner,name:$name){' + fields + '}}';
+    // gh exits nonzero for partial GraphQL errors. A missing PR must
+    // not hide successful siblings or prevent the next batch from running.
+    let stdout;
+    try {
+      ({ stdout } = await execute('gh', ['api', 'graphql', '-f', 'query=' + query, '-f', 'owner=' + owner, '-f', 'name=' + name],
+        { timeout: 15000, windowsHide: true }));
+    } catch (error) { stdout = error.stdout; }
+    if (!stdout) break;
+    let repository;
+    try { repository = JSON.parse(stdout)?.data?.repository; } catch { continue; }
+    for (const n of batch) {
+      const p = repository?.['p' + n];
+      if (p?.number === n) rows.push({ ...p, reviewOnly: true });
+    }
+  }
+  return rows;
+}
+
+async function reviewSnapshot(dir, targets, config, options, { listPrs = listPullRequests, architect, persist } = {}) {
+  const board = wakeSnapshot(dir);
+  const closedPrs = new Map(), openPrHeads = new Map(), prs = [];
+  if (config?.repo) {
+    // Merges are final. Keep this evidence local across restarts and
+    // offline polls. Never cache CLOSED, since that PR can be reopened.
+    const repo = config.repo.toLowerCase();
+    const home = join(dir, 'wake', 'merged');
+    const file = n => join(home, hash([repo, n]) + '.json');
+    const valid = p => Number.isInteger(p?.number) && /^[a-f0-9]{40}$/i.test(p.headRefOid ?? '');
+    const pending = pendingReviewPrs(board, targets, Date.now(), options, repo, target => savedSuperseded(dir, target));
+    const numbers = pending.filter(n => {
+      const cached = json(file(n), null);
+      if (!valid(cached) || cached.repo !== repo || cached.number !== n || cached.state !== 'MERGED') return true;
+      closedPrs.set(n, cached);
+      return false;
+    });
+    if (architect || numbers.length) {
+      let rows = [];
+      try { rows = await listPrs(config, numbers, architect); } catch { /* Board only. */ }
+      for (const p of rows) {
+        if (!valid(p)) continue;
+        if (p.state === 'MERGED' || p.state === 'CLOSED') {
+          closedPrs.set(p.number, p);
+          if (persist && p.state === 'MERGED' && numbers.includes(p.number)) {
+            try {
+              mkdirSync(home, { recursive: true });
+              write(file(p.number), { repo, number: p.number, state: p.state, headRefOid: p.headRefOid, mergedAt: p.mergedAt });
+            } catch { /* The verified result still applies to this pass. */ }
+          }
+        } else if ((!p.state || p.state === 'OPEN') && !config.skipPrs?.includes(p.number)) {
+          openPrHeads.set(p.number, p.headRefOid.toLowerCase());
+          if (architect && !p.reviewOnly) prs.push(p);
+        }
+      }
+    }
+  }
+  return { snapshot: { ...board, closedPrs, reviewRepo: config?.repo }, openPrHeads, prs };
+}
+
+function savedSuperseded(dir, target) {
+  try { return readJson(join(dir, 'wake', 'reviews', target.name + '.json'), {}).superseded; }
+  catch { /* Handled by scheduleReviews. */ }
 }
 
 // Identify items with concrete evidence of prior legacy delivery by full receipt identity
@@ -259,12 +332,7 @@ function legacyAcceptedAcks(dir, target, sessionId, memory, board, options, cand
 
 function splitForDelivery(dir, board, target, now, options, openPrHeads, repo) {
   const sessionId = receiptSessionId(target);
-  let persistedSuperseded;
-  if (target.reviewPool) {
-    try {
-      persistedSuperseded = readJson(join(dir, 'wake', 'reviews', target.name + '.json'), {}).superseded;
-    } catch { /* Handled by scheduleReviews. */ }
-  }
+  const persistedSuperseded = target.reviewPool ? savedSuperseded(dir, target) : undefined;
   if (!sessionId) {
     const active = new Map(target.agents.map(a => [a, lastActive(board, [a])]));
     const consumed = h => {
@@ -417,7 +485,7 @@ function supersededNotice(jobs) {
   return superseded.length ? 'Superseded stale review skipped · ' + superseded.join(', ') : '';
 }
 
-export async function pass(dir, flags, { workers, send = deliver, tasks, session, listPrs = openPrs } = {}) {
+export async function pass(dir, flags, { workers, send = deliver, tasks, session, listPrs } = {}) {
   const syncOpts = flags.sync ? {
     stateDir: dir,
     cwd: flags.cwd ? resolve(flags.cwd) : process.cwd(),
@@ -453,14 +521,9 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
       }
       for (const { name } of targets) if (!workers.has(name)) workers.set(name, claimWorker(home, name));
     }
-    const snapshot = wakeSnapshot(dir);
-    let prs = [];
-    if (config.repo && targets.some((t) => (!architectConflict && t.architect) || t.reviewPool)) {
-      try { prs = await listPrs(config); } catch { /* Board only. */ }
-    }
-    const openPrHeads = new Map(prs
-      .filter((p) => Number.isInteger(p?.number) && /^[a-f0-9]{40}$/i.test(p?.headRefOid ?? ''))
-      .map((p) => [p.number, p.headRefOid.toLowerCase()]));
+    const { snapshot: initial, openPrHeads, prs } = await reviewSnapshot(dir, targets, config, options, {
+      listPrs, architect: !architectConflict && targets.some(t => t.architect), persist: !dry,
+    });
     const report = [];
     const finalHeartbeats = [];
     for (const target of targets) {
@@ -479,6 +542,9 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
         } catch { /* Keep pendingLimitAccepted in memory and pass it to scheduleReviews below. */ }
       }
       const confirmedLimitIds = memory?.pendingLimitAccepted?.length ? new Set(memory.pendingLimitAccepted) : null;
+      // Earlier routes and the GitHub lookup may have taken time. Recheck
+      // the verdict log immediately before scheduling or enqueuing this route.
+      const snapshot = wakeSnapshot(dir, initial);
       const routing = snapshot.reviewError ? { ...target, reviewPool: undefined } : target;
       const board = splitForDelivery(dir, snapshot, routing, now, options, openPrHeads, config.repo);
       const reviews = routing.reviewPool && !(architectConflict && target.architect)
@@ -656,20 +722,21 @@ async function main(argv) {
         } catch { /* Remote unavailable right now; keep checking local board and retry next tick. */ }
       }
       const now = Date.now();
-      let board = wakeSnapshot(dir);
       let config;
       try { config = loadWakeConfig(dir); } catch { /* wait also works without a valid local service. */ }
       const options = { ...DEFAULTS, ...config?.options };
+      const targets = config?.targets.filter(t => !t.paused && t.agents.some(a => agents.includes(a))) ?? [];
+      const { snapshot, openPrHeads } = await reviewSnapshot(dir, targets, config, options);
+      let board = wakeSnapshot(dir, snapshot);
       const warnings = [];
       if (config && !board.reviewError) {
-        for (const target of config.targets) {
-          if (target.paused || !target.agents.some(a => agents.includes(a))) continue;
+        for (const target of targets) {
           if (!target.reviewPool || !wakeHealth(dir, target.name, now).service.startsWith('Running')) {
             board = splitReviews(board, target, now, options, { onlyVerdicts: true });
             continue;
           }
           try {
-            board = splitForDelivery(dir, board, target, now, options);
+            board = splitForDelivery(dir, board, target, now, options, openPrHeads, config.repo);
           } catch {
             // Local delivery state may become unreadable after the health check.
             warnings.push('Delivery state unavailable for ' + target.name);
