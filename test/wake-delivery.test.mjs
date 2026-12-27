@@ -796,3 +796,89 @@ test('fabricated limitFallbackAcceptedAt on a board handoff cannot suppress deli
     assert.match(sent.at(-1), /must still be delivered/);
   }
 });
+
+test('oversized first receipt item is marked stuck without exceeding notice bound or blocking normal items behind it', async (t) => {
+  const { dir, configure, put, sent, step } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  configure([{
+    name: 'ag-oversized',
+    via: 'antigravity',
+    conversation: 'conv-oversized-1',
+    agents: ['antigravity'],
+    directOnly: true,
+  }]);
+  const hugeId = 'oversized-' + 'x'.repeat(wake.MAX_RECEIPT_NOTICE_CHARS + 1000);
+  const now = Date.now();
+  put('mail.jsonl', [
+    JSON.stringify({ id: hugeId, to: 'antigravity', from: 'codex', kind: 'question', text: 'too large to fit argv', at: now - 4000 }),
+    JSON.stringify({ id: 'normal-after-huge', to: 'antigravity', from: 'codex', kind: 'question', text: 'normal item must deliver', at: now - 2000 }),
+  ].join('\n') + '\n');
+
+  const sendBounded = async (_, text) => {
+    assert.ok(text.length <= wake.MAX_RECEIPT_NOTICE_CHARS, `notice length ${text.length} exceeded bound`);
+    sent.push(text);
+    return { queued: true };
+  };
+  const row = await step(sendBounded);
+  assert.equal(row.action, 'queued');
+  assert.deepEqual(row.mail, ['normal-after-huge']);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], /normal-after-huge/);
+  const mem = JSON.parse(readFileSync(join(dir, 'wake/ag-oversized.json'), 'utf8'));
+  const stuckItem = Object.values(mem.items).find(i => i.id === hugeId);
+  assert.equal(stuckItem?.state, 'stuck');
+  assert.equal(stuckItem?.reason, 'oversized');
+});
+
+test('legacy migration does not treat an approximate timestamp match within five seconds as the same handoff identity', async (t) => {
+  const { dir, configure, handoff, put, sent, step } = fixture(t);
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const legacyAt = now - 10_000;
+  const day = new Date(now).toISOString().slice(0, 10);
+  configure([{
+    name: 'ag-near-ts',
+    via: 'antigravity',
+    conversation: 'conv-near-ts-1',
+    agents: ['antigravity'],
+    directOnly: true,
+  }]);
+  mkdirSync(join(dir, 'wake'), { recursive: true });
+  // One original write event at legacyAt - 4000, and a same-ID replacement created 2s later (within 5s)
+  // without a second write event. Must NOT suppress the unread replacement.
+  put('events.jsonl', JSON.stringify({
+    ts: new Date(legacyAt - 4000).toISOString(),
+    type: 'handoff_written',
+    id: 'near-1',
+    fromAgent: 'codex',
+    toAgent: 'antigravity',
+  }) + '\n');
+  handoff('near-1', {
+    fromAgent: 'codex',
+    toAgent: 'antigravity',
+    createdAt: new Date(legacyAt - 2000).toISOString(),
+    goal: 'replacement created 2s after original write event',
+  });
+  const legacyWork = createHash('sha256').update(JSON.stringify([['near-1'], null])).digest('hex').slice(0, 16);
+  put('wake/ag-near-ts.json', { work: legacyWork, tries: 1, at: legacyAt, day, sent: 1 });
+
+  const sendAg = async (_, text) => { sent.push(text); return { queued: true }; };
+  const row = await step(sendAg);
+  assert.equal(row.action, 'queued');
+  assert.deepEqual(row.mail, ['near-1']);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], /replacement created 2s after original write event/);
+  const mem = JSON.parse(readFileSync(join(dir, 'wake/ag-near-ts.json'), 'utf8'));
+  assert.equal(Object.values(mem.items).some(i => i.migrated), false);
+});

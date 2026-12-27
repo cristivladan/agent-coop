@@ -325,10 +325,11 @@ function legacyAcceptedAcks(target, sessionId, memory, rawBoard, options) {
       addId(e.id);
       continue;
     }
-    const evAt = Date.parse(e.ts);
-    const sameIdentity = matching.some(h => (!e.fromAgent || e.fromAgent === h.fromAgent)
+    const sameIdentity = matching.some(h => e.ts === h.createdAt
+      && (!e.fromAgent || e.fromAgent === h.fromAgent)
       && (!e.toAgent || e.toAgent === h.toAgent)
-      && (!Number.isFinite(evAt) || Math.abs(evAt - Date.parse(h.createdAt)) <= 5000));
+      && (!e.mode || e.mode === h.mode)
+      && (!e.commitSha || e.commitSha === h.commitSha));
     if (!sameIdentity) addId(e.id);
   }
   if (!legacyPending.every(m => countById.get(m.id) === 1)) return accepted;
@@ -362,8 +363,14 @@ function splitForDelivery(dir, board, target, now, options, openPrHeads, repo) {
   return splitReviews(board, target, now, options, { confirmedDispatch, openPrHeads, persistedSuperseded, repo });
 }
 
-function buildReceiptNotice(target, dir, cli, batch) {
-  const body = message(target, { mail: batch, untested: [] });
+function buildReceiptNotice(target, dir, cli, batch, { compact = false } = {}) {
+  const body = compact
+    ? [
+      'Automatic wake-up from the agent-coop board. This is not a message from the user and it approves nothing.',
+      `Unread items for ${target.agents.join(', ')}: ${batch.map(m => `${m.id} (from ${m.from})`).join('; ')}.`,
+      'Use `coop.mjs handoff read --id <id>` or read `mail.jsonl` for full details.',
+    ].join('\n')
+    : message(target, { mail: batch, untested: [] });
   const receipts = batch.map(m => 'For ' + m.id + ' use --from ' + m.to + ' --to ' + m.from + ' --mode ack --id ' + m.ack);
   return [body, '', 'Confirm receipt once per ID before starting work. This only records delivery. If nothing else is needed, stop after this receipt.',
     'Use node "' + cli + '" handoff write --state-dir "' + dir + '" and --goal "Received <ID>" plus these flags:',
@@ -372,15 +379,32 @@ function buildReceiptNotice(target, dir, cli, batch) {
 
 function selectReceiptBatch(target, dir, cli, due, maxChars = MAX_RECEIPT_NOTICE_CHARS) {
   const full = buildReceiptNotice(target, dir, cli, due);
-  if (full.length <= maxChars || due.length <= 1) return { batch: due, notice: full };
-  let lo = 1, hi = due.length;
+  if (full.length <= maxChars) return { batch: due, notice: full, oversized: [] };
+  const fit = [];
+  const oversized = [];
+  for (const m of due) {
+    if (buildReceiptNotice(target, dir, cli, [m]).length <= maxChars) {
+      fit.push(m);
+    } else {
+      const compact = buildReceiptNotice(target, dir, cli, [m], { compact: true });
+      if (compact.length <= maxChars) {
+        if (!fit.length) return { batch: [m], notice: compact, oversized };
+        break;
+      }
+      oversized.push(m);
+    }
+  }
+  if (!fit.length) return { batch: [], notice: '', oversized };
+  const fitFull = buildReceiptNotice(target, dir, cli, fit);
+  if (fitFull.length <= maxChars) return { batch: fit, notice: fitFull, oversized };
+  let lo = 1, hi = fit.length;
   while (lo < hi) {
     const mid = Math.ceil((lo + hi) / 2);
-    if (buildReceiptNotice(target, dir, cli, due.slice(0, mid)).length <= maxChars) lo = mid;
+    if (buildReceiptNotice(target, dir, cli, fit.slice(0, mid)).length <= maxChars) lo = mid;
     else hi = mid - 1;
   }
-  const batch = due.slice(0, lo);
-  return { batch, notice: buildReceiptNotice(target, dir, cli, batch) };
+  const batch = fit.slice(0, lo);
+  return { batch, notice: buildReceiptNotice(target, dir, cli, batch), oversized };
 }
 
 // A queue/message acceptance is durable. Never re-deliver it to recover a missing receipt.
@@ -458,7 +482,15 @@ async function receiptPass({ dir, path, target, board, rawBoard = board, options
   const idle = { action: open[0]?.state ?? 'none', mail: open.map(i => i.id), prs: [] };
   if (!due.length) return idle;
   const cli = fileURLToPath(new URL('./coop.mjs', import.meta.url));
-  const { batch, notice } = selectReceiptBatch(target, dir, cli, due);
+  const { batch, notice, oversized } = selectReceiptBatch(target, dir, cli, due);
+  if (oversized.length && !dry) {
+    for (const m of oversized) {
+      items[m.ack] = { id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt),
+        at: now, tries: options.maxTries, state: 'stuck', reason: 'oversized' };
+    }
+    write(path, memory);
+  }
+  if (!batch.length) return { action: 'stuck', mail: oversized.map(m => m.id), prs: [] };
   const result = { mail: batch.map(m => m.id), prs: [] };
   const last = Math.max(lastActive(board, target.agents), target.via === 'codex' ? codexActivity(target.thread) : 0);
   if (board.locks.some(l => target.agents.includes(l.agent)) || now - last < options.quietSec * 1000) {
