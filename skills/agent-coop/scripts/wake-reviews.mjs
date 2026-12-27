@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { atomicWriteJson as save, readReviewsStrict, recordReview } from './coop.mjs';
 import { spawnWithStdinTimeout } from './summon.mjs';
-import { readJson, receiptSessionId } from './wake-state.mjs';
+import { isLegacyDeliveryMemory, readJson, receiptSessionId } from './wake-state.mjs';
 import { codexPath } from './wake-adapters.mjs';
 
 const run = promisify(execFile);
@@ -618,6 +618,7 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
   if (state.day !== day) Object.assign(state, { day, sent: 0 });
   const previous = receiptSessionId(target)
     ? readJson(join(dir, 'wake', target.name + '.json'), {}) : {};
+  const legacyMemory = isLegacyDeliveryMemory(previous);
   const dispatched = new Set(Object.values(previous.items ?? {}).filter(i => i.state !== 'failed').map(deliveryKey));
   const jobs = [];
   const jobId = job => createHash('sha256').update(job.id).digest('hex');
@@ -666,7 +667,9 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     // Receipt identity includes the original creation time. Activity-based
     // delivery instead becomes actionable when the session hands work back.
     const receipts = Boolean(receiptSessionId(target)) && !waitingFor;
-    const fallback = receipts ? job.handoffs[0]
+    const fallback = receipts
+      ? ((typeof limitAcceptedIdentity === 'string' && job.handoffs.find(h => fallbackIdentity(h) === limitAcceptedIdentity))
+        || (legacyMemory ? job.handoffs.at(-1) : job.handoffs[0]))
       : job.handoffs.findLast(h => !waitingFor || waitingFor.includes(h.toAgent));
     if (fallback) {
       if (receipts && Number.isFinite(limitAcceptedAt) && typeof limitAcceptedIdentity === 'string') {

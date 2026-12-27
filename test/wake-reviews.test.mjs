@@ -2874,3 +2874,55 @@ test('regression: matching legacy review fallback backlog migrates in linear tim
   assert.equal(Object.keys(ledger.limitFallbackHandoffs ?? {}).length, count, 'every proven fallback handoff identity must be persisted');
   assert.ok(elapsedMs < 3000, `expected linear review-backlog migration under 3s for ${count} reviews, took ${elapsedMs}ms`);
 });
+
+test('regression: legacy migration preserves last-handoff fallback selection for multi-handoff review jobs and sibling batch items', async t => {
+  const { dir, configure, put, request, step, sent } = fixture(t);
+  const { cwd, commits: [sha] } = repository(dir, 1);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const base = Date.now();
+  const legacyAt = base - 5000;
+  configure([{
+    name: 'ag-multi-handoff',
+    via: 'antigravity',
+    conversation: 'conv-multi-1',
+    agents: ['antigravity'],
+    reviewPool: { ...pool, since: new Date(base - 30_000).toISOString(), maxPerDay: 2 },
+  }]);
+  // Two review handoffs grouped under the same (author, reviewer, sha) job, plus an unrelated sibling handoff.
+  // Legacy non-receipt pushFallback selected the LAST handoff ("pr77-last"), so legacy memory.work hashed ["plain-sibling", "pr77-last"].
+  request('pr77-first', { fromAgent: 'codex', toAgent: 'antigravity', commitSha: sha, goal: 'Review PR #77', createdAt: new Date(legacyAt - 4000).toISOString() });
+  request('plain-sibling', { fromAgent: 'codex', toAgent: 'antigravity', mode: 'handoff', commitSha: undefined, goal: 'Sibling work', createdAt: new Date(legacyAt - 3000).toISOString() });
+  request('pr77-last', { fromAgent: 'codex', toAgent: 'antigravity', commitSha: sha, goal: 'Review PR #77', createdAt: new Date(legacyAt - 2000).toISOString() });
+  const { createHash } = await import('node:crypto');
+  const jobId = createHash('sha256').update(JSON.stringify(['codex', 'antigravity', sha]).toLowerCase()).digest('hex');
+  const legacyWork = createHash('sha256').update(JSON.stringify([['plain-sibling', 'pr77-last'], null])).digest('hex').slice(0, 16);
+  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+  put('wake/ag-multi-handoff.json', {
+    work: legacyWork,
+    tries: 1,
+    at: legacyAt,
+    day: new Date(base).toISOString().slice(0, 10),
+    sent: 1,
+    pendingLimitAccepted: [jobId],
+  });
+  put('wake/reviews/ag-multi-handoff.json', { day: '2020-01-01', sent: 0, items: {} });
+
+  const send = async (_, text) => { sent.push(text); return { queued: true }; };
+  const [first] = await step({ send }, { cwd });
+  assert.equal(sent.length, 0, 'neither pr77-last nor plain-sibling should replay on upgrade');
+  assert.equal(first.reviews.find(r => r.sha === sha)?.state, 'primary');
+  const mem = JSON.parse(readFileSync(join(dir, 'wake/ag-multi-handoff.json'), 'utf8'));
+  assert.deepEqual(Object.values(mem.items).filter(i => i.migrated).map(i => i.id).sort(), ['plain-sibling', 'pr77-last']);
+
+  // Deleting target memory post-migration must still match the persisted pr77-last identity and not replay pr77-first.
+  rmSync(join(dir, 'handoffs/plain-sibling.json'));
+  rmSync(join(dir, 'wake/ag-multi-handoff.json'));
+  const [afterDelete] = await step({ send }, { cwd });
+  assert.equal(sent.length, 0, 'persisted pr77-last identity must prevent replay after target memory deletion');
+  assert.equal(afterDelete.reviews.find(r => r.sha === sha)?.state, 'primary');
+});
