@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { atomicWriteJson as save, readReviewsStrict, recordReview, validateReviewEvent } from './coop.mjs';
 import { spawnWithStdinTimeout } from './summon.mjs';
-import { readJson, readWakeMemory, receiptAckId, receiptIdentityTarget, receiptSessionId } from './wake-state.mjs';
+import { readJson, readWakeMemory, receiptAckId, receiptIdentityTarget, receiptMatchesSession, receiptSessionId } from './wake-state.mjs';
 import { codexPath } from './wake-adapters.mjs';
 
 const run = promisify(execFile);
@@ -722,9 +722,26 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
   const previous = sessionId
     ? readWakeMemory(join(dir, 'wake', target.name + '.json'), {}) : {};
   const handoffAckId = (h) => receiptAckId(receiptTarget, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent);
-  const dispatchedAcks = new Set(Object.entries(previous.items ?? {})
-    .filter(([, i]) => !isUndeliveredReceipt(i))
-    .map(([ack]) => ack));
+  const dispatchedAcks = new Set();
+  const unresolvedLimitFallbacks = new Set();
+  const confirmedItemLimitFallbacks = new Map();
+  for (const [ack, item] of Object.entries(previous.items ?? {})) {
+    if (isUndeliveredReceipt(item)) continue;
+    dispatchedAcks.add(ack);
+    if (sessionId && typeof item.limitFallbackId === 'string' && item.limitFallbackId
+        && (item.session === sessionId || (!item.session && receiptMatchesSession(ack, item, receiptTarget)))) {
+      if (item.state === 'confirmed') {
+        const at = Number.isFinite(item.at) && item.at > 0
+          ? item.at
+          : (Number.isFinite(item.confirmedAt) && item.confirmedAt > 0 ? item.confirmedAt : now);
+        if (!confirmedItemLimitFallbacks.has(item.limitFallbackId) || at < confirmedItemLimitFallbacks.get(item.limitFallbackId)) {
+          confirmedItemLimitFallbacks.set(item.limitFallbackId, at);
+        }
+      } else if (item.state !== 'reviewed') {
+        unresolvedLimitFallbacks.add(item.limitFallbackId);
+      }
+    }
+  }
   const jobs = [];
   const jobId = job => createHash('sha256').update(job.id).digest('hex');
   const requested = new Set(board.requests.map(jobId));
@@ -856,14 +873,16 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
       continue;
     }
     jobs.push(row);
-    // Never re-run an already accepted or ambiguous parent-thread delivery for the current session.
-    if (sessionId && job.handoffs.some(h => dispatchedAcks.has(handoffAckId(h)))) {
+    // Never re-run an already accepted or ambiguous parent-thread delivery for the current session,
+    // including unresolved fallback intents whose original handoff disappeared or was ACKed mid-pass.
+    const dispatchedByAck = sessionId && job.handoffs.some(h => dispatchedAcks.has(handoffAckId(h)));
+    if (dispatchedByAck || (sessionId && unresolvedLimitFallbacks.has(id))) {
       row.state = 'primary';
       // Queue acceptance prevents another launch. A manual wait still
       // needs the addressed request until delivery is confirmed.
       if (waitingFor) {
         const addressed = job.handoffs.filter(h => waitingFor.includes(h.toAgent));
-        const pending = addressed.find(h => dispatchedAcks.has(handoffAckId(h))) ?? addressed.at(-1);
+        const pending = (dispatchedByAck ? addressed.find(h => dispatchedAcks.has(handoffAckId(h))) : null) ?? addressed.at(-1);
         if (pending) {
           (board.awaitingReceipt ??= new Set()).add(pending);
           board.handoffs.push(pending);
@@ -902,7 +921,7 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     const pendingAcceptedAt = confirmedLimitMeta?.[id]
       ? limitAcceptedAt(confirmedLimitMeta[id], sessionId)
       : (confirmedLimitIds?.has(id) ? (confirmedLimitAt ?? now) : null);
-    const acceptedAt = ledgerAcceptedAt ?? pendingAcceptedAt;
+    const acceptedAt = ledgerAcceptedAt ?? pendingAcceptedAt ?? (sessionId ? confirmedItemLimitFallbacks.get(id) ?? null : null);
     if (acceptedAt !== null) {
       row.state = 'primary';
       // Keep the fallback visible to decide() until consumed or reviewed (retries are bounded by decide()'s maxTries),

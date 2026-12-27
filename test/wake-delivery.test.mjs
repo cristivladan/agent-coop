@@ -5345,3 +5345,184 @@ test('regression: ordinary non-architect Antigravity receipt route records sessi
   const [p3] = (await wake.pass(dir, { 'dry-run': true }, {})).report;
   assert.equal((p3.reviews ?? []).find(r => r.sha === sha)?.state, 'ready', 'new conversation conv-na-2 must not inherit conv-na-1 fallback acceptance');
 });
+
+test('regression: unresolved sending/unknown fallback intent blocks same-SHA sibling pool launch when original handoff disappears on Antigravity and Codex', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const cases = [
+    {
+      label: 'antigravity-sending',
+      state: 'sending',
+      route: { name: 'ag-gone', via: 'antigravity', conversation: 'conv-gone-1', agents: ['antigravity'], directOnly: true },
+      switched: { conversation: 'conv-gone-2' },
+      sessionId: 'antigravity:conv-gone-1',
+      ns: ['antigravity', 'conv-gone-1'],
+      reviewer: 'antigravity',
+      fromAgent: 'codex',
+    },
+    {
+      label: 'codex-unknown',
+      state: 'unknown',
+      route: { name: 'cx-gone', via: 'codex', thread: 'thread-gone-1', agents: ['codex'], directOnly: true },
+      switched: { thread: 'thread-gone-2' },
+      sessionId: 'codex:thread-gone-1',
+      ns: 'thread-gone-1',
+      reviewer: 'codex',
+      fromAgent: 'antigravity',
+    },
+  ];
+
+  for (const c of cases) {
+    const { dir, put } = fixture(t);
+    const now = Date.now();
+    const sha = '9'.repeat(40);
+    const jobId = createHash('sha256').update(JSON.stringify([c.fromAgent, c.reviewer, sha]).toLowerCase()).digest('hex');
+    const fullRoute = {
+      ...c.route,
+      reviewPool: { reviewer: c.reviewer, maxParallel: 2, base: 'origin/main', maxPerDay: 5 },
+    };
+    put('wake.json', JSON.stringify({ targets: [fullRoute], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+    mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+    writeFileSync(join(dir, `wake/reviews/${c.route.name}.json`), JSON.stringify({ day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} }));
+    const created1 = new Date(now - 20_000).toISOString();
+    const ack1 = 'wake-ack-' + createHash('sha256')
+      .update(JSON.stringify([c.ns, 'handoff', 'rev-gone-1', created1, c.fromAgent, c.reviewer]))
+      .digest('hex').slice(0, 16);
+    writeFileSync(join(dir, `wake/${c.route.name}.json`), JSON.stringify({
+      day: new Date(now).toISOString().slice(0, 10),
+      sent: 1,
+      walGen: 1,
+      items: {
+        [ack1]: {
+          id: 'rev-gone-1',
+          from: c.fromAgent,
+          to: c.reviewer,
+          created: Date.parse(created1),
+          at: now - 10_000,
+          tries: 1,
+          state: c.state,
+          session: c.sessionId,
+          limitFallbackId: jobId,
+        },
+      },
+    }));
+    // Original rev-gone-1 disappeared; newer same-SHA sibling rev-gone-2 is present with cap raised to 5.
+    put('handoffs/rev-gone-2.json', { id: 'rev-gone-2', fromAgent: c.fromAgent, toAgent: c.reviewer, mode: 'review', commitSha: sha, createdAt: new Date(now - 5000).toISOString(), goal: 'Same-SHA sibling after original disappeared' });
+
+    const [drySame] = (await wake.pass(dir, { 'dry-run': true }, {})).report;
+    assert.equal((drySame.reviews ?? []).find(r => r.sha === sha)?.state, 'primary', `${c.label}: unresolved ${c.state} intent must hold same-SHA sibling on primary when original handoff disappears`);
+
+    // Switching session must still allow the new conversation/thread to use its review pool.
+    put('wake.json', JSON.stringify({ targets: [{ ...fullRoute, ...c.switched }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+    const [drySwitched] = (await wake.pass(dir, { 'dry-run': true }, {})).report;
+    assert.equal((drySwitched.reviews ?? []).find(r => r.sha === sha)?.state, 'ready', `${c.label}: switching session must not inherit old-session unresolved intent`);
+  }
+});
+
+test('regression: ACK arriving between top-of-pass recovery and splitForDelivery cannot make same-SHA sibling pool-ready on Antigravity or Codex', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const cases = [
+    {
+      label: 'antigravity-toctou',
+      route: { name: 'ag-toctou', via: 'antigravity', conversation: 'conv-toctou-1', agents: ['antigravity'], directOnly: true },
+      sessionId: 'antigravity:conv-toctou-1',
+      ns: ['antigravity', 'conv-toctou-1'],
+      reviewer: 'antigravity',
+      fromAgent: 'codex',
+    },
+    {
+      label: 'codex-toctou',
+      route: { name: 'cx-toctou', via: 'codex', thread: 'thread-toctou-1', agents: ['codex'], directOnly: true },
+      sessionId: 'codex:thread-toctou-1',
+      ns: 'thread-toctou-1',
+      reviewer: 'codex',
+      fromAgent: 'antigravity',
+    },
+  ];
+
+  for (const c of cases) {
+    const { dir, put } = fixture(t);
+    const now = Date.now();
+    const sha = 'a'.repeat(40);
+    const jobId = createHash('sha256').update(JSON.stringify([c.fromAgent, c.reviewer, sha]).toLowerCase()).digest('hex');
+    const fullRoute = {
+      ...c.route,
+      reviewPool: { reviewer: c.reviewer, maxParallel: 2, base: 'origin/main', maxPerDay: 5 },
+    };
+    put('wake.json', JSON.stringify({ targets: [fullRoute], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+    mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+    writeFileSync(join(dir, `wake/reviews/${c.route.name}.json`), JSON.stringify({ day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} }));
+    const created1 = new Date(now - 20_000).toISOString();
+    put('handoffs/rev-race-1.json', { id: 'rev-race-1', fromAgent: c.fromAgent, toAgent: c.reviewer, mode: 'review', commitSha: sha, createdAt: created1, goal: 'Original capped fallback' });
+    put('handoffs/rev-race-2.json', { id: 'rev-race-2', fromAgent: c.fromAgent, toAgent: c.reviewer, mode: 'review', commitSha: sha, createdAt: new Date(now - 5000).toISOString(), goal: 'Same-SHA sibling' });
+    const ack1 = 'wake-ack-' + createHash('sha256')
+      .update(JSON.stringify([c.ns, 'handoff', 'rev-race-1', created1, c.fromAgent, c.reviewer]))
+      .digest('hex').slice(0, 16);
+    writeFileSync(join(dir, `wake/${c.route.name}.json`), JSON.stringify({
+      day: new Date(now).toISOString().slice(0, 10),
+      sent: 1,
+      walGen: 1,
+      items: {
+        [ack1]: {
+          id: 'rev-race-1',
+          from: c.fromAgent,
+          to: c.reviewer,
+          created: Date.parse(created1),
+          at: now - 10_000,
+          tries: 1,
+          state: 'sending',
+          session: c.sessionId,
+          limitFallbackId: jobId,
+        },
+      },
+    }));
+
+    // Simulate ACK arriving immediately AFTER top-of-pass resolveLiveAck misses it, right BEFORE splitForDelivery checks live ACK!
+    const ackPath = join(dir, 'handoffs', ack1 + '.json');
+    const origReadFileSync = fs.readFileSync;
+    let ackLookups = 0;
+    fs.readFileSync = (file, ...rest) => {
+      if (file === ackPath) {
+        ackLookups++;
+        if (ackLookups === 1) {
+          // Top-of-pass recovery sees ENOENT, then ACK lands on disk right before splitForDelivery reads it!
+          writeFileSync(ackPath, JSON.stringify({
+            id: ack1,
+            fromAgent: c.reviewer,
+            toAgent: c.fromAgent,
+            mode: 'ack',
+            createdAt: new Date(now - 1000).toISOString(),
+            goal: 'Late TOCTOU ACK',
+          }));
+          const err = new Error('ENOENT');
+          err.code = 'ENOENT';
+          throw err;
+        }
+      }
+      return origReadFileSync(file, ...rest);
+    };
+    syncBuiltinESMExports();
+    let dryRow;
+    try {
+      [dryRow] = (await wake.pass(dir, { 'dry-run': true }, {})).report;
+    } finally {
+      fs.readFileSync = origReadFileSync;
+      syncBuiltinESMExports();
+    }
+    assert.ok(ackLookups >= 2, `${c.label}: test must exercise both top-of-pass miss and splitForDelivery hit`);
+    assert.equal((dryRow.reviews ?? []).find(r => r.sha === sha)?.state, 'primary', `${c.label}: ACK arriving between recovery and splitForDelivery must still keep same-SHA sibling on primary`);
+  }
+});
