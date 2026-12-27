@@ -50,7 +50,7 @@ test('BOM-prefixed wake.json works in CLI, Markdown and HTML. Invalid or missing
 test('collapsible wake section keeps the route count, config and latest confirmed receipt together', (t) => {
   const { dir, put, cli } = fixture(t);
   mkdirSync(join(dir, 'wake'));
-  put('wake/probe.json', { lastReceipt: { id: 'probe-2', at: Date.now() } });
+  put('wake/probe.json', { lastReceipt: { id: 'probe-2', at: Date.now(), session: 'codex:test-thread' } });
   cli(status, 'serve', '--once');
   const html = readFileSync(join(dir, 'STATUS.html'), 'utf8');
   const section = html.match(/<details [^>]*data-section="targets"[^>]*>([\s\S]*?)<\/details>/)?.[1];
@@ -841,16 +841,58 @@ test('regression: expired legacy items leaving empty memory.items never leak old
     assert.equal(dry.receipt, '', `${nextRoute.via} route must not inherit prior-session receipt after items expire`);
   }
 
-  // Also verify an already-empty items ledger with an unscoped legacy lastReceipt never attributes to any session.
-  put('wake/aged-route.json', {
+  // Also verify an already-empty OR missing items ledger with an unscoped legacy lastReceipt never attributes to any session.
+  for (const state of [
+    { day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {}, lastReceipt: { id: 'unscoped-orphan', at: expiredAt + 1000 } },
+    { day: new Date(now).toISOString().slice(0, 10), sent: 1, lastReceipt: { id: 'unscoped-missing-items', at: expiredAt + 1000 } },
+  ]) {
+    put('wake/aged-route.json', state);
+    configure([{ name: 'aged-route', via: 'codex', thread: 'thread-new', agents: ['peer'], directOnly: true }]);
+    const [dryUnscoped] = (await wake.pass(dir, { 'dry-run': true }, { send: async () => { throw new Error('dry'); } })).report;
+    assert.equal(dryUnscoped.receipt, '', 'empty or missing items ledger with unscoped lastReceipt must not attribute to current session');
+  }
+});
+
+test('regression: reused item ID across sessions with distinct confirmedAt does not misattribute unscoped legacy lastReceipt', async (t) => {
+  const { dir, configure, put, step } = fixture(t);
+  const { createHash } = await import('node:crypto');
+  const now = Date.now();
+  const threadNew = 'thread-reuse-new';
+  const createdNew = new Date(now - 20_000).toISOString();
+  const confirmedNew = now - 15_000;
+  const confirmedOldOtherSession = now - 2_000; // newer timestamp from a DIFFERENT session sharing the same bare ID
+  const ackNew = 'wake-ack-' + createHash('sha256')
+    .update(JSON.stringify([threadNew, 'handoff', 'shared-id', createdNew, 'sender', 'peer']))
+    .digest('hex').slice(0, 16);
+
+  configure([{ name: 'reuse-receipt', via: 'codex', thread: threadNew, agents: ['peer'], directOnly: true }]);
+  mkdirSync(join(dir, 'wake'), { recursive: true });
+  put('wake/reuse-receipt.json', {
     day: new Date(now).toISOString().slice(0, 10),
     sent: 1,
-    items: {},
-    lastReceipt: { id: 'unscoped-orphan', at: expiredAt + 1000 },
+    items: {
+      [ackNew]: {
+        id: 'shared-id',
+        from: 'sender',
+        to: 'peer',
+        created: Date.parse(createdNew),
+        at: now - 19_000,
+        state: 'confirmed',
+        confirmedAt: confirmedNew,
+      },
+    },
+    // Unscoped legacy lastReceipt shares ID 'shared-id' but has confirmedOldOtherSession !== confirmedNew.
+    lastReceipt: { id: 'shared-id', at: confirmedOldOtherSession },
   });
-  configure([{ name: 'aged-route', via: 'codex', thread: 'thread-new', agents: ['peer'], directOnly: true }]);
-  const [dryEmpty] = (await wake.pass(dir, { 'dry-run': true }, { send: async () => { throw new Error('dry'); } })).report;
-  assert.equal(dryEmpty.receipt, '', 'empty items ledger with unscoped lastReceipt must not attribute to current session');
+
+  // Dry-run wakeHealth must NOT attribute the foreign timestamp to threadNew.
+  const [dry] = (await wake.pass(dir, { 'dry-run': true }, { send: async () => { throw new Error('dry'); } })).report;
+  assert.equal(dry.receipt, '', 'wakeHealth must verify confirmedAt matches lastReceipt.at before attributing legacy lastReceipt');
+
+  // Live pass must NOT promote the mismatched legacy lastReceipt into lastReceipts[threadNew].
+  await step(async () => ({ queued: true }));
+  const mem = JSON.parse(readFileSync(join(dir, 'wake/reuse-receipt.json'), 'utf8'));
+  assert.equal(mem.lastReceipts?.['codex:' + threadNew], undefined, 'mismatched confirmedAt must not be promoted into current session lastReceipts');
 });
 
 test('regression: out-of-order older acknowledgement after Codex upgrade preserves newer unscoped legacy lastReceipt', async (t) => {

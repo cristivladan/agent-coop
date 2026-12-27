@@ -188,10 +188,9 @@ export function wakeHealth(dir, name, now, target = null) {
         const legacyLast = memory.lastReceipt;
         if (typeof legacyLast.session === 'string') {
           if (legacyLast.session === sessionId) fallback = legacyLast;
-        } else if (memory.items === undefined) {
-          fallback = legacyLast;
-        } else if (Object.entries(memory.items).some(([ack, i]) =>
-          receiptMatchesSession(ack, i, target) && i.id === legacyLast.id && i.state === 'confirmed')) {
+        } else if (memory.items && Object.entries(memory.items).some(([ack, i]) =>
+          receiptMatchesSession(ack, i, target)
+          && i.id === legacyLast.id && i.state === 'confirmed' && i.confirmedAt === legacyLast.at)) {
           fallback = legacyLast;
         }
       }

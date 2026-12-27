@@ -377,7 +377,7 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
   if (memory.lastReceipt && typeof memory.lastReceipt.session !== 'string') {
     const legacyMatch = Object.entries(items).some(([ack, i]) =>
       (currentSessionAcks.has(ack) || receiptMatchesSession(ack, i, target))
-      && i.id === memory.lastReceipt.id && i.state === 'confirmed');
+      && i.id === memory.lastReceipt.id && i.state === 'confirmed' && i.confirmedAt === memory.lastReceipt.at);
     if (legacyMatch) {
       memory.lastReceipts ??= {};
       if (memory.lastReceipt.at >= (memory.lastReceipts[sessionId]?.at ?? 0)) {
@@ -422,7 +422,8 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
       }
     }
     if (item.created < cutoff) {
-      if (memory.lastReceipt && typeof memory.lastReceipt.session !== 'string' && memory.lastReceipt.id === item.id) {
+      if (memory.lastReceipt && typeof memory.lastReceipt.session !== 'string'
+          && memory.lastReceipt.id === item.id && item.state === 'confirmed' && item.confirmedAt === memory.lastReceipt.at) {
         const ownerSession = typeof item.session === 'string'
           ? item.session
           : (receiptMatchesSession(id, item, target) ? sessionId : null);
