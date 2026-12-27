@@ -464,7 +464,7 @@ async function receiptPass({ dir, path, target, board, rawBoard = board, reviews
   for (const m of all) {
     const ack = 'wake-ack-' + hash([sessionId, m.kind, m.id, m.createdAt, m.from, m.to]);
     const entry = items[ack];
-    const identity = m.kind === 'handoff' ? JSON.stringify(['handoff', m.id, m.createdAt, m.from, m.to]) : null;
+    const identity = m.kind === 'handoff' ? JSON.stringify([sessionId, 'handoff', m.id, m.createdAt, m.from, m.to]) : null;
     const ledgerAcceptedAt = trustedLimitAccepted && identity ? trustedLimitAccepted.get(identity) : undefined;
     if (!entry && (Number.isFinite(ledgerAcceptedAt) || migratedAccepted?.has(ack))) {
       const acceptedAt = Number.isFinite(ledgerAcceptedAt) ? ledgerAcceptedAt : legacyAt;

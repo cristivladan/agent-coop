@@ -659,7 +659,8 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
   }
   const trustedLimitAccepted = new Map();
   board.trustedLimitAccepted = trustedLimitAccepted;
-  const fallbackIdentity = (h) => JSON.stringify(['handoff', h.id, h.createdAt, h.fromAgent, h.toAgent]);
+  const sessionId = receiptSessionId(target);
+  const fallbackIdentity = (h) => JSON.stringify([sessionId, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent]);
   const maxPerDay = target.reviewPool.maxPerDay ?? options.maxPerDay;
   const pushFallback = (job, at, row, { limitAcceptedAt, limitAcceptedIdentity } = {}) => {
     // Receipt identity includes the original creation time. Activity-based
