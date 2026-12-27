@@ -249,7 +249,7 @@ function handoffPrInfo(h, groupHasExplicitPr = false, repo = null) {
     }
     // Catch repository-qualified shorthand such as `other/repo#12`, and record matching same-repo `#N`
     // numbers so multi-PR requests like `Review PR #12 and example/repo#13` are always treated as conflicts.
-    for (const [, shortRepo, num] of text.matchAll(/(?<![\w/.-])([a-z0-9_.-]+\/[a-z0-9_.-]+)\s*#(\d+)\b/gi)) {
+    for (const [, shortRepo, num] of text.matchAll(/(?<![\w/.-])([a-z0-9_.-]+\/[a-z0-9_.-]+)#(\d+)\b/gi)) {
       if (shortRepo.toLowerCase() !== expectedRepo) return { kind: 'conflict' };
       const n = Number(num);
       if (Number.isInteger(n) && n > 0) sameRepoPrs.push(n);
@@ -283,7 +283,8 @@ function reviewIdentity(h, target, reviewed) {
   return {
     author,
     mismatch: lookup?.toLowerCase() !== author.toLowerCase(),
-    decided: Boolean(lookup && target.agents.some(alias => reviewed.has(key(lookup, alias, h.commitSha)))),
+    decided: target.agents.some(alias => reviewed.has(key(author, alias, h.commitSha))
+      || (lookup && reviewed.has(key(lookup, alias, h.commitSha)))),
   };
 }
 
@@ -330,8 +331,8 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     const reviewer = pool ? reviewerFor(target) : target.agents[0];
     const { author, mismatch, decided } = reviewIdentity(h, target, board.reviewed);
     const sha = h.commitSha.toLowerCase();
-    const closed = board.closedPrs?.size && board.closedPrs.get(reviewPr(h, repo));
-    const priorRound = closed?.state === 'MERGED' && Date.parse(h.createdAt) <= Date.parse(closed.mergedAt);
+    const closed = board.closedPrs?.size ? board.closedPrs.get(reviewPr(h, repo)) : null;
+    const priorRound = closed && Date.parse(h.createdAt) <= Date.parse(closed.mergedAt ?? closed.closedAt);
     if (decided || priorRound || closed?.headRefOid?.toLowerCase() === sha) {
       resolved.add(handoffKey(h));
       return false;

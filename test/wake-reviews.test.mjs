@@ -155,6 +155,68 @@ test('stale wake: no false closure from incomplete PR data, conflicting scope or
   }
 });
 
+test('stale wake: file paths and branch names are not foreign PRs, and bare text cannot establish PR scope', async t => {
+  const { put, request, step } = fixture(t);
+  put('wake.json', { repo: 'example/repo', targets: [route], options: { quietSec: 0 } });
+  request('pr16-file', { goal: 'Review src/app.ts #16' });
+  request('pr16-branch', { fromAgent: 'bob', goal: 'Review feat/wake #16' });
+  request('pr16-lines', { fromAgent: 'carol', goal: 'Review docs/plan.md\n#16' });
+  request('plain', { fromAgent: 'dave', goal: 'Investigate #16' });
+  const [row] = await step({ listPrs: async () => [{ number: 16, state: 'MERGED', headRefOid: sha }] }, { 'dry-run': true });
+  assert.deepEqual(row.mail, ['plain']);
+});
+
+test('stale wake: prose cannot override a verdict for the trusted sender or alias', async t => {
+  const { configure, request, put, step } = fixture(t);
+  put('reviews.jsonl', approve);
+  request('flag', { goal: 'Fix --author parsing' });
+  request('bare', { notes: 'check --author' });
+  request('conflict', { verify: '--author bob --author carol' });
+  assert.deepEqual((await step({}, { 'dry-run': true }))[0].mail, []);
+  configure([{ ...route, reviewPool: { ...pool, authorAliases: { 'alice-api': 'alice' } } }]);
+  request('alias', { fromAgent: 'alice-api', goal: 'Fix --author parsing' });
+  assert.deepEqual((await step({}, { 'dry-run': true }))[0].mail, []);
+});
+
+test('stale wake: partial GitHub results and subsequent batches survive a missing PR', async () => {
+  const { listPullRequests } = await import('../skills/agent-coop/scripts/coop-wake.mjs');
+  const queries = [];
+  const execute = async (_, args) => {
+    queries.push(args[args.indexOf('-f') + 1]);
+    if (queries.length === 1) throw Object.assign(new Error('not found'), {
+      stdout: JSON.stringify({ data: { repository: { p1: null, p2: { number: 2, state: 'MERGED', headRefOid: sha } } },
+        errors: [{ path: ['repository', 'p1'] }] }),
+    });
+    if (queries.length === 2) return { stdout: '{"data":{"repository":null}}' };
+    return { stdout: JSON.stringify({ data: { repository: { p101: { number: 101, state: 'OPEN', headRefOid: other } } } }) };
+  };
+  const rows = await listPullRequests({ repo: 'example/repo' }, Array.from({ length: 101 }, (_, i) => i + 1), false, execute);
+  assert.equal(queries.length, 3);
+  assert.match(queries[0], /p2:pullRequest\(number:2\)/);
+  assert.deepEqual(rows.map(p => p.number), [2, 101]);
+});
+
+test('stale wake: earlier rounds of a closed PR stay quiet only until reopening', async t => {
+  const { put, request, step } = fixture(t);
+  put('wake.json', { repo: 'example/repo', targets: [route], options: { quietSec: 0 } });
+  request('pr16-before', { createdAt: new Date(Date.now() - 60000).toISOString() });
+  request('pr16-head', { commitSha: other });
+  const list = state => async () => [{ number: 16, headRefOid: other, state, closedAt: new Date().toISOString() }];
+  assert.deepEqual((await step({ listPrs: list('CLOSED') }))[0].mail, []);
+  assert.deepEqual((await step({ listPrs: list('OPEN') }))[0].mail.sort(), ['pr16-before', 'pr16-head']);
+});
+
+test('stale wake: a failed merge-cache write does not interrupt ordinary delivery', async t => {
+  const { dir, put, request, step } = fixture(t);
+  mkdirSync(join(dir, 'wake'));
+  put('wake/merged', 'not a directory');
+  put('wake.json', { repo: 'example/repo', targets: [route], options: { quietSec: 0 } });
+  request('pr16-review');
+  request('ordinary', { mode: 'handoff' });
+  const [row] = await step({ listPrs: async () => [{ number: 16, headRefOid: sha, state: 'MERGED' }] });
+  assert.deepEqual(row.mail, ['ordinary']);
+});
+
 test('stale wake: a confirmed merge retires prior rounds across restarts and manual wait, scoped to the repo', async t => {
   const { dir, put, request, step, sent } = fixture(t);
   const configure = repo => put('wake.json', { repo, targets: [route], options: { quietSec: 0 } });

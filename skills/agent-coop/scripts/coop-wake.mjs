@@ -207,11 +207,13 @@ function stateDir(flags) {
   return join(common, 'agent-coop');
 }
 
-async function listPullRequests(config, numbers, architect) {
+export async function listPullRequests(config, numbers, architect, execute = run) {
   const rows = [];
   if (architect) {
-    const { stdout } = await run('gh', ['pr', 'list', '-R', config.repo, '--limit', '50', '--json', 'number,headRefOid,labels,title'], { timeout: 60_000, windowsHide: true });
-    rows.push(...JSON.parse(stdout));
+    try {
+      const { stdout } = await execute('gh', ['pr', 'list', '-R', config.repo, '--limit', '50', '--json', 'number,headRefOid,labels,title'], { timeout: 60_000, windowsHide: true });
+      rows.push(...JSON.parse(stdout));
+    } catch { /* The targeted review lookup can still succeed. */ }
   }
   // Absence from the open list never proves closure. Query only outstanding
   // review numbers, using the local repository and validated integers.
@@ -219,15 +221,23 @@ async function listPullRequests(config, numbers, architect) {
   const [owner, name] = config.repo.split('/');
   const missing = numbers.filter(n => !rows.some(p => p.number === n));
   for (let i = 0; i < missing.length; i += 50) {
-    const fields = missing.slice(i, i + 50).map(n => `p${n}:pullRequest(number:${n}){number state headRefOid mergedAt}`).join(' ');
+    const batch = missing.slice(i, i + 50);
+    const fields = batch.map(n => `p${n}:pullRequest(number:${n}){number state headRefOid mergedAt closedAt}`).join(' ');
     const query = 'query($owner:String!,$name:String!){repository(owner:$owner,name:$name){' + fields + '}}';
+    // gh exits nonzero for partial GraphQL errors. A missing PR must
+    // not hide successful siblings or prevent the next batch from running.
+    let stdout;
     try {
-      const { stdout } = await run('gh', ['api', 'graphql', '-f', 'query=' + query, '-f', 'owner=' + owner, '-f', 'name=' + name],
-        { timeout: 15000, windowsHide: true });
-      for (const p of Object.values(JSON.parse(stdout).data.repository)) {
-        if (p) rows.push({ ...p, reviewOnly: true });
-      }
-    } catch { break; } // Keep known results. Never infer closure on a failed lookup.
+      ({ stdout } = await execute('gh', ['api', 'graphql', '-f', 'query=' + query, '-f', 'owner=' + owner, '-f', 'name=' + name],
+        { timeout: 15000, windowsHide: true }));
+    } catch (error) { stdout = error.stdout; }
+    if (!stdout) break;
+    let repository;
+    try { repository = JSON.parse(stdout)?.data?.repository; } catch { continue; }
+    for (const n of batch) {
+      const p = repository?.['p' + n];
+      if (p?.number === n) rows.push({ ...p, reviewOnly: true });
+    }
   }
   return rows;
 }
@@ -257,8 +267,10 @@ async function reviewSnapshot(dir, targets, config, options, { listPrs = listPul
         if (p.state === 'MERGED' || p.state === 'CLOSED') {
           closedPrs.set(p.number, p);
           if (persist && p.state === 'MERGED' && numbers.includes(p.number)) {
-            mkdirSync(home, { recursive: true });
-            write(file(p.number), { repo, number: p.number, state: p.state, headRefOid: p.headRefOid, mergedAt: p.mergedAt });
+            try {
+              mkdirSync(home, { recursive: true });
+              write(file(p.number), { repo, number: p.number, state: p.state, headRefOid: p.headRefOid, mergedAt: p.mergedAt });
+            } catch { /* The verified result still applies to this pass. */ }
           }
         } else if ((!p.state || p.state === 'OPEN') && !config.skipPrs?.includes(p.number)) {
           openPrHeads.set(p.number, p.headRefOid.toLowerCase());
