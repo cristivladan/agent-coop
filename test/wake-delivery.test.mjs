@@ -421,3 +421,42 @@ test('upgrading legacy Antigravity delivery memory skips already-delivered items
   assert.deepEqual(second.mail, ['post-upgrade-msg']);
   assert.equal(sent.length, 2);
 });
+
+test('antigravity route with directOnly disabled resolves broadcast mail to concrete alias for receipt and confirmation', async (t) => {
+  const { configure, handoff, put, sent, step } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  configure([{
+    name: 'ag-broadcast',
+    via: 'antigravity',
+    conversation: 'conv-bcast-1',
+    agents: ['antigravity-audit', 'antigravity-extra'],
+    directOnly: false,
+  }]);
+  put('mail.jsonl', JSON.stringify({
+    id: 'bcast-1',
+    to: 'all',
+    from: 'codex',
+    kind: 'question',
+    text: 'Everyone check release note',
+    at: Date.now() - 2000,
+  }) + '\n');
+  const sendAg = async (_, text) => { sent.push(text); return { queued: true }; };
+  const first = await step(sendAg);
+  assert.equal(first.action, 'queued');
+  assert.deepEqual(first.mail, ['bcast-1']);
+  assert.match(sent[0], /--from antigravity-audit --to codex --mode ack --id wake-ack-[a-f0-9]+/);
+  assert.doesNotMatch(sent[0], /--from all\b/);
+
+  const ackId = sent[0].match(/wake-ack-[a-f0-9]+/)[0];
+  // Ack from literal "all" must not confirm; concrete receiving alias confirms cleanly.
+  handoff(ackId, { mode: 'ack', fromAgent: 'all', toAgent: 'codex' });
+  assert.equal((await step(sendAg)).action, 'queued');
+  handoff(ackId, { mode: 'ack', fromAgent: 'antigravity-audit', toAgent: 'codex' });
+  assert.equal((await step(sendAg)).action, 'none');
+  assert.equal(sent.length, 1);
+});
