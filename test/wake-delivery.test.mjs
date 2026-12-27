@@ -1224,3 +1224,63 @@ test('regression: multi-batch dry-run reports the exact delivery plan up to dail
   assert.ok(live.mail.length > 90 && live.mail.length < 260, `expected 2 partial batches, got ${live.mail.length} items`);
   assert.deepEqual(dry.mail, live.mail, 'multi-batch dry-run must report the exact same planned IDs as live execution up to maxPerDay');
 });
+
+test('regression: torn trailing WAL record is compacted before appending so a second crash before compaction never corrupts or replays', async (t) => {
+  const { dir, put, step } = fixture(t);
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const route = { name: 'ag-torn-wal', via: 'antigravity', conversation: 'conv-torn-wal', agents: ['antigravity'], directOnly: true };
+  put('wake.json', JSON.stringify({ targets: [route], options: { ...options, maxPerDay: 10 } }));
+  const ts1 = now - 6000;
+  const ts2 = now - 3000;
+  put('mail.jsonl', [
+    JSON.stringify({ id: 'torn-prev', to: 'antigravity', from: 'codex', kind: 'question', text: 'already queued in WAL', at: ts1 }),
+    JSON.stringify({ id: 'torn-next', to: 'antigravity', from: 'codex', kind: 'question', text: 'delivered on resumed pass', at: ts2 }),
+  ].join('\n') + '\n');
+  const ack1 = 'wake-ack-' + createHash('sha256')
+    .update(JSON.stringify([['antigravity', 'conv-torn-wal'], 'mail', 'torn-prev', new Date(ts1).toISOString(), 'codex', 'antigravity']))
+    .digest('hex').slice(0, 16);
+  const memPath = join(dir, 'wake/ag-torn-wal.json');
+  const walPath = memPath + '.wal';
+  mkdirSync(join(dir, 'wake'), { recursive: true });
+  // Seed a WAL with one valid record followed by a truncated/torn trailing JSON fragment (no trailing newline).
+  writeFileSync(walPath,
+    JSON.stringify({
+      day: new Date(now).toISOString().slice(0, 10),
+      sent: 1,
+      items: { [ack1]: { id: 'torn-prev', from: 'codex', to: 'antigravity', created: ts1, at: now - 5000, tries: 1, state: 'queued', queued: true, session: 'antigravity:conv-torn-wal' } },
+    }) + '\n{"day":"2026-12-27","sent":2,"items":{"wake-ack-truncated":');
+
+  // Resume delivery and snapshot disk state inside send() (simulating a second SIGKILL immediately after send() accepts torn-next, before compaction).
+  let crashBase = null;
+  let crashWal = null;
+  const firstSend = [];
+  const resumed = await step(async (_, text) => {
+    firstSend.push(text);
+    crashBase = existsSync(memPath) ? readFileSync(memPath, 'utf8') : null;
+    crashWal = existsSync(walPath) ? readFileSync(walPath, 'utf8') : null;
+    return { queued: true };
+  });
+  assert.equal(resumed.action, 'queued');
+  assert.deepEqual(resumed.mail, ['torn-next']);
+  assert.equal(firstSend.length, 1);
+  assert.ok(crashWal, 'WAL must hold sending intent during send()');
+
+  // Restore the exact pre-compaction crash snapshot (as if killed right after send() accepted torn-next).
+  if (crashBase === null) rmSync(memPath, { force: true });
+  else writeFileSync(memPath, crashBase);
+  writeFileSync(walPath, crashWal);
+
+  // Restart after the second crash: must recover cleanly without invalid-JSON error AND must NOT replay torn-prev or torn-next.
+  const replaySent = [];
+  const afterSecondCrash = await step(async (_, text) => { replaySent.push(text); return { queued: true }; });
+  assert.equal(replaySent.length, 0, 'accepted torn-next batch must not replay after a second crash before compaction');
+  assert.ok(['queued', 'sending'].includes(afterSecondCrash.action));
+  assert.equal(existsSync(walPath), false, 'WAL must be compacted after second crash recovery');
+});

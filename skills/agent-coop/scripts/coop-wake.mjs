@@ -373,6 +373,11 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
   }
   const items = memory.items ??= {};
   if (memory.day !== day) Object.assign(memory, { day, sent: 0 });
+  // Compact any recovered WAL (including a torn trailing fragment from an earlier crash) before appending new records.
+  if (hadWal && !dry) {
+    commitWakeMemory(path, memory, write);
+    dirty = false;
+  }
   const acks = new Map(board.handoffs.filter(h => h.mode === 'ack').map(h => [h.id, h]));
   const cutoff = now - options.maxAgeHours * HOUR;
   const all = pending(board, target.agents, now, { ...options, receipts: true, directOnly: target.directOnly, since: Date.parse(target.since) || 0 });
