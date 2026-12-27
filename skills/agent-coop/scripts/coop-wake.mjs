@@ -299,8 +299,18 @@ function legacyAcceptedAcks(target, sessionId, memory, board, rawBoard, options)
   const rawHandoffs = (rawBoard.handoffs ?? []).filter(h => Date.parse(h.createdAt) <= legacyAt);
   const rawMail = (rawBoard.mail ?? []).filter(m => Number.isFinite(Number(m.at)) && Number(m.at) <= legacyAt);
   const rawEvents = (rawBoard.events ?? []).filter(e => Date.parse(e.ts) <= legacyAt);
+  const legacyFallbackAt = board.legacyFallbackAt instanceof Map ? board.legacyFallbackAt : null;
+  const originalCreatedByHandoffId = new Map();
+  const legacyHandoffs = [];
+  for (const h of board.handoffs ?? []) {
+    const adjustedAt = legacyFallbackAt?.get(h);
+    const effectiveAt = Number.isFinite(adjustedAt) ? adjustedAt : Date.parse(h.createdAt);
+    if (!Number.isFinite(effectiveAt) || effectiveAt > legacyAt) continue;
+    if (typeof h.id === 'string') originalCreatedByHandoffId.set(h.id, h.createdAt);
+    legacyHandoffs.push(Number.isFinite(adjustedAt) ? { ...h, createdAt: new Date(adjustedAt).toISOString() } : h);
+  }
   const boardAtLegacy = {
-    handoffs: (board.handoffs ?? []).filter(h => Date.parse(h.createdAt) <= legacyAt),
+    handoffs: legacyHandoffs,
     mail: (board.mail ?? []).filter(m => Number.isFinite(Number(m.at)) && Number(m.at) <= legacyAt),
     events: rawEvents,
     locks: [],
@@ -339,7 +349,8 @@ function legacyAcceptedAcks(target, sessionId, memory, board, rawBoard, options)
   }
   for (const m of legacyPending) {
     if (countById.get(m.id) === 1) {
-      accepted.add('wake-ack-' + hash([sessionId, m.kind, m.id, m.createdAt, m.from, m.to]));
+      const createdAt = m.kind === 'handoff' ? (originalCreatedByHandoffId.get(m.id) ?? m.createdAt) : m.createdAt;
+      accepted.add('wake-ack-' + hash([sessionId, m.kind, m.id, createdAt, m.from, m.to]));
     }
   }
   return accepted;
@@ -424,6 +435,9 @@ async function receiptPass({ dir, path, target, board, rawBoard = board, reviews
   const legacySnapshot = migrating ? { work: memory.work, at: memory.at } : null;
   let dirty = false;
   if (migrating) {
+    if (memory.pendingLimitAccepted?.length && Number.isFinite(memory.at) && memory.at > 0) {
+      memory.pendingLimitAcceptedAt ??= memory.at;
+    }
     delete memory.work;
     delete memory.tries;
     delete memory.at;
@@ -487,7 +501,7 @@ async function receiptPass({ dir, path, target, board, rawBoard = board, reviews
       if (!confirm(ack, items[ack])) dirty = true;
       if (migratedAccepted?.has(ack) && identity) {
         for (const limitId of limitFallbacksByHandoffId.get(m.id) ?? []) {
-          provenLimitIdentities[limitId] = identity;
+          provenLimitIdentities[limitId] = { identity, at: legacyAt };
         }
       }
       continue;
@@ -502,8 +516,15 @@ async function receiptPass({ dir, path, target, board, rawBoard = board, reviews
   }
   const provenLimitIds = Object.keys(provenLimitIdentities);
   if (provenLimitIds.length && !dry) {
-    try { recordLimitFallbackAccepted(dir, target.name, provenLimitIds, legacyAt, provenLimitIdentities); }
-    catch { /* Target memory still retains the migrated receipt entry. */ }
+    try {
+      recordLimitFallbackAccepted(dir, target.name, provenLimitIds, legacyAt, provenLimitIdentities);
+    } catch {
+      const existing = memory.pendingLimitHandoffs && typeof memory.pendingLimitHandoffs === 'object' && !Array.isArray(memory.pendingLimitHandoffs)
+        ? memory.pendingLimitHandoffs : {};
+      memory.pendingLimitHandoffs = { ...existing, ...provenLimitIdentities };
+      dirty = true;
+      board.reviewError ??= 'Review state update failed for ' + target.name;
+    }
   }
   if (dirty && !dry) write(path, memory);
   const open = Object.values(items).filter(i => !['confirmed', 'reviewed'].includes(i.state));
@@ -621,26 +642,46 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
       const now = Date.now();
       const receipts = Boolean(receiptSessionId(target));
       const memory = readJson(path, null);
-      const fallbackAcceptedAt = Number.isFinite(memory?.at) && memory.at > 0 ? memory.at : now;
-      // Flush any limit-fallback acceptances recovered from memory after a prior review-ledger write failure,
-      // including legacy Antigravity routes upgrading to per-ID receipt tracking.
-      if (!dry && memory?.pendingLimitAccepted?.length) {
+      const fallbackAcceptedAt = Number.isFinite(memory?.pendingLimitAcceptedAt) && memory.pendingLimitAcceptedAt > 0
+        ? memory.pendingLimitAcceptedAt
+        : Number.isFinite(memory?.at) && memory.at > 0 ? memory.at : now;
+      const pendingHandoffs = memory?.pendingLimitHandoffs && typeof memory.pendingLimitHandoffs === 'object' && !Array.isArray(memory.pendingLimitHandoffs)
+        ? memory.pendingLimitHandoffs : null;
+      const pendingLimitIds = [...new Set([
+        ...(memory?.pendingLimitAccepted ?? []),
+        ...Object.keys(pendingHandoffs ?? {}),
+      ])];
+      let pendingLimitFlushFailed = false;
+      // Flush any limit-fallback acceptances or proven handoff identities recovered from memory after a prior
+      // review-ledger write failure, including legacy Antigravity routes upgrading to per-ID receipt tracking.
+      if (!dry && pendingLimitIds.length) {
         try {
-          recordLimitFallbackAccepted(dir, target.name, memory.pendingLimitAccepted, fallbackAcceptedAt);
+          recordLimitFallbackAccepted(dir, target.name, pendingLimitIds, fallbackAcceptedAt, pendingHandoffs);
           delete memory.pendingLimitAccepted;
+          delete memory.pendingLimitAcceptedAt;
+          delete memory.pendingLimitHandoffs;
           write(path, memory);
-        } catch { /* Keep pendingLimitAccepted in memory and pass it to scheduleReviews below. */ }
+        } catch {
+          pendingLimitFlushFailed = true;
+        }
       }
-      const confirmedLimitIds = memory?.pendingLimitAccepted?.length ? new Set(memory.pendingLimitAccepted) : null;
+      const remainingPendingHandoffs = memory?.pendingLimitHandoffs && typeof memory.pendingLimitHandoffs === 'object' && !Array.isArray(memory.pendingLimitHandoffs) && Object.keys(memory.pendingLimitHandoffs).length
+        ? memory.pendingLimitHandoffs : null;
+      const remainingLimitIds = [...new Set([
+        ...(memory?.pendingLimitAccepted ?? []),
+        ...Object.keys(remainingPendingHandoffs ?? {}),
+      ])];
+      const confirmedLimitIds = remainingLimitIds.length ? new Set(remainingLimitIds) : null;
       // Earlier routes and the GitHub lookup may have taken time. Recheck
       // the verdict log immediately before scheduling or enqueuing this route.
       const snapshot = wakeSnapshot(dir, initial);
       const routing = snapshot.reviewError ? { ...target, reviewPool: undefined } : target;
       const board = splitForDelivery(dir, snapshot, routing, now, options, openPrHeads, config.repo);
+      if (pendingLimitFlushFailed) board.reviewError ??= 'Review state update failed for ' + target.name;
       const reviews = routing.reviewPool && !(architectConflict && target.architect)
         ? scheduleReviews({ dir, cwd: resolve(flags.cwd ?? process.cwd()), target, board,
           config, options, now, dry, tasks, session,
-          reviewOnly: Boolean(flags['review-only']), primaryReachable: canDeliver(target), confirmedLimitIds, confirmedLimitAt: fallbackAcceptedAt }) : [];
+          reviewOnly: Boolean(flags['review-only']), primaryReachable: canDeliver(target), confirmedLimitIds, confirmedLimitAt: fallbackAcceptedAt, confirmedLimitHandoffs: remainingPendingHandoffs }) : [];
       let row, attempted = false;
       if (architectConflict && target.architect) {
         row = { action: 'needs_human', why: 'multiple targets claim architect; human must decide', mail: [], prs: [] };

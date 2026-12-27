@@ -2926,3 +2926,164 @@ test('regression: legacy migration preserves last-handoff fallback selection for
   assert.equal(sent.length, 0, 'persisted pr77-last identity must prevent replay after target memory deletion');
   assert.equal(afterDelete.reviews.find(r => r.sha === sha)?.state, 'primary');
 });
+
+test('regression: legacy migration preserves fallback timestamp adjustment when createdAt < outbound activity < limitFallbackAt <= legacyAt', async t => {
+  const { dir, configure, put, request, step, sent } = fixture(t);
+  const { cwd, commits: [sha] } = repository(dir, 1);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const base = Date.now();
+  const legacyAt = base - 5000;
+  const origCreatedAt = new Date(legacyAt - 4000).toISOString();
+  const outboundAt = new Date(legacyAt - 3000).toISOString();
+  const siblingCreatedAt = new Date(legacyAt - 2000).toISOString();
+  const limitFallbackAt = legacyAt - 1000;
+  configure([{
+    name: 'ag-adjusted-fallback',
+    via: 'antigravity',
+    conversation: 'conv-adjusted-1',
+    agents: ['antigravity'],
+    reviewPool: { ...pool, since: new Date(base - 30_000).toISOString(), maxPerDay: 2 },
+  }]);
+  // Original review handoff predates outbound activity, but became actionable when capped at limitFallbackAt > outboundAt.
+  request('pr88-capped', { fromAgent: 'codex', toAgent: 'antigravity', commitSha: sha, goal: 'Review PR #88', createdAt: origCreatedAt });
+  // Unrelated outbound reply by antigravity after pr88-capped creation but before limitFallbackAt.
+  put('handoffs/ag-outbound.json', {
+    id: 'ag-outbound',
+    mode: 'ack',
+    createdAt: outboundAt,
+    fromAgent: 'antigravity',
+    toAgent: 'claude',
+    goal: 'Unrelated reply',
+  });
+  // Sibling handoff created between outbound activity and limitFallbackAt; under legacy adjusted timestamps it sorts BEFORE pr88-capped.
+  request('sib-after-reply', { fromAgent: 'codex', toAgent: 'antigravity', mode: 'handoff', commitSha: undefined, goal: 'Sibling after reply', createdAt: siblingCreatedAt });
+  const { createHash } = await import('node:crypto');
+  const jobId = createHash('sha256').update(JSON.stringify(['codex', 'antigravity', sha]).toLowerCase()).digest('hex');
+  const legacyWork = createHash('sha256').update(JSON.stringify([['sib-after-reply', 'pr88-capped'], null])).digest('hex').slice(0, 16);
+  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+  put('wake/ag-adjusted-fallback.json', {
+    work: legacyWork,
+    tries: 1,
+    at: legacyAt,
+    day: new Date(base).toISOString().slice(0, 10),
+    sent: 1,
+  });
+  put('wake/reviews/ag-adjusted-fallback.json', {
+    day: '2020-01-01',
+    sent: 0,
+    items: {},
+    limitFallbackAt: { [jobId]: limitFallbackAt },
+    limitFallbackAccepted: { [jobId]: legacyAt },
+  });
+
+  const send = async (_, text) => { sent.push(text); return { queued: true }; };
+  const [first] = await step({ send }, { cwd });
+  assert.equal(sent.length, 0, 'legacy delivered fallback and sibling must not replay when createdAt < outbound < limitFallbackAt <= legacyAt');
+  assert.equal(first.reviews.find(r => r.sha === sha)?.state, 'primary');
+  const mem = JSON.parse(readFileSync(join(dir, 'wake/ag-adjusted-fallback.json'), 'utf8'));
+  assert.deepEqual(Object.values(mem.items).filter(i => i.migrated).map(i => i.id).sort(), ['pr88-capped', 'sib-after-reply']);
+  const ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/ag-adjusted-fallback.json'), 'utf8'));
+  const expectedIdentity = JSON.stringify(['conv-adjusted-1', 'handoff', 'pr88-capped', origCreatedAt, 'codex', 'antigravity']);
+  assert.equal(ledger.limitFallbackHandoffs?.[jobId], expectedIdentity, 'persisted identity must retain original handoff createdAt');
+
+  // Deleting target memory post-migration must still recognize pr88-capped by its original identity.
+  rmSync(join(dir, 'handoffs/sib-after-reply.json'));
+  rmSync(join(dir, 'wake/ag-adjusted-fallback.json'));
+  const [afterDelete] = await step({ send }, { cwd });
+  assert.equal(sent.length, 0, 'persisted original identity must prevent replay after target memory deletion');
+  assert.equal(afterDelete.reviews.find(r => r.sha === sha)?.state, 'primary');
+});
+
+test('regression: failed proven fallback identity write during legacy migration is persisted, retried on recovery, and prevents replay after target-memory deletion', async t => {
+  const { dir, configure, put, request, step, sent } = fixture(t);
+  const { cwd, commits: [sha] } = repository(dir, 1);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const base = Date.now();
+  const legacyAt = base - 5000;
+  const origCreatedAt = new Date(legacyAt - 3000).toISOString();
+  configure([{
+    name: 'ag-identity-retry',
+    via: 'antigravity',
+    conversation: 'conv-retry-1',
+    agents: ['antigravity'],
+    reviewPool: { ...pool, since: new Date(base - 30_000).toISOString(), maxPerDay: 2 },
+  }]);
+  request('pr89-retry', { fromAgent: 'codex', toAgent: 'antigravity', commitSha: sha, goal: 'Review PR #89', createdAt: origCreatedAt });
+  const { createHash } = await import('node:crypto');
+  const jobId = createHash('sha256').update(JSON.stringify(['codex', 'antigravity', sha]).toLowerCase()).digest('hex');
+  const legacyWork = createHash('sha256').update(JSON.stringify([['pr89-retry'], null])).digest('hex').slice(0, 16);
+  const expectedIdentity = JSON.stringify(['conv-retry-1', 'handoff', 'pr89-retry', origCreatedAt, 'codex', 'antigravity']);
+  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+  put('wake/ag-identity-retry.json', {
+    work: legacyWork,
+    tries: 1,
+    at: legacyAt,
+    day: new Date(base).toISOString().slice(0, 10),
+    sent: 1,
+  });
+  // Ledger already uses today's day so scheduleReviews does not save; only recordLimitFallbackAccepted writes to it.
+  const today = new Date(base).toISOString().slice(0, 10);
+  const ledgerPath = join(dir, 'wake/reviews/ag-identity-retry.json');
+  put('wake/reviews/ag-identity-retry.json', {
+    day: today,
+    sent: 0,
+    items: {},
+    limitFallbackAccepted: { [jobId]: legacyAt },
+  });
+
+  const send = async (_, text) => { sent.push(text); return { queued: true }; };
+  const rename = fs.renameSync;
+  let ledgerWriteBlocked = true;
+  try {
+    fs.renameSync = (src, dest) => {
+      if (ledgerWriteBlocked && dest === ledgerPath) {
+        throw Object.assign(new Error('read-only review ledger'), { code: 'EROFS' });
+      }
+      return rename(src, dest);
+    };
+    syncBuiltinESMExports();
+
+    // Pass 1: migration succeeds in target memory, but writing proven identity to the review ledger fails.
+    const [pass1] = await step({ send }, { cwd });
+    assert.equal(sent.length, 0, 'migrated fallback must not replay when ledger identity write fails');
+    assert.match(String(pass1.reviewError ?? ''), /Review state update failed/);
+    const mem1 = JSON.parse(readFileSync(join(dir, 'wake/ag-identity-retry.json'), 'utf8'));
+    assert.equal(mem1.work, undefined);
+    assert.deepEqual(mem1.pendingLimitHandoffs?.[jobId], { identity: expectedIdentity, at: legacyAt },
+      'unflushed proven fallback identity must be persisted in target memory for retry');
+    const ledger1 = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+    assert.equal(ledger1.limitFallbackHandoffs?.[jobId], undefined);
+
+    // Pass 2: ledger recovers; pending identity write is retried and cleared from target memory.
+    ledgerWriteBlocked = false;
+    const [pass2] = await step({ send }, { cwd });
+    assert.equal(sent.length, 0);
+    assert.equal(pass2.reviewError, undefined);
+    const ledger2 = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+    assert.equal(ledger2.limitFallbackHandoffs?.[jobId], expectedIdentity,
+      'pending fallback identity must be flushed into review ledger once writable');
+    assert.equal(ledger2.limitFallbackAccepted?.[jobId], legacyAt,
+      'flushing pending identity must preserve original limitFallbackAccepted timestamp');
+    const mem2 = JSON.parse(readFileSync(join(dir, 'wake/ag-identity-retry.json'), 'utf8'));
+    assert.equal(mem2.pendingLimitHandoffs, undefined, 'flushed pendingLimitHandoffs must be cleared from target memory');
+  } finally {
+    fs.renameSync = rename;
+    syncBuiltinESMExports();
+  }
+
+  // Pass 3: target memory is deleted; persisted identity in the recovered ledger still prevents replay.
+  rmSync(join(dir, 'wake/ag-identity-retry.json'));
+  const [pass3] = await step({ send }, { cwd });
+  assert.equal(sent.length, 0, 'recovered persisted identity must prevent replay after target memory deletion');
+  assert.equal(pass3.reviews.find(r => r.sha === sha)?.state, 'primary');
+});
