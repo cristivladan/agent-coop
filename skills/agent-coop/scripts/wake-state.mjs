@@ -64,7 +64,10 @@ function durableAtomicWriteJson(filePath, data) {
 function validateWalRecord(rec, walName) {
   if (!isPlainObject(rec)) throw new Error(walName + ': invalid record');
   for (const k of Object.keys(rec)) {
-    if (!['day', 'sent', 'items'].includes(k)) throw new Error(walName + ': invalid record');
+    if (!['gen', 'day', 'sent', 'items'].includes(k)) throw new Error(walName + ': invalid record');
+  }
+  if (rec.gen !== undefined && (!Number.isSafeInteger(rec.gen) || rec.gen < 1)) {
+    throw new Error(walName + ': invalid record');
   }
   if (rec.day !== undefined && (typeof rec.day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(rec.day))) {
     throw new Error(walName + ': invalid record');
@@ -110,6 +113,7 @@ export function readWakeMemory(path, fallback) {
   }
   if (!rawWal) return base ?? fallback;
   const walName = path.split(/[\\/]/).pop() + '.wal';
+  const baseGen = Number.isSafeInteger(base?.walGen) && base.walGen >= 0 ? base.walGen : 0;
   const lines = rawWal.split('\n');
   let applied = false;
   for (let idx = 0; idx < lines.length; idx++) {
@@ -124,6 +128,8 @@ export function readWakeMemory(path, fallback) {
       throw new Error(walName + ': invalid JSON');
     }
     validateWalRecord(rec, walName);
+    // Skip WAL entries already checkpointed in the compacted snapshot (e.g. crash between rename and WAL unlink).
+    if (rec.gen !== undefined ? rec.gen <= baseGen : baseGen > 0) continue;
     if (!isPlainObject(base)) base = {};
     if (rec.day !== undefined) base.day = rec.day;
     if (rec.sent !== undefined) base.sent = rec.sent;
@@ -138,6 +144,11 @@ export function readWakeMemory(path, fallback) {
     applied = true;
   }
   return applied ? base : (base ?? fallback);
+}
+
+/** Next monotonic WAL generation number strictly greater than `memory`'s checkpointed `walGen`. */
+export function nextWakeWalGen(memory) {
+  return (Number.isSafeInteger(memory?.walGen) && memory.walGen >= 0 ? memory.walGen : 0) + 1;
 }
 
 /** Append and fsync an O(batch) durable record to the per-target WAL journal before or after send(). */
@@ -157,16 +168,19 @@ export function appendWakeJournal(path, record) {
   if (created) syncDirectory(dir);
 }
 
-/** Atomically write and fsync target wake memory, sync directory, then remove the superseded WAL journal. */
+/** Atomically write and fsync target wake memory with an incremented `walGen` checkpoint, then remove the superseded WAL. */
 export function commitWakeMemory(path, memory, writeFn = null) {
+  const nextGen = nextWakeWalGen(memory);
+  const snapshot = isPlainObject(memory) ? { ...memory, walGen: nextGen } : memory;
   if (typeof writeFn === 'function') {
-    writeFn(path, memory);
+    writeFn(path, snapshot);
     const fd = openSync(path, 'r+');
     try { fsyncSync(fd); } finally { closeSync(fd); }
     syncDirectory(dirname(path));
   } else {
-    durableAtomicWriteJson(path, memory);
+    durableAtomicWriteJson(path, snapshot);
   }
+  if (isPlainObject(memory)) memory.walGen = nextGen;
   const walPath = path + '.wal';
   try {
     retryFs(() => unlinkSync(walPath));

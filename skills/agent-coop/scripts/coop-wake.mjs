@@ -14,7 +14,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
-import { appendWakeJournal, claimWorker, commitWakeMemory, hasWakeJournal, isLegacyDeliveryMemory, loadWakeConfig, readJson, readWakeMemory, receiptAckId, receiptMatchesSession, receiptSessionId, wakeHealth } from './wake-state.mjs';
+import { appendWakeJournal, claimWorker, commitWakeMemory, hasWakeJournal, isLegacyDeliveryMemory, loadWakeConfig, nextWakeWalGen, readJson, readWakeMemory, receiptAckId, receiptMatchesSession, receiptSessionId, wakeHealth } from './wake-state.mjs';
 import { syncState } from './coop-sync.mjs';
 import { atomicWriteJson as write } from './coop.mjs';
 import { canDeliver, codexActivity, deliver, unreachableReason } from './wake-adapters.mjs';
@@ -118,11 +118,28 @@ function createLogTail(filePath, initialOffset = null) {
   };
 }
 
+function readHandoffsWithPaths(dir) {
+  const handoffs = [];
+  const handoffPaths = new Map();
+  let names = [];
+  try { names = readdirSync(dir).filter((f) => /\.(json|lock)$/.test(f)); } catch {}
+  for (const name of names) {
+    const fullPath = join(dir, name);
+    const data = json(fullPath, null);
+    if (!data) continue;
+    handoffs.push(data);
+    handoffPaths.set(data, fullPath);
+  }
+  return { handoffs, handoffPaths };
+}
+
 export function readBoard(dir) {
+  const { handoffs, handoffPaths } = readHandoffsWithPaths(join(dir, 'handoffs'));
   const events = readLinesWithOffset(join(dir, 'events.jsonl'));
   const mail = readLinesWithOffset(join(dir, 'mail.jsonl'));
   return {
-    handoffs: files(join(dir, 'handoffs')),
+    handoffs,
+    handoffPaths,
     locks: files(join(dir, 'locks')),
     events: events.records,
     mail: mail.records,
@@ -457,6 +474,7 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
     commitWakeMemory(path, memory);
     dirty = false;
   }
+  const walGen = nextWakeWalGen(memory);
   const acks = new Map(board.handoffs.filter(h => h.mode === 'ack').map(h => [h.id, h]));
   const cutoff = now - options.maxAgeHours * HOUR;
   const all = pending(board, target.agents, now, { ...options, receipts: true, directOnly: target.directOnly, since: Date.parse(target.since) || 0 });
@@ -563,10 +581,12 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
     if (h.mode === 'ack') continue;
     handoffByAck.set(receiptAckId(target, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent), h);
   }
-  const initialHandoffFiles = new Set();
-  for (const m of due) {
-    if (m.kind === 'handoff' && existsSync(join(dir, 'handoffs', m.id + '.json'))) initialHandoffFiles.add(m.id);
-  }
+  const isDeletedHandoff = (m) => {
+    if (m.kind !== 'handoff') return false;
+    const h = handoffByAck.get(m.ack);
+    const hPath = h ? board.handoffPaths?.get(h) : null;
+    return Boolean(hPath && !existsSync(hPath));
+  };
   const refreshLogs = () => {
     const newEvents = readNewEvents();
     const newMail = readNewMail();
@@ -601,7 +621,7 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
         if (Number.isFinite(at) && at >= minAt) return true;
       }
       if (isReviewedNow(m)) return true;
-      if (m.kind === 'handoff' && initialHandoffFiles.has(m.id) && !existsSync(join(dir, 'handoffs', m.id + '.json'))) return true;
+      if (isDeletedHandoff(m)) return true;
       return false;
     };
     while (dryOffset < due.length) {
@@ -644,7 +664,7 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
         }
         return false;
       }
-      if (initialHandoffFiles.has(m.id) && !existsSync(join(dir, 'handoffs', m.id + '.json'))) return false;
+      if (isDeletedHandoff(m)) return false;
     }
     return true;
   };
@@ -672,7 +692,7 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
           oversizedEntries[m.ack] = { id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt),
             at: batchNow, tries: options.maxTries, state: 'stuck', reason: 'oversized', session: sessionId };
         }
-        appendWakeJournal(path, { day: memory.day, sent: memory.sent, items: oversizedEntries });
+        appendWakeJournal(path, { gen: walGen, day: memory.day, sent: memory.sent, items: oversizedEntries });
         Object.assign(items, oversizedEntries);
         dirty = true;
       }
@@ -695,7 +715,7 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
       const nextSent = memory.sent + 1;
       // Append O(batch) sending intent before mutating in-memory ledger or spawning, so a failed WAL append
       // cannot poison the finally snapshot with an unsent `sending` batch or consumed quota.
-      appendWakeJournal(path, { day: memory.day, sent: nextSent, items: sendingEntries });
+      appendWakeJournal(path, { gen: walGen, day: memory.day, sent: nextSent, items: sendingEntries });
       Object.assign(items, sendingEntries);
       memory.sent = nextSent;
       dirty = true;
@@ -721,7 +741,7 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
         }
         settledEntries[m.ack] = item;
       }
-      appendWakeJournal(path, { items: settledEntries });
+      appendWakeJournal(path, { gen: walGen, items: settledEntries });
       if (batch.every(m => items[m.ack].state === 'stuck')) action = 'stuck';
       if (['failed', 'unknown', 'stuck'].includes(action)) {
         return { mail: batchIds, prs: [], action, attempted: true };

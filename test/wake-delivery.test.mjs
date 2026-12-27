@@ -9,7 +9,7 @@ import { test } from 'node:test';
 
 import * as wake from '../skills/agent-coop/scripts/coop-wake.mjs';
 import { deliver } from '../skills/agent-coop/scripts/wake-adapters.mjs';
-import { commitWakeMemory, readWakeMemory } from '../skills/agent-coop/scripts/wake-state.mjs';
+import { appendWakeJournal, commitWakeMemory, readWakeMemory } from '../skills/agent-coop/scripts/wake-state.mjs';
 
 const script = join(import.meta.dirname, '../skills/agent-coop/scripts/coop-wake.mjs');
 const status = join(import.meta.dirname, '../skills/agent-coop/scripts/coop-status.mjs');
@@ -2266,4 +2266,148 @@ test('regression: incremental log tail parses mixed-termination appends immediat
     assert.equal(notices.length, 2, 'incomplete fragment must allow batch 2, and completing it must stop batch 3');
     assert.equal(row.mail.includes('rev-unterminated'), false, 'complete unterminated trailing review verdict must suppress rev-unterminated immediately');
   }
+});
+
+test('regression: multi-route pass skips handoffs deleted after shared board snapshot before later route starts', async (t) => {
+  const { dir, put } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  put('wake.json', JSON.stringify({
+    targets: [
+      { name: 'ag-del-a', via: 'antigravity', conversation: 'conv-del-a', agents: ['ag-da'], directOnly: true },
+      { name: 'ag-del-b', via: 'antigravity', conversation: 'conv-del-b', agents: ['ag-db'], directOnly: true },
+      { name: 'ag-del-c', via: 'antigravity', conversation: 'conv-del-c', agents: ['ag-dc'], directOnly: true },
+    ],
+    options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 },
+  }));
+  const tCreated = new Date(now - 60_000).toISOString();
+  put('handoffs/da-1.json', { id: 'da-1', fromAgent: 'codex', toAgent: 'ag-da', mode: 'handoff', createdAt: tCreated, goal: 'route a work' });
+  put('handoffs/db-deleted.json', { id: 'db-deleted', fromAgent: 'codex', toAgent: 'ag-db', mode: 'handoff', createdAt: tCreated, goal: 'deleted before route b starts' });
+  put('handoffs/db-kept.json', { id: 'db-kept', fromAgent: 'codex', toAgent: 'ag-db', mode: 'handoff', createdAt: new Date(now - 50_000).toISOString(), goal: 'kept on route b' });
+  put('handoffs/dc-only-deleted.json', { id: 'dc-only-deleted', fromAgent: 'codex', toAgent: 'ag-dc', mode: 'handoff', createdAt: tCreated, goal: 'only item deleted before route c starts' });
+
+  const noticesByRoute = new Map();
+  const { report } = await wake.pass(dir, {}, {
+    send: async (route, text) => {
+      const list = noticesByRoute.get(route.name) ?? [];
+      list.push(text);
+      noticesByRoute.set(route.name, list);
+      if (route.name === 'ag-del-a') {
+        // Delete handoffs AFTER shared readBoard() snapshot and BEFORE ag-del-b / ag-del-c start receiptPass.
+        rmSync(join(dir, 'handoffs/db-deleted.json'), { force: true });
+        rmSync(join(dir, 'handoffs/dc-only-deleted.json'), { force: true });
+      }
+      return { queued: true };
+    },
+  });
+
+  const rowB = report.find(r => r.target === 'ag-del-b');
+  const rowC = report.find(r => r.target === 'ag-del-c');
+  assert.deepEqual(rowB?.mail, ['db-kept'], 'route B must skip handoff deleted after shared board snapshot');
+  assert.equal((noticesByRoute.get('ag-del-b') ?? []).some(n => n.includes('db-deleted')), false);
+  assert.equal((noticesByRoute.get('ag-del-c') ?? []).length, 0, 'route C must not send when its only handoff was deleted after snapshot');
+  assert.equal(rowC?.action, 'none');
+});
+
+test('regression: surviving WAL after snapshot rename cannot overwrite newer confirmed or reviewed states', async (t) => {
+  const { dir, put, step } = fixture(t);
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const day = new Date(now).toISOString().slice(0, 10);
+  const route = { name: 'ag-wal-gen', via: 'antigravity', conversation: 'conv-wal-gen', agents: ['antigravity'], directOnly: true };
+  put('wake.json', JSON.stringify({ targets: [route], options: { ...options, maxPerDay: 10 } }));
+  const ts1 = now - 6000;
+  const ts2 = now - 3000;
+  put('mail.jsonl', [
+    JSON.stringify({ id: 'gen-1', to: 'antigravity', from: 'codex', kind: 'question', text: 'confirmed before crash', at: ts1 }),
+    JSON.stringify({ id: 'gen-2', to: 'antigravity', from: 'codex', kind: 'question', text: 'reviewed before crash', at: ts2 }),
+  ].join('\n') + '\n');
+
+  const ack1 = 'wake-ack-' + createHash('sha256')
+    .update(JSON.stringify([['antigravity', 'conv-wal-gen'], 'mail', 'gen-1', new Date(ts1).toISOString(), 'codex', 'antigravity']))
+    .digest('hex').slice(0, 16);
+  const ack2 = 'wake-ack-' + createHash('sha256')
+    .update(JSON.stringify([['antigravity', 'conv-wal-gen'], 'mail', 'gen-2', new Date(ts2).toISOString(), 'codex', 'antigravity']))
+    .digest('hex').slice(0, 16);
+
+  const memPath = join(dir, 'wake/ag-wal-gen.json');
+  const walPath = memPath + '.wal';
+  mkdirSync(join(dir, 'wake'), { recursive: true });
+
+  // Simulate writing WAL intent (sending/queued) for generation 1, then compacting a snapshot containing
+  // newer confirmed/reviewed states while crashing strictly AFTER snapshot rename and BEFORE WAL unlink.
+  appendWakeJournal(memPath, {
+    gen: 1,
+    day,
+    sent: 1,
+    items: {
+      [ack1]: { id: 'gen-1', from: 'codex', to: 'antigravity', created: ts1, at: now - 4000, tries: 1, state: 'sending', session: 'antigravity:conv-wal-gen' },
+      [ack2]: { id: 'gen-2', from: 'codex', to: 'antigravity', created: ts2, at: now - 4000, tries: 1, state: 'queued', queued: true, session: 'antigravity:conv-wal-gen' },
+    },
+  });
+
+  const origUnlink = fs.unlinkSync;
+  fs.unlinkSync = (file) => {
+    if (file === walPath) {
+      const err = new Error('simulated crash before WAL unlink');
+      err.code = 'EIO';
+      throw err;
+    }
+    return origUnlink(file);
+  };
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => commitWakeMemory(memPath, {
+      day,
+      sent: 1,
+      items: {
+        [ack1]: { id: 'gen-1', from: 'codex', to: 'antigravity', created: ts1, at: now - 4000, tries: 1, state: 'confirmed', confirmedAt: now - 1000, session: 'antigravity:conv-wal-gen' },
+        [ack2]: { id: 'gen-2', from: 'codex', to: 'antigravity', created: ts2, at: now - 4000, tries: 1, state: 'reviewed', session: 'antigravity:conv-wal-gen' },
+      },
+    }), /simulated crash before WAL unlink/);
+  } finally {
+    fs.unlinkSync = origUnlink;
+    syncBuiltinESMExports();
+  }
+
+  assert.equal(existsSync(walPath), true, 'WAL survives after simulated crash between rename and unlink');
+  const recovered = readWakeMemory(memPath, null);
+  assert.equal(recovered.items[ack1]?.state, 'confirmed', 'surviving superseded WAL must NOT overwrite confirmed state with sending');
+  assert.equal(recovered.items[ack2]?.state, 'reviewed', 'surviving superseded WAL must NOT overwrite reviewed state with queued');
+
+  // Next pass must clean up the stale WAL without replaying or regressing confirmed/reviewed states.
+  let sends = 0;
+  const row = await step(async () => { sends++; return { queued: true }; });
+  assert.equal(sends, 0);
+  assert.equal(row.action, 'none');
+  assert.equal(existsSync(walPath), false, 'stale surviving WAL must be removed on recovery pass');
+  const finalMem = JSON.parse(readFileSync(memPath, 'utf8'));
+  assert.equal(finalMem.items[ack1]?.state, 'confirmed');
+  assert.equal(finalMem.items[ack2]?.state, 'reviewed');
+  assert.ok(finalMem.walGen >= 2, 'compaction must advance monotonic walGen checkpoint');
+
+  // A genuinely newer WAL generation (gen > walGen) written before compaction must still be replayed.
+  const ack3 = 'wake-ack-future-gen';
+  appendWakeJournal(memPath, {
+    gen: finalMem.walGen + 1,
+    day,
+    sent: 2,
+    items: {
+      [ack3]: { id: 'gen-3', from: 'codex', to: 'antigravity', created: now, at: now, tries: 1, state: 'sending', session: 'antigravity:conv-wal-gen' },
+    },
+  });
+  const withNewerWal = readWakeMemory(memPath, null);
+  assert.equal(withNewerWal.items[ack3]?.state, 'sending', 'newer WAL generation (> walGen) must still replay');
+  assert.equal(withNewerWal.items[ack1]?.state, 'confirmed');
 });
