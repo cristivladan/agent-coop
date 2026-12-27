@@ -344,6 +344,7 @@ export function receiptMatchesSession(ack, item, target) {
 /** True when a wake state file still holds pre-receipt activity-based delivery memory. */
 export function isLegacyDeliveryMemory(memory) {
   return Boolean(memory && typeof memory === 'object' && !memory.items
+    && !Number.isSafeInteger(memory.walGen)
     && (typeof memory.work === 'string' || Number.isFinite(memory.at)));
 }
 

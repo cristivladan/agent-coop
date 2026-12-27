@@ -681,7 +681,6 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
   if (state.day !== day) Object.assign(state, { day, sent: 0 });
   const receiptTarget = receiptIdentityTarget(target);
   const sessionId = receiptSessionId(receiptTarget);
-  const activeReceiptMode = Boolean(receiptSessionId(target));
   const previous = sessionId
     ? readWakeMemory(join(dir, 'wake', target.name + '.json'), {}) : {};
   const handoffAckId = (h) => receiptAckId(receiptTarget, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent);
@@ -724,17 +723,23 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
   const maxPerDay = target.reviewPool.maxPerDay ?? options.maxPerDay;
   const pushFallback = (job, at, row) => {
     // Receipt identity includes the original creation time. Activity-based
-    // delivery (including architect mode) instead becomes actionable when the session hands work back.
-    const receipts = activeReceiptMode && !waitingFor;
+    // delivery instead becomes actionable when the session hands work back.
+    const receipts = Boolean(sessionId) && !waitingFor;
     const fallback = receipts
       ? pickGroupHandoff(job.handoffs, previousItems, handoffAckId)
       : job.handoffs.findLast(h => !waitingFor || waitingFor.includes(h.toAgent));
     if (fallback) {
-      board.handoffs.push(receipts ? fallback : {
-        ...fallback,
-        originalCreatedAt: fallback.originalCreatedAt ?? fallback.createdAt,
-        createdAt: new Date(Math.max(at, Date.parse(fallback.createdAt))).toISOString(),
-      });
+      if (receipts) {
+        board.handoffs.push(fallback);
+      } else {
+        const cloned = {
+          ...fallback,
+          originalCreatedAt: fallback.originalCreatedAt ?? fallback.createdAt,
+          createdAt: new Date(Math.max(at, Date.parse(fallback.createdAt))).toISOString(),
+        };
+        if (board.handoffPaths?.has(fallback)) board.handoffPaths.set(cloned, board.handoffPaths.get(fallback));
+        board.handoffs.push(cloned);
+      }
     }
     row.fallback = 'primary';
   };

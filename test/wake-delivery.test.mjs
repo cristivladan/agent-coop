@@ -4455,3 +4455,301 @@ test('regression: outgoing wake-ack in architect mode does not suppress unrelate
   assert.equal(sent.length, 2);
   assert.match(sent[1], /m2/);
 });
+
+test('regression: PR-only architect snapshot is not misclassified as legacy so subsequent mail-only EIO preserves PR throttle', async (t) => {
+  const { dir, put } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const route = { name: 'ag-pr-not-legacy', via: 'antigravity', conversation: 'conv-pr-not-legacy', agents: ['antigravity'], directOnly: true, architect: true };
+  put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 1, maxPerDay: 10 } }));
+  const prs = [{ number: 501, headRefOid: 'a'.repeat(40), title: 'PR 501', isDraft: false }];
+
+  const sent = [];
+  // Pass 1: PR-only send (no mail yet).
+  const [p1] = (await wake.pass(dir, {}, {
+    send: async (_, text) => { sent.push(text); return { queued: true }; },
+    listPrs: async () => prs,
+  })).report;
+  assert.equal(p1.action, 'send');
+  assert.deepEqual(p1.prs, [501]);
+
+  // Pass 2: new mail arrives while PR #501 is throttled; snapshot rename throws EIO after mail send.
+  put('mail.jsonl', JSON.stringify({ id: 'm-after-pr', to: 'antigravity', from: 'codex', kind: 'question', text: 'mail only', at: now - 2_000 }) + '\n');
+  const memPath = join(dir, 'wake/ag-pr-not-legacy.json');
+  const origRename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (to === memPath) {
+      const err = new Error('simulated mail-only rename EIO');
+      err.code = 'EIO';
+      throw err;
+    }
+    return origRename(from, to);
+  };
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(
+      () => wake.pass(dir, {}, {
+        send: async (_, text) => { sent.push(text); return { queued: true }; },
+        listPrs: async () => prs,
+      }),
+      /simulated mail-only rename EIO/,
+    );
+  } finally {
+    fs.renameSync = origRename;
+    syncBuiltinESMExports();
+  }
+  assert.equal(sent.length, 2);
+  assert.doesNotMatch(sent[1], /#501/);
+
+  // Pass 3: WAL recovery must NOT misclassify Pass 1's PR-only snapshot as legacy and drop PR throttling!
+  const [p3] = (await wake.pass(dir, {}, {
+    send: async (_, text) => { sent.push(text); return { queued: true }; },
+    listPrs: async () => prs,
+  })).report;
+  assert.equal(sent.length, 2, 'PR #501 must not be resent after mail-only WAL recovery despite maxTries=1');
+  assert.equal(p3.action, 'stuck');
+});
+
+test('regression: cloned fallback handoff preserves snapshot path identity so deleting review during batch 1 skips delivery in batch 2', async (t) => {
+  const { dir, put } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const sha = 'b'.repeat(40);
+  const route = {
+    name: 'ag-fb-delete',
+    via: 'antigravity',
+    conversation: 'conv-fb-delete',
+    agents: ['antigravity'],
+    directOnly: true,
+    architect: true,
+    reviewPool: { reviewer: 'antigravity', maxParallel: 1, base: 'origin/main', maxPerDay: 1 },
+  };
+  put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+  writeFileSync(join(dir, 'wake/reviews/ag-fb-delete.json'), JSON.stringify({ day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} }));
+  // Seed 130 earlier mail items so batch 1 fills up and the capped review fallback lands in batch 2.
+  const mailLines = [];
+  for (let i = 0; i < 130; i++) {
+    mailLines.push(JSON.stringify({ id: `fill-${i}`, to: 'antigravity', from: 'codex', kind: 'question', text: `filler ${i}`, at: now - (200 - i) * 100 }));
+  }
+  put('mail.jsonl', mailLines.join('\n') + '\n');
+  put('handoffs/rev-deleted-mid.json', {
+    id: 'rev-deleted-mid', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: sha,
+    createdAt: new Date(now - 1_000).toISOString(), goal: 'Deleted before batch 2',
+  });
+
+  const sent = [];
+  let batchNum = 0;
+  const [row] = (await wake.pass(dir, {}, {
+    send: async (_, text) => {
+      batchNum++;
+      sent.push(text);
+      if (batchNum === 1) rmSync(join(dir, 'handoffs/rev-deleted-mid.json'));
+      return { queued: true };
+    },
+  })).report;
+  assert.ok(sent.length >= 2);
+  assert.equal(row.mail.includes('rev-deleted-mid'), false, 'fallback review deleted during batch 1 must not be delivered in batch 2');
+  assert.equal(sent.some(n => n.includes('rev-deleted-mid')), false);
+});
+
+test('regression: architect mode detects lock and activity acquired during listPrs before first send', async (t) => {
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const prs = [{ number: 502, headRefOid: 'c'.repeat(40), title: 'PR 502', isDraft: false }];
+
+  // Subcase A: lock acquired during listPrs blocks first send as busy.
+  const f1 = fixture(t);
+  mkdirSync(join(f1.dir, 'locks'), { recursive: true });
+  f1.put('wake.json', JSON.stringify({
+    repo: 'owner/test-repo',
+    targets: [{ name: 'ag-lock-listprs', via: 'antigravity', conversation: 'conv-lock', agents: ['antigravity'], directOnly: true, architect: true }],
+    options: { quietSec: 300, retryMin: 10, maxTries: 2, maxPerDay: 10 },
+  }));
+  f1.put('mail.jsonl', JSON.stringify({ id: 'm-lock', to: 'antigravity', from: 'codex', kind: 'question', text: 'hello', at: now - 5_000 }) + '\n');
+  let sent1 = 0;
+  const [r1] = (await wake.pass(f1.dir, {}, {
+    send: async () => { sent1++; return { queued: true }; },
+    listPrs: async () => {
+      f1.put('locks/heavy.lock', { agent: 'antigravity', at: Date.now() });
+      return prs;
+    },
+  })).report;
+  assert.equal(r1.action, 'busy', 'lock acquired during listPrs must block first architect send');
+  assert.equal(sent1, 0);
+
+  // Subcase B: activity appended during listPrs within quietSec blocks first send as busy.
+  const f2 = fixture(t);
+  f2.put('wake.json', JSON.stringify({
+    repo: 'owner/test-repo',
+    targets: [{ name: 'ag-act-listprs', via: 'antigravity', conversation: 'conv-act', agents: ['antigravity'], directOnly: true, architect: true }],
+    options: { quietSec: 300, retryMin: 10, maxTries: 2, maxPerDay: 10 },
+  }));
+  f2.put('mail.jsonl', JSON.stringify({ id: 'm-act', to: 'antigravity', from: 'codex', kind: 'question', text: 'hello', at: now - 5_000 }) + '\n');
+  let sent2 = 0;
+  const [r2] = (await wake.pass(f2.dir, {}, {
+    send: async () => { sent2++; return { queued: true }; },
+    listPrs: async () => {
+      f2.put('events.jsonl', JSON.stringify({ ts: new Date().toISOString(), type: 'claim', agent: 'antigravity' }) + '\n');
+      return prs;
+    },
+  })).report;
+  assert.equal(r2.action, 'busy', 'activity appended during listPrs must block first architect send');
+  assert.equal(sent2, 0);
+});
+
+test('regression: PR-only ENOENT in architect mode enforces retry backoff and maxTries instead of unlimited immediate retries', async (t) => {
+  const { dir, put } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const route = { name: 'ag-pr-enoent', via: 'antigravity', conversation: 'conv-pr-enoent', agents: ['antigravity'], directOnly: true, architect: true };
+  put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+  const prs = [{ number: 503, headRefOid: 'd'.repeat(40), title: 'PR 503', isDraft: false }];
+  let attempts = 0;
+  const failEnoent = async () => { attempts++; const e = new Error('enoent'); e.code = 'ENOENT'; throw e; };
+
+  const [p1] = (await wake.pass(dir, {}, { send: failEnoent, listPrs: async () => prs })).report;
+  assert.equal(p1.action, 'failed');
+  assert.equal(attempts, 1);
+
+  // Immediately after (within retryMin): must wait instead of immediately retrying!
+  const [p2] = (await wake.pass(dir, {}, { send: failEnoent, listPrs: async () => prs })).report;
+  assert.equal(p2.action, 'waiting', 'PR-only ENOENT must enforce retryMin backoff');
+  assert.equal(attempts, 1);
+
+  // Age memory.at past retryMin -> second ENOENT reaches maxTries=2 -> stuck.
+  const memPath = join(dir, 'wake/ag-pr-enoent.json');
+  const mem = JSON.parse(readFileSync(memPath, 'utf8'));
+  mem.at -= 15 * 60_000;
+  writeFileSync(memPath, JSON.stringify(mem));
+  const [p3] = (await wake.pass(dir, {}, { send: failEnoent, listPrs: async () => prs })).report;
+  assert.equal(p3.action, 'stuck');
+  assert.equal(attempts, 2);
+
+  // Subsequent pass remains stuck with no further retries.
+  const [p4] = (await wake.pass(dir, {}, { send: failEnoent, listPrs: async () => prs })).report;
+  assert.equal(p4.action, 'stuck');
+  assert.equal(attempts, 2);
+});
+
+test('regression: same-ID mailbox message consuming quota does not falsely mark unsent review handoff as limitFallbackAccepted', async (t) => {
+  const { dir, put } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const sha = 'e'.repeat(40);
+  const route = {
+    name: 'ag-same-id-mail',
+    via: 'antigravity',
+    conversation: 'conv-same-id-mail',
+    agents: ['antigravity'],
+    directOnly: true,
+    architect: true,
+    reviewPool: { reviewer: 'antigravity', maxParallel: 1, base: 'origin/main', maxPerDay: 1 },
+  };
+  // maxPerDay: 1 so batch 1 consumes the entire quota before batch 2 (which holds the review handoff).
+  put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 1 } }));
+  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+  writeFileSync(join(dir, 'wake/reviews/ag-same-id-mail.json'), JSON.stringify({ day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} }));
+  const mailLines = [
+    JSON.stringify({ id: 'shared-rev-id', to: 'antigravity', from: 'codex', kind: 'question', text: 'mailbox collision', at: now - 250_000 }),
+  ];
+  for (let i = 0; i < 130; i++) {
+    mailLines.push(JSON.stringify({ id: `qfill-${i}`, to: 'antigravity', from: 'codex', kind: 'question', text: `fill ${i}`, at: now - (200 - i) * 1000 }));
+  }
+  put('mail.jsonl', mailLines.join('\n') + '\n');
+  put('handoffs/shared-rev-id.json', {
+    id: 'shared-rev-id', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: sha,
+    createdAt: new Date(now - 1_000).toISOString(), goal: 'Unsent capped review sharing ID with mailbox item',
+  });
+
+  const sent = [];
+  await wake.pass(dir, {}, {
+    send: async (_, text) => { sent.push(text); return { queued: true }; },
+  });
+  assert.equal(sent.length, 1, 'maxPerDay=1 must stop after batch 1');
+  assert.doesNotMatch(sent[0], /Unsent capped review sharing ID/, 'review handoff was not sent in batch 1');
+  const reviewLedger = JSON.parse(readFileSync(join(dir, 'wake/reviews/ag-same-id-mail.json'), 'utf8'));
+  assert.equal(Object.keys(reviewLedger.limitFallbackAccepted ?? {}).length, 0, 'same-ID mailbox message must not falsely mark unsent review handoff as limitFallbackAccepted');
+});
+
+test('regression: all-oversized mail plus failed PR-only architect send preserves failed action and writes audit log', async (t) => {
+  const { dir, put } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const route = { name: 'ag-over-pr-fail', via: 'antigravity', conversation: 'conv-over-pr-fail', agents: ['antigravity'], directOnly: true, architect: true };
+  put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+  // Single mail whose ID itself exceeds MAX_RECEIPT_NOTICE_CHARS even in compact mode.
+  put('mail.jsonl', JSON.stringify({ id: 'x'.repeat(17_000), to: 'antigravity', from: 'codex', kind: 'question', text: 'huge', at: now - 5_000 }) + '\n');
+  const prs = [{ number: 504, headRefOid: 'f'.repeat(40), title: 'PR 504', isDraft: false }];
+
+  const [row] = (await wake.pass(dir, {}, {
+    send: async () => { const e = new Error('enoent'); e.code = 'ENOENT'; throw e; },
+    listPrs: async () => prs,
+  })).report;
+  assert.equal(row.action, 'failed', 'PR-only fallback ENOENT under maxTries=2 must preserve failed action instead of overwriting with stuck');
+  assert.deepEqual(row.prs, [504]);
+  const logs = readFileSync(join(dir, 'wake/log.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.equal(logs.length, 1, 'failed PR-only fallback send must be recorded in wake/log.jsonl');
+  assert.equal(logs[0].action, 'failed');
+  assert.deepEqual(logs[0].prs, [504]);
+});
+
+test('regression: architect mode dry-run respects batch sizing and daily quota instead of reporting all 200 items', async (t) => {
+  const { dir, put } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const route = { name: 'ag-arch-dry-quota', via: 'antigravity', conversation: 'conv-arch-dry-quota', agents: ['antigravity'], directOnly: true, architect: true };
+  put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 1 } }));
+  const mailLines = [];
+  for (let i = 0; i < 200; i++) {
+    mailLines.push(JSON.stringify({ id: `dry-${i}`, to: 'antigravity', from: 'codex', kind: 'question', text: `item ${i}`, at: now - (200 - i) * 10 }));
+  }
+  put('mail.jsonl', mailLines.join('\n') + '\n');
+  const prs = [{ number: 505, headRefOid: '1'.repeat(40), title: 'PR 505', isDraft: false }];
+
+  const [dryRow] = (await wake.pass(dir, { 'dry-run': true }, { listPrs: async () => prs })).report;
+  assert.equal(dryRow.action, 'send');
+  assert.ok(dryRow.mail.length > 0 && dryRow.mail.length < 200, `dry-run with maxPerDay=1 must report only batch 1 items, got ${dryRow.mail.length}`);
+  assert.deepEqual(dryRow.prs, [505]);
+
+  // Verify live run with maxPerDay=1 delivers the exact same count planned by dry-run!
+  const [liveRow] = (await wake.pass(dir, {}, {
+    send: async () => ({ queued: true }),
+    listPrs: async () => prs,
+  })).report;
+  assert.equal(liveRow.mail.length, dryRow.mail.length, 'dry-run planned item count must exactly match live delivery under maxPerDay=1');
+});
