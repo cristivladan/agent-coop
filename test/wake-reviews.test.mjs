@@ -2690,7 +2690,9 @@ test('regression: upgrading legacy Antigravity route flushes pendingLimitAccepte
   const mem = JSON.parse(readFileSync(join(dir, 'wake/ag-upgrade.json'), 'utf8'));
   assert.equal(mem.pendingLimitAccepted, undefined, 'flushed pendingLimitAccepted must be cleared from target memory');
   assert.equal(mem.work, undefined);
-  assert.ok(Object.values(mem.items).some(i => i.id === 'pr44-ag-limit' && i.state === 'confirmed' && i.migrated));
+  const migratedLimit = Object.values(mem.items).find(i => i.id === 'pr44-ag-limit' && i.migrated);
+  assert.ok(migratedLimit && ['queued', 'unconfirmed'].includes(migratedLimit.state), 'legacy limit fallback must stay unconfirmed without a matching ack');
+  assert.equal(migratedLimit.confirmedAt, undefined);
 
   // Review #2: interrupted in-flight review recovers as unknown (never silently re-launched or duplicated to primary).
   assert.equal(launchedShas.includes(shaRunning), false, 'interrupted in-flight review must not be silently re-launched on upgrade');
@@ -2703,9 +2705,11 @@ test('regression: upgrading legacy Antigravity route flushes pendingLimitAccepte
   assert.equal(second.action, 'queued');
   assert.deepEqual(second.mail, ['pr46-ag-retry']);
   assert.equal(sent.length, 1);
-  assert.match(sent[0], /wake-ack-[a-f0-9]+/);
+  const retryAck = sent[0].match(/wake-ack-[a-f0-9]+/)?.[0];
+  assert.ok(retryAck);
+  request(retryAck, { mode: 'ack', fromAgent: 'antigravity', toAgent: 'codex', commitSha: undefined });
 
-  // Durable ledger recovery: if target memory disappears after migration (without a board ack),
+  // Durable ledger recovery: if target memory disappears after migration (without a board ack for pr44-ag-limit),
   // review #1's limitFallbackAccepted in wake/reviews/ag-upgrade.json still prevents replay to primary or pool.
   rmSync(join(dir, 'wake/ag-upgrade.json'));
   const [afterDelete] = await step({
@@ -2718,5 +2722,8 @@ test('regression: upgrading legacy Antigravity route flushes pendingLimitAccepte
   }, { cwd });
   assert.equal(launchedShas.includes(shaLimit), false, 'durable limitFallbackAccepted must still prevent pool re-launch after target memory deletion');
   assert.equal(afterDelete.reviews.find(r => r.sha === shaLimit)?.state, 'primary');
-  assert.equal(afterDelete.mail.includes('pr44-ag-limit'), false, 'durable limitFallbackAccepted must prevent primary replay when target memory is lost');
+  assert.equal(sent.length, 1, 'durable limitFallbackAccepted must prevent primary replay when target memory is lost');
+  const restoredMem = JSON.parse(readFileSync(join(dir, 'wake/ag-upgrade.json'), 'utf8'));
+  const restoredLimit = Object.values(restoredMem.items).find(i => i.id === 'pr44-ag-limit');
+  assert.ok(restoredLimit && ['queued', 'unconfirmed'].includes(restoredLimit.state), 'restored limit fallback must remain unconfirmed until acknowledged');
 });

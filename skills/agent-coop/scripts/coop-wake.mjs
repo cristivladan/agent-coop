@@ -316,7 +316,7 @@ function legacyAcceptedAcks(dir, target, sessionId, memory, board, options, cand
     const matchesWork = (list) => list.length > 0 && hash([list.map(m => m.id), null]) === memory.work;
     const legacyPending = pending(board, target.agents, legacyAt, { ...options, directOnly: target.directOnly, since: Date.parse(target.since) || 0 })
       .filter(m => Date.parse(m.createdAt) <= legacyAt);
-    if (matchesWork(legacyPending)) {
+    if (matchesWork(legacyPending) && legacyPending.every(m => countById.get(m.id) === 1)) {
       for (const m of legacyPending) accepted.add(ackOf(m));
     }
     for (let i = 0; i < eligible.length; i++) {
@@ -406,9 +406,11 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
     const entry = items[ack];
     if (!entry && (Number.isFinite(m.limitFallbackAcceptedAt) || migratedAccepted?.has(ack))) {
       const acceptedAt = Number.isFinite(m.limitFallbackAcceptedAt) ? m.limitFallbackAcceptedAt : legacyAt;
+      // Preserve legacy acceptance in a non-replaying, unconfirmed state; only a matching receipt confirms it.
+      const state = now - acceptedAt >= options.retryMin * 60000 ? 'unconfirmed' : 'queued';
       items[ack] = { id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt),
-        at: acceptedAt, state: 'confirmed', confirmedAt: acceptedAt, migrated: true };
-      dirty = true;
+        at: acceptedAt, queued: true, migrated: true, state };
+      if (!confirm(ack, items[ack])) dirty = true;
       continue;
     }
     // The local worker state can disappear while the board still has the receipt.

@@ -414,10 +414,16 @@ test('upgrading legacy Antigravity delivery memory skips only proven delivered i
   const migrated = JSON.parse(readFileSync(join(dir, 'wake/ag-legacy.json'), 'utf8'));
   assert.equal(migrated.work, undefined);
   assert.equal(migrated.sent, 3, 'migration must preserve existing daily sent count');
-  const confirmedIds = Object.values(migrated.items).filter(i => i.state === 'confirmed' && i.migrated).map(i => i.id);
-  assert.deepEqual(confirmedIds, ['delivered-before-upgrade']);
+  const migratedEntries = Object.entries(migrated.items).filter(([, i]) => i.migrated);
+  assert.deepEqual(migratedEntries.map(([, i]) => i.id), ['delivered-before-upgrade']);
+  assert.ok(['queued', 'unconfirmed'].includes(migratedEntries[0][1].state), 'legacy acceptance must stay unconfirmed until acknowledged');
+  assert.equal(migratedEntries[0][1].confirmedAt, undefined);
 
-  // Subsequent pass must not replay delivered-before-upgrade or queued items, while new work still arrives.
+  // Only a matching wake-ack receipt promotes the migrated entry to confirmed.
+  const [migratedAck] = migratedEntries[0];
+  handoff(migratedAck, { mode: 'ack', fromAgent: 'antigravity', toAgent: 'codex' });
+
+  // Subsequent pass confirms the migrated entry via its ack, does not replay queued items, and delivers new work.
   const postCreated = new Date(now - 2000).toISOString();
   handoff('post-upgrade-msg', { fromAgent: 'codex', toAgent: 'antigravity', createdAt: postCreated });
   put('events.jsonl', [
@@ -429,6 +435,8 @@ test('upgrading legacy Antigravity delivery memory skips only proven delivered i
   assert.equal(second.action, 'queued');
   assert.deepEqual(second.mail, ['post-upgrade-msg']);
   assert.equal(sent.length, 2);
+  const afterAck = JSON.parse(readFileSync(join(dir, 'wake/ag-legacy.json'), 'utf8'));
+  assert.equal(afterAck.items[migratedAck].state, 'confirmed');
 });
 
 test('antigravity and codex routes with directOnly disabled resolve broadcast mail via pending() to concrete alias and preserve board-only receipts', async (t) => {
@@ -515,8 +523,45 @@ test('legacy migration keys acceptance by full identity so a delivered handoff n
   assert.match(sent[0], /Unread mail for antigravity: shared-1/);
   assert.doesNotMatch(sent[0], /Unread handoffs for antigravity/);
   const migrated = JSON.parse(readFileSync(join(dir, 'wake/ag-shared-id.json'), 'utf8'));
-  assert.equal(Object.values(migrated.items).filter(i => i.state === 'confirmed' && i.migrated).length, 1);
-  assert.equal(Object.values(migrated.items).filter(i => i.state === 'queued').length, 1);
+  const migratedItem = Object.values(migrated.items).find(i => i.migrated);
+  assert.ok(migratedItem && ['queued', 'unconfirmed'].includes(migratedItem.state));
+  assert.equal(Object.values(migrated.items).filter(i => !i.migrated && i.state === 'queued').length, 1);
+});
+
+test('legacy migration does not accept an ambiguous ID collision when both items predate legacyAt', async (t) => {
+  const { dir, configure, handoff, put, sent, step } = fixture(t);
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const legacyAt = now - 10_000;
+  const day = new Date(now).toISOString().slice(0, 10);
+  configure([{
+    name: 'ag-pre-collision',
+    via: 'antigravity',
+    conversation: 'conv-pre-col-1',
+    agents: ['antigravity'],
+    directOnly: true,
+  }]);
+  mkdirSync(join(dir, 'wake'), { recursive: true });
+  // Both items share ID "dup-1" and predate legacyAt; activity filtering leaves only the unread mail in legacyPending.
+  handoff('dup-1', { fromAgent: 'codex', toAgent: 'antigravity', createdAt: new Date(legacyAt - 6000).toISOString(), goal: 'earlier handoff' });
+  put('events.jsonl', JSON.stringify({ ts: new Date(legacyAt - 4000).toISOString(), type: 'handoff_written', fromAgent: 'antigravity', toAgent: 'codex', id: 'reply' }) + '\n');
+  put('mail.jsonl', JSON.stringify({ id: 'dup-1', to: 'antigravity', from: 'codex', kind: 'question', text: 'unread mail before legacyAt', at: legacyAt - 2000 }) + '\n');
+  const legacyWork = createHash('sha256').update(JSON.stringify([['dup-1'], null])).digest('hex').slice(0, 16);
+  put('wake/ag-pre-collision.json', { work: legacyWork, tries: 1, at: legacyAt, day, sent: 1 });
+
+  const sendAg = async (_, text) => { sent.push(text); return { queued: true }; };
+  const row = await step(sendAg);
+  assert.equal(row.action, 'queued');
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], /Unread mail for antigravity: dup-1/);
+  const mem = JSON.parse(readFileSync(join(dir, 'wake/ag-pre-collision.json'), 'utf8'));
+  assert.equal(Object.values(mem.items).some(i => i.migrated), false, 'ambiguous pre-legacyAt ID collision must not silently mark either item accepted');
 });
 
 test('work-only legacy memory without valid delivery timestamp never suppresses a reused handoff ID', async (t) => {
