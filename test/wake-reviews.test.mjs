@@ -73,6 +73,208 @@ test('a verdict clears matching review and blind-review notices, never a new SHA
   assert.deepEqual((await step())[0].mail.sort(), ['another', 'batch', 'fixed', 'message']);
 });
 
+const providers = ['codex', 'claude', 'antigravity', 'grok', 'command'];
+function reviewTarget(via) {
+  const reviewer = via === 'command' ? 'custom' : via;
+  return {
+    name: reviewer, via, agents: [reviewer], thread: 'primary', conversation: 'local',
+    url: 'http://127.0.0.1:9999/event', command: ['node', 'example.mjs'],
+    reviewPool: via === 'command' ? { ...pool, reviewer, command: ['node', 'example.mjs'] } : pool,
+  };
+}
+
+for (const via of providers) {
+  test(`stale wake: ${via} cannot queue a same-provider relay by naming another author`, async t => {
+    const { configure, request, step, sent, put } = fixture(t);
+    const target = reviewTarget(via);
+    const [reviewer] = target.agents;
+    configure([target]);
+    request('pr16-relay', { fromAgent: reviewer + '-ac16-review', toAgent: reviewer,
+      goal: 'Relayed review of PR #16. Record --author alice --agent ' + reviewer });
+    const [before] = await step();
+    assert.deepEqual(before.mail, []);
+    assert.equal(before.reviews, undefined);
+    assert.match(before.reviewAttention, /independent reviewer/);
+    put('reviews.jsonl', { ...approve, reviewer });
+    const [after] = await step();
+    assert.deepEqual(after.mail, []);
+    assert.equal(after.reviewAttention, undefined);
+    assert.equal(sent.length, 0);
+  });
+
+  test(`stale wake: ${via} filters relayed verdicts by author, reviewer and exact SHA`, async t => {
+    const { configure, request, step, put } = fixture(t);
+    const target = reviewTarget(via);
+    const [toAgent] = target.agents;
+    configure([target]);
+    const relay = { fromAgent: 'relay', toAgent, mode: 'blind-review', goal: "Review PR #16 --author='Alice'" };
+    request('pr16-relay', relay);
+    request('pr16-new', { ...relay, commitSha: other });
+    request('pr16-other', { ...relay, goal: 'Review PR #16 --author bob' });
+    request('ordinary', { toAgent, mode: 'handoff' });
+    put('reviews.jsonl', { ...approve, reviewer: toAgent, verdict: 'request-changes' });
+    const [row] = await step({}, { 'dry-run': true });
+    assert.deepEqual(row.mail.sort(), ['ordinary', 'pr16-new', 'pr16-other']);
+    assert.equal(row.reviews, undefined);
+  });
+}
+
+test('stale wake: terminal PRs are excluded before scheduling, delivery and global tests', async t => {
+  const { put, request, step, sent } = fixture(t);
+  const targets = providers.map(reviewTarget);
+  targets.push({ name: 'desk', via: 'claude', agents: ['desk'], architect: true, port: 9999 });
+  put('wake.json', { repo: 'example/repo', targets, options: { quietSec: 0 } });
+  for (const { name } of targets) {
+    request('pr16-' + name, { toAgent: name });
+    request('pr17-' + name, { toAgent: name, mode: 'blind-review', commitSha: other });
+  }
+  const rows = await step({ listPrs: async () => [
+    { number: 16, state: 'MERGED', headRefOid: sha.toUpperCase() },
+    { number: 17, state: 'CLOSED', headRefOid: other },
+  ] }, { 'dry-run': true });
+  for (const row of rows) {
+    assert.equal(row.action, 'none', row.target);
+    assert.deepEqual(row.mail, []);
+    assert.equal(row.reviews, undefined);
+  }
+  assert.equal(sent.length, 0);
+});
+
+test('stale wake: no false closure from incomplete PR data, conflicting scope or a different SHA', async t => {
+  const { put, request, step } = fixture(t);
+  put('wake.json', { repo: 'example/repo', targets: [route], options: { quietSec: 0 } });
+  request('pr16-a', { goal: 'Review foreign/repo#16' });
+  request('pr16-b', { fromAgent: 'bob', goal: 'Review PR #16 and #17' });
+  request('pr16-c', { commitSha: other });
+  request('pr19-d', { fromAgent: 'eve' });
+  request('pr16-ordinary', { mode: 'handoff' });
+  for (const listPrs of [async () => [{ number: 16, state: 'MERGED', headRefOid: sha }],
+    async () => [], async () => { throw new Error('offline'); }]) {
+    const [row] = await step({ listPrs }, { 'dry-run': true });
+    assert.deepEqual(row.mail.sort(), ['pr16-a', 'pr16-b', 'pr16-c', 'pr16-ordinary', 'pr19-d']);
+  }
+});
+
+test('stale wake: file paths and branch names are not foreign PRs, and bare text cannot establish PR scope', async t => {
+  const { put, request, step } = fixture(t);
+  put('wake.json', { repo: 'example/repo', targets: [route], options: { quietSec: 0 } });
+  request('pr16-file', { goal: 'Review src/app.ts #16' });
+  request('pr16-branch', { fromAgent: 'bob', goal: 'Review feat/wake #16' });
+  request('pr16-lines', { fromAgent: 'carol', goal: 'Review docs/plan.md\n#16' });
+  request('plain', { fromAgent: 'dave', goal: 'Investigate #16' });
+  const [row] = await step({ listPrs: async () => [{ number: 16, state: 'MERGED', headRefOid: sha }] }, { 'dry-run': true });
+  assert.deepEqual(row.mail, ['plain']);
+});
+
+test('stale wake: prose cannot override a verdict for the trusted sender or alias', async t => {
+  const { configure, request, put, step } = fixture(t);
+  put('reviews.jsonl', approve);
+  request('flag', { goal: 'Fix --author parsing' });
+  request('bare', { notes: 'check --author' });
+  request('conflict', { verify: '--author bob --author carol' });
+  assert.deepEqual((await step({}, { 'dry-run': true }))[0].mail, []);
+  configure([{ ...route, reviewPool: { ...pool, authorAliases: { 'alice-api': 'alice' } } }]);
+  request('alias', { fromAgent: 'alice-api', goal: 'Fix --author parsing' });
+  assert.deepEqual((await step({}, { 'dry-run': true }))[0].mail, []);
+});
+
+test('stale wake: partial GitHub results and subsequent batches survive a missing PR', async () => {
+  const { listPullRequests } = await import('../skills/agent-coop/scripts/coop-wake.mjs');
+  const queries = [];
+  const execute = async (_, args) => {
+    queries.push(args[args.indexOf('-f') + 1]);
+    if (queries.length === 1) throw Object.assign(new Error('not found'), {
+      stdout: JSON.stringify({ data: { repository: { p1: null, p2: { number: 2, state: 'MERGED', headRefOid: sha } } },
+        errors: [{ path: ['repository', 'p1'] }] }),
+    });
+    if (queries.length === 2) return { stdout: '{"data":{"repository":null}}' };
+    return { stdout: JSON.stringify({ data: { repository: { p101: { number: 101, state: 'OPEN', headRefOid: other } } } }) };
+  };
+  const rows = await listPullRequests({ repo: 'example/repo' }, Array.from({ length: 101 }, (_, i) => i + 1), false, execute);
+  assert.equal(queries.length, 3);
+  assert.match(queries[0], /p2:pullRequest\(number:2\)/);
+  assert.deepEqual(rows.map(p => p.number), [2, 101]);
+});
+
+test('stale wake: earlier rounds of a closed PR stay quiet only until reopening', async t => {
+  const { put, request, step } = fixture(t);
+  put('wake.json', { repo: 'example/repo', targets: [route], options: { quietSec: 0 } });
+  request('pr16-before', { createdAt: new Date(Date.now() - 60000).toISOString() });
+  request('pr16-head', { commitSha: other });
+  const list = state => async () => [{ number: 16, headRefOid: other, state, closedAt: new Date().toISOString() }];
+  assert.deepEqual((await step({ listPrs: list('CLOSED') }))[0].mail, []);
+  assert.deepEqual((await step({ listPrs: list('OPEN') }))[0].mail.sort(), ['pr16-before', 'pr16-head']);
+});
+
+test('stale wake: a failed merge-cache write does not interrupt ordinary delivery', async t => {
+  const { dir, put, request, step } = fixture(t);
+  mkdirSync(join(dir, 'wake'));
+  put('wake/merged', 'not a directory');
+  put('wake.json', { repo: 'example/repo', targets: [route], options: { quietSec: 0 } });
+  request('pr16-review');
+  request('ordinary', { mode: 'handoff' });
+  const [row] = await step({ listPrs: async () => [{ number: 16, headRefOid: sha, state: 'MERGED' }] });
+  assert.deepEqual(row.mail, ['ordinary']);
+});
+
+test('stale wake: a confirmed merge retires prior rounds across restarts and manual wait, scoped to the repo', async t => {
+  const { dir, put, request, step, sent } = fixture(t);
+  const configure = repo => put('wake.json', { repo, targets: [route], options: { quietSec: 0 } });
+  configure('example/repo');
+  const now = Date.now();
+  request('pr14-round4', { createdAt: new Date(now - 60000).toISOString() });
+  request('pr14-final', { commitSha: other, createdAt: new Date(now - 5000).toISOString() });
+  const listPrs = async () => [{ number: 14, headRefOid: other, state: 'MERGED', mergedAt: new Date(now).toISOString() }];
+  const [preview] = await step({ listPrs }, { 'dry-run': true });
+  assert.deepEqual(preview.mail, []);
+  assert.equal(existsSync(join(dir, 'wake')), false);
+  assert.deepEqual((await step({ listPrs }))[0].mail, []);
+  let lookups = 0;
+  const offline = async () => { lookups++; throw new Error('offline'); };
+  assert.deepEqual((await step({ listPrs: offline }))[0].mail, []);
+  assert.equal(lookups, 0);
+  assert.equal(sent.length, 0);
+  const out = execFileSync(process.execPath, [join(scripts, 'coop-wake.mjs'), 'wait', '--agent', 'codex',
+    '--state-dir', dir, '--max-min', '0.001'], { encoding: 'utf8', timeout: 5000 });
+  assert.doesNotMatch(out, /pr14-/);
+  configure('example/another');
+  assert.deepEqual((await step({ listPrs: offline }))[0].mail.sort(), ['pr14-final', 'pr14-round4']);
+});
+
+test('stale wake: a closed PR can reopen, and stale queue receipts retire without inventing an ack', async t => {
+  const { put, request, step, sent } = fixture(t);
+  put('wake.json', { repo: 'example/repo', targets: [route], options: { quietSec: 0 } });
+  request('pr16-queued', { fromAgent: 'relay', goal: 'Review PR #16 --author alice' });
+  const list = state => async () => [{ number: 16, headRefOid: sha, state }];
+  assert.deepEqual((await step({ listPrs: list('CLOSED') }))[0].mail, []);
+  await step({ listPrs: list('OPEN'), send: async (_, text) => { sent.push(text); return { queued: true, resume: 'failed' }; } });
+  assert.equal(sent.length, 1);
+  put('reviews.jsonl', approve);
+  const [resolved] = await step({ listPrs: list('OPEN') });
+  assert.equal(resolved.action, 'none');
+  assert.equal((await step({}, { 'dry-run': true }))[0].receipt, '');
+  assert.equal(sent.length, 1);
+});
+
+test('stale wake: re-read verdicts after awaiting PR metadata and earlier deliveries', async t => {
+  const { put, request, step, sent } = fixture(t);
+  put('wake.json', { repo: 'example/repo', targets: [route, { name: 'desk', via: 'claude', agents: ['desk'], port: 9999 }],
+    options: { quietSec: 0 } });
+  request('pr16-a');
+  request('pr16-b', { toAgent: 'desk' });
+  request('ordinary', { mode: 'handoff' });
+  const rows = await step({
+    listPrs: async () => { put('reviews.jsonl', approve); return []; },
+    send: async (_, text) => {
+      sent.push(text);
+      put('reviews.jsonl', [approve, { ...approve, reviewer: 'desk' }].map(r => JSON.stringify(r)).join('\n'));
+      return { queued: true };
+    },
+  });
+  assert.deepEqual(rows.map(row => row.mail), [['ordinary'], []]);
+  assert.equal(sent.length, 1);
+});
+
 test('a completed review disappears from previously queued Codex deliveries without inventing a receipt', async t => {
   const { put, request, step, sent } = fixture(t);
   request('was-queued');

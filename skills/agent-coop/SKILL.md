@@ -82,7 +82,9 @@ To authorize independent CLI reviews, add the following property to the selected
 
 Set `reviewPool.since` to an ISO timestamp when enabling a pool on an active route. Earlier requests remain on the ordinary delivery path. A conflicting short PR head in the handoff also stays on that path.
 
-If a sender alias differs from the name used by `review check --author`, set a trusted local mapping such as `"authorAliases": {"claude-vat":"claude"}` inside the pool. Set `reviewPool.reviewer` to one of the route's aliases to use it for all sessions. The default is the provider name. An incompatible author named in the handoff goes back to normal delivery. Handoff text cannot change the configured identity.
+If a sender alias differs from the name used by `review check --author`, set a trusted local mapping such as `"authorAliases": {"claude-vat":"claude"}` inside the pool. Set `reviewPool.reviewer` to one of the route's aliases to use it for all sessions. The default is the provider name. A relay's single explicit `--author` can match an existing verdict for the addressed reviewer and exact commit. It never sets the identity for a new review. Unresolved author mismatches stay on normal delivery after the self-review check.
+
+Set `"repo": "owner/repository"` at the top level of `wake.json` to check GitHub for pending reviews with a PR-prefixed ID (such as `pr42-review`) or explicit PR number. A confirmed closure or merge stops delivery for the matching head and earlier requests for that PR. Only merges are cached locally under `wake/merged/`. Missing results and lookup errors do not prove closure. A verdict or merge cannot retract a message already accepted by an external queue. Check the current SHA and recorded verdict before acting on a delayed notice.
 
 The pool skips requests from its own aliases and names prefixed with the provider and a hyphen, such as `codex-audit`. Send these requests to an independent provider. Reviewers must echo all 40 hexadecimal digits of the requested commit. Letter case does not matter.
 
