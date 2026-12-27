@@ -985,3 +985,41 @@ test('regression: selectReceiptBatch stops once a batch reaches maxChars so drai
   const ratio = large.totalAccesses / small.totalAccesses;
   assert.ok(ratio < 5, `expected linear scaling (~4x for 4x backlog), got ${ratio.toFixed(2)}x (${small.totalAccesses} -> ${large.totalAccesses})`);
 });
+
+test('regression: switching a receipt route to architect mode or a non-receipt adapter suppresses stale receipt diagnostics', async (t) => {
+  const { dir, configure, handoff, sent, step } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  configure([{
+    name: 'switch-non-receipt',
+    via: 'antigravity',
+    conversation: 'conv-before-switch',
+    agents: ['peer'],
+    directOnly: true,
+  }]);
+  handoff('confirmed-msg', { fromAgent: 'codex', toAgent: 'peer', goal: 'Will be confirmed' });
+  handoff('unacked-msg', { fromAgent: 'codex', toAgent: 'peer', goal: 'Stays queued' });
+
+  const sendOk = async (_, text) => { sent.push(text); return { queued: true }; };
+  assert.equal((await step(sendOk)).action, 'queued');
+  const acks = sent[0].match(/wake-ack-[a-f0-9]+/g) ?? [];
+  assert.equal(acks.length, 2);
+  // Confirm only the first message so retained memory has BOTH a confirmed lastReceipt and a queued pending item.
+  handoff(acks[0], { mode: 'ack', fromAgent: 'peer', toAgent: 'codex' });
+  await step(sendOk);
+
+  // Switch the same route name (retaining wake/switch-non-receipt.json) to architect mode AND to a non-receipt adapter.
+  for (const nextRoute of [
+    { name: 'switch-non-receipt', via: 'antigravity', conversation: 'conv-before-switch', architect: true, agents: ['peer'], directOnly: true },
+    { name: 'switch-non-receipt', via: 'claude', url: 'http://127.0.0.1:9999/event', agents: ['peer'], directOnly: true },
+  ]) {
+    configure([nextRoute]);
+    const [dry] = (await wake.pass(dir, { 'dry-run': true }, { send: async () => { throw new Error('dry'); } })).report;
+    assert.equal(dry.delivery, '', `non-receipt route (${nextRoute.via}, architect=${Boolean(nextRoute.architect)}) must not expose stale queued receipt items`);
+    assert.equal(dry.receipt, '', `non-receipt route (${nextRoute.via}, architect=${Boolean(nextRoute.architect)}) must not expose stale lastReceipt`);
+  }
+});

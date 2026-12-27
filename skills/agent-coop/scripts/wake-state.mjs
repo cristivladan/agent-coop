@@ -47,10 +47,13 @@ export function receiptAckId(target, kind, id, createdAt, from, to) {
   return 'wake-ack-' + createHash('sha256').update(identity).digest('hex').slice(0, 16);
 }
 
-/** True when a stored receipt entry belongs to `target`'s current session (explicit session field or legacy hash match). */
+/** True when a stored receipt entry belongs to `target`'s current session (explicit session field or legacy hash match).
+ * When `target` is omitted (`null`/`undefined`), matches any receipt entry for legacy callers;
+ * when an explicit non-receipt target is provided, returns false so stale receipt diagnostics are suppressed. */
 export function receiptMatchesSession(ack, item, target) {
+  if (target === null || target === undefined) return true;
   const sessionId = receiptSessionId(target);
-  if (!sessionId) return true;
+  if (!sessionId) return false;
   if (typeof item?.session === 'string') return item.session === sessionId;
   if (!Number.isFinite(item?.created)) return false;
   const createdAt = new Date(item.created).toISOString();
@@ -179,9 +182,12 @@ export function wakeHealth(dir, name, now, target = null) {
         && !pending.some(i => i.state === beat.action)) {
       states.unshift(beat.why ? `${beat.action} (${beat.why})` : beat.action);
     }
-    const sessionId = receiptSessionId(target);
+    const hasTarget = target !== null && target !== undefined;
+    const sessionId = hasTarget ? receiptSessionId(target) : null;
     let last = null;
-    if (sessionId) {
+    if (!hasTarget) {
+      last = memory?.lastReceipt ?? null;
+    } else if (sessionId) {
       const scoped = memory?.lastReceipts?.[sessionId] ?? null;
       let fallback = null;
       if (memory?.lastReceipt) {
@@ -195,8 +201,6 @@ export function wakeHealth(dir, name, now, target = null) {
         }
       }
       last = scoped && fallback ? (fallback.at > scoped.at ? fallback : scoped) : (scoped ?? fallback);
-    } else {
-      last = memory?.lastReceipt ?? null;
     }
     return { service, delivery: [...new Set(states)].join(' / '),
       receipt: last ? 'Last receipt · ' + last.id + ' · ' + new Date(last.at).toISOString() : '' };
