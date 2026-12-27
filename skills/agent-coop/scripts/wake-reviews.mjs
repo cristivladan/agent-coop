@@ -1,11 +1,11 @@
 // Independent, opt-in PR reviews. No board text selects a command, cwd or reviewer.
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { atomicWriteJson as save, readReviewsStrict, recordReview } from './coop.mjs';
+import { atomicWriteJson as save, readReviewsStrict, recordReview, validateReviewEvent } from './coop.mjs';
 import { spawnWithStdinTimeout } from './summon.mjs';
 import { readJson, readWakeMemory, receiptAckId, receiptSessionId } from './wake-state.mjs';
 import { codexPath } from './wake-adapters.mjs';
@@ -191,6 +191,36 @@ async function syncRemoteForReview(cwd, baseRef, sha, { needHead }) {
 
 export function reviewKeys(dir) {
   return new Set(readReviewsStrict(join(dir, 'reviews.jsonl')).map(r => key(r.author, r.reviewer, r.commitSha)));
+}
+
+/** Read and strictly validate reviews.jsonl along with its exact snapshot byte offset. */
+export function reviewKeysWithOffset(dir) {
+  const filePath = join(dir, 'reviews.jsonl');
+  let buf;
+  try { buf = readFileSync(filePath); }
+  catch (e) {
+    if (e.code === 'ENOENT') return { reviewed: new Set(), offset: 0 };
+    throw e;
+  }
+  const reviewed = new Set();
+  const rawLines = buf.toString('utf8').split(/\r?\n/);
+  for (let i = 0; i < rawLines.length; i++) {
+    const trimmed = rawLines[i].trim();
+    if (!trimmed) continue;
+    const ev = validateReviewEvent(JSON.parse(trimmed), `entry #${i + 1}`);
+    reviewed.add(key(ev.author, ev.reviewer, ev.commitSha));
+  }
+  return { reviewed, offset: buf.length };
+}
+
+/** Return the canonical review key if `record` satisfies `validateReviewEvent`, otherwise null. */
+export function validReviewKey(record) {
+  try {
+    const ev = validateReviewEvent(record);
+    return key(ev.author, ev.reviewer, ev.commitSha);
+  } catch {
+    return null;
+  }
 }
 
 // A capsule's default HEAD may be unrelated to a batch listed in its body.

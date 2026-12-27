@@ -18,7 +18,7 @@ import { appendWakeJournal, claimWorker, commitWakeMemory, hasWakeJournal, isLeg
 import { syncState } from './coop-sync.mjs';
 import { atomicWriteJson as write } from './coop.mjs';
 import { canDeliver, codexActivity, deliver, unreachableReason } from './wake-adapters.mjs';
-import { deliveryKey, isHandoffReviewed, pendingReviewPrs, recordLimitFallbackAccepted, reviewKey, reviewKeys, scheduleReviews, splitReviews } from './wake-reviews.mjs';
+import { deliveryKey, isHandoffReviewed, pendingReviewPrs, recordLimitFallbackAccepted, reviewKeysWithOffset, scheduleReviews, splitReviews, validReviewKey } from './wake-reviews.mjs';
 
 export { canDeliver, deliver };
 
@@ -47,10 +47,43 @@ const lines = (path) => { try { return readFileSync(path, 'utf8').split('\n').fi
 const files = (dir) => { try { return readdirSync(dir).filter((f) => /\.(json|lock)$/.test(f)).map((f) => json(join(dir, f), null)).filter(Boolean); } catch { return []; } };
 const hash = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 16);
 
-/** Incremental byte-offset JSONL reader: reads 0 bytes when unchanged and O(delta) when appended. */
-function createLogTail(filePath) {
+/** Read JSONL records together with the exact byte offset consumed so incremental tails never skip appends. */
+function readLinesWithOffset(filePath) {
+  let buf;
+  try { buf = readFileSync(filePath); }
+  catch { return { records: [], offset: 0 }; }
+  const records = [];
+  const lastNl = buf.lastIndexOf(0x0a);
   let offset = 0;
-  try { offset = statSync(filePath).size; } catch (e) { if (e.code !== 'ENOENT') throw e; }
+  if (lastNl !== -1) {
+    offset = lastNl + 1;
+    for (const raw of buf.subarray(0, lastNl).toString('utf8').split('\n')) {
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      try { records.push(JSON.parse(trimmed)); } catch {}
+    }
+  }
+  const tail = buf.subarray(offset);
+  if (tail.length) {
+    const trimmed = tail.toString('utf8').trim();
+    if (trimmed) {
+      try {
+        records.push(JSON.parse(trimmed));
+        offset = buf.length;
+      } catch {}
+    } else {
+      offset = buf.length;
+    }
+  }
+  return { records, offset };
+}
+
+/** Incremental byte-offset JSONL reader: reads 0 bytes when unchanged and O(delta) when appended. */
+function createLogTail(filePath, initialOffset = null) {
+  let offset = Number.isSafeInteger(initialOffset) && initialOffset >= 0 ? initialOffset : 0;
+  if (initialOffset === null || initialOffset === undefined) {
+    try { offset = statSync(filePath).size; } catch (e) { if (e.code !== 'ENOENT') throw e; }
+  }
   return () => {
     let size;
     try { size = statSync(filePath).size; }
@@ -101,19 +134,26 @@ function createLogTail(filePath) {
 }
 
 export function readBoard(dir) {
+  const events = readLinesWithOffset(join(dir, 'events.jsonl'));
+  const mail = readLinesWithOffset(join(dir, 'mail.jsonl'));
   return {
     handoffs: files(join(dir, 'handoffs')),
     locks: files(join(dir, 'locks')),
-    events: lines(join(dir, 'events.jsonl')),
-    mail: lines(join(dir, 'mail.jsonl')),
+    events: events.records,
+    mail: mail.records,
+    logOffsets: { events: events.offset, mail: mail.offset },
   };
 }
 
 // A damaged review log disables automatic verdicts. Ordinary messages
 // and manual wait must still reach their recipients.
 function wakeSnapshot(dir, board = readBoard(dir)) {
-  try { return { ...board, reviewed: reviewKeys(dir), reviewError: undefined }; }
-  catch { return { ...board, reviewed: new Set(), reviewError: 'Review log unavailable' }; }
+  try {
+    const { reviewed, offset } = reviewKeysWithOffset(dir);
+    return { ...board, reviewed, reviewError: undefined, logOffsets: { ...board.logOffsets, reviews: offset } };
+  } catch {
+    return { ...board, reviewed: new Set(), reviewError: 'Review log unavailable', logOffsets: { ...board.logOffsets, reviews: null } };
+  }
 }
 
 /** When the agent last did something itself. Being written to is not doing something. */
@@ -528,16 +568,47 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
     return idle;
   }
   const cli = fileURLToPath(new URL('./coop.mjs', import.meta.url));
+  const readNewEvents = createLogTail(join(dir, 'events.jsonl'), board.logOffsets?.events);
+  const readNewMail = createLogTail(join(dir, 'mail.jsonl'), board.logOffsets?.mail);
+  const readNewReviews = board.reviewError ? () => [] : createLogTail(join(dir, 'reviews.jsonl'), board.logOffsets?.reviews);
+  const liveReviewed = new Set(board.reviewed ?? []);
+  const initialReviewedSize = liveReviewed.size;
   let lastActivity = Math.max(lastActive(board, target.agents), target.via === 'codex' ? codexActivity(target.thread) : 0);
-  const busy = board.locks.some(l => target.agents.includes(l.agent)) || now - lastActivity < options.quietSec * 1000;
+  const handoffByAck = new Map();
+  for (const h of board.handoffs) {
+    if (h.mode === 'ack') continue;
+    handoffByAck.set(receiptAckId(target, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent), h);
+  }
+  const refreshLogs = () => {
+    const newEvents = readNewEvents();
+    const newMail = readNewMail();
+    if (newEvents.length || newMail.length) {
+      lastActivity = Math.max(lastActivity, lastActive({ events: newEvents, mail: newMail }, target.agents));
+    }
+    if (target.via === 'codex') lastActivity = Math.max(lastActivity, codexActivity(target.thread));
+    for (const r of readNewReviews()) {
+      const k = validReviewKey(r);
+      if (k) liveReviewed.add(k);
+    }
+  };
+  const isReviewedNow = (m) => {
+    if (m.kind !== 'handoff') return false;
+    const h = handoffByAck.get(m.ack);
+    return Boolean(h && isHandoffReviewed(h, target, liveReviewed));
+  };
+  // Catch any recipient activity or canonical review verdicts appended since snapshot acquisition (readBoard/wakeSnapshot).
+  refreshLogs();
+  const initialLocks = board.logOffsets ? files(join(dir, 'locks')) : board.locks;
+  const busy = initialLocks.some(l => target.agents.includes(l.agent)) || now - lastActivity < options.quietSec * 1000;
   if (dry) {
     const plannedMail = [];
     const allOversized = [];
     let remainingQuota = Math.max(0, options.maxPerDay - memory.sent);
     let dryOffset = 0;
+    const drySkip = liveReviewed.size > initialReviewedSize ? isReviewedNow : null;
     while (dryOffset < due.length) {
       if (plannedMail.length && remainingQuota <= 0) break;
-      const { batch, oversized, nextOffset } = selectReceiptBatch(target, dir, cli, due, MAX_RECEIPT_NOTICE_CHARS, dryOffset);
+      const { batch, oversized, nextOffset } = selectReceiptBatch(target, dir, cli, due, MAX_RECEIPT_NOTICE_CHARS, dryOffset, drySkip);
       dryOffset = nextOffset;
       if (oversized.length) allOversized.push(...oversized.map(m => m.id));
       if (!batch.length) continue;
@@ -551,34 +622,15 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
       plannedMail.push(...batchIds);
       remainingQuota--;
     }
-    if (!plannedMail.length) return { action: 'stuck', mail: allOversized, prs: [] };
+    if (!plannedMail.length) return allOversized.length ? { action: 'stuck', mail: allOversized, prs: [] } : idle;
     return { mail: plannedMail, prs: [], action: 'send' };
-  }
-  const readNewEvents = createLogTail(join(dir, 'events.jsonl'));
-  const readNewMail = createLogTail(join(dir, 'mail.jsonl'));
-  const readNewReviews = createLogTail(join(dir, 'reviews.jsonl'));
-  const liveReviewed = new Set(board.reviewed ?? []);
-  const handoffByAck = new Map();
-  for (const h of board.handoffs) {
-    if (h.mode === 'ack') continue;
-    handoffByAck.set(receiptAckId(target, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent), h);
   }
   const initialHandoffFiles = new Set();
   for (const m of due) {
     if (m.kind === 'handoff' && existsSync(join(dir, 'handoffs', m.id + '.json'))) initialHandoffFiles.add(m.id);
   }
   const refreshBetweenBatches = (at) => {
-    const newEvents = readNewEvents();
-    const newMail = readNewMail();
-    if (newEvents.length || newMail.length) {
-      lastActivity = Math.max(lastActivity, lastActive({ events: newEvents, mail: newMail }, target.agents));
-    }
-    if (target.via === 'codex') lastActivity = Math.max(lastActivity, codexActivity(target.thread));
-    for (const r of readNewReviews()) {
-      if (typeof r?.author === 'string' && typeof r?.reviewer === 'string' && typeof r?.commitSha === 'string') {
-        liveReviewed.add(reviewKey(r.author, r.reviewer, r.commitSha));
-      }
-    }
+    refreshLogs();
     return files(join(dir, 'locks')).some(l => target.agents.includes(l.agent)) || at - lastActivity < options.quietSec * 1000;
   };
   const isStillPending = (m) => {
@@ -590,8 +642,7 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
       })) return false;
     }
     if (m.kind === 'handoff') {
-      const h = handoffByAck.get(m.ack);
-      if (h && isHandoffReviewed(h, target, liveReviewed)) {
+      if (isReviewedNow(m)) {
         if (items[m.ack]) {
           items[m.ack].state = 'reviewed';
           delete items[m.ack].reason;
@@ -618,7 +669,17 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
         if (!canDeliver(target)) break;
         if (memory.day !== batchDay) Object.assign(memory, { day: batchDay, sent: 0 });
       }
-      const shouldSkip = attempted ? (m) => !isStillPending(m) : null;
+      const shouldSkip = attempted
+        ? (m) => !isStillPending(m)
+        : (liveReviewed.size > initialReviewedSize ? (m) => {
+            if (!isReviewedNow(m)) return false;
+            if (items[m.ack]) {
+              items[m.ack].state = 'reviewed';
+              delete items[m.ack].reason;
+              dirty = true;
+            }
+            return true;
+          } : null);
       const { batch, notice, oversized, nextOffset } = selectReceiptBatch(target, dir, cli, due, MAX_RECEIPT_NOTICE_CHARS, offset, shouldSkip);
       offset = nextOffset;
       if (oversized.length) {
@@ -633,6 +694,7 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
       }
       if (!batch.length) {
         if (attempted) break;
+        if (!oversized.length) return idle;
         return { action: 'stuck', mail: oversized.map(m => m.id), prs: [] };
       }
       const batchIds = batch.map(m => m.id);

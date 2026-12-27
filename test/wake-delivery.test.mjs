@@ -1991,3 +1991,121 @@ test('regression: mid-drain acknowledgement and review resolution skip later bat
   const mem = JSON.parse(readFileSync(join(dir, 'wake/ag-mid-revalidate.json'), 'utf8'));
   assert.equal(mem.items[ackId]?.state, 'confirmed', 'mid-drain acknowledgement must be persisted as confirmed');
 });
+
+test('regression: incremental log tails capture activity appended between snapshot acquisition and tail initialization', async (t) => {
+  const { dir, put } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  put('wake.json', JSON.stringify({
+    targets: [
+      { name: 'ag-first', via: 'antigravity', conversation: 'conv-first', agents: ['ag-one'], directOnly: true },
+      { name: 'ag-second', via: 'antigravity', conversation: 'conv-second', agents: ['ag-two'], directOnly: true },
+    ],
+    options: { quietSec: 60, retryMin: 10, maxTries: 2, maxPerDay: 10 },
+  }));
+  const mailLines = [
+    JSON.stringify({ id: 'first-1', to: 'ag-one', from: 'codex', kind: 'question', text: 'wake first route', at: now - 120_000 }),
+  ];
+  for (let i = 0; i < 160; i++) {
+    mailLines.push(JSON.stringify({ id: `sec-${i}`, to: 'ag-two', from: 'codex', kind: 'question', text: `second route item ${i}`, at: now - 120_000 - (160 - i) * 10 }));
+  }
+  put('mail.jsonl', mailLines.join('\n') + '\n');
+  put('events.jsonl', JSON.stringify({ ts: new Date(now - 120_000).toISOString(), type: 'handoff_written', fromAgent: 'codex', toAgent: 'ag-one' }) + '\n');
+
+  const sentByTarget = new Map();
+  const { report } = await wake.pass(dir, {}, {
+    send: async (route) => {
+      sentByTarget.set(route.name, (sentByTarget.get(route.name) ?? 0) + 1);
+      if (route.name === 'ag-first') {
+        // Appended AFTER readBoard() snapshot acquisition and BEFORE ag-second initializes its log tails.
+        fs.appendFileSync(join(dir, 'events.jsonl'), JSON.stringify({
+          ts: new Date(Date.now()).toISOString(),
+          type: 'handoff_written',
+          fromAgent: 'ag-two',
+          toAgent: 'codex',
+        }) + '\n');
+      }
+      return { queued: true };
+    },
+  });
+  const secondRow = report.find(r => r.target === 'ag-second');
+  assert.equal(sentByTarget.get('ag-first'), 1);
+  assert.equal(sentByTarget.get('ag-second') ?? 0, 0, 'activity appended between snapshot and tail init must prevent interrupting ag-second');
+  assert.equal(secondRow?.action, 'busy', 'ag-second must observe busy state from activity appended after initial readBoard');
+});
+
+test('regression: malformed or incomplete review records appended between batches do not suppress pending reviews', async (t) => {
+  const { dir, put, step } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const route = { name: 'ag-mid-malformed-rev', via: 'antigravity', conversation: 'conv-mid-malformed-rev', agents: ['antigravity'], directOnly: true };
+  put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+
+  const baseAt = now - 120_000;
+  for (let i = 0; i < 120; i++) {
+    put(`handoffs/m1-${i}.json`, {
+      id: `m1-${i}`,
+      fromAgent: 'codex',
+      toAgent: 'antigravity',
+      mode: 'handoff',
+      createdAt: new Date(baseAt + i * 100).toISOString(),
+      goal: `batch 1 item ${i}`,
+    });
+  }
+  const shaMissing = '1'.repeat(40);
+  const shaBadVerdict = '2'.repeat(40);
+  const shaUntrimmed = '3'.repeat(40);
+  const shaValid = '4'.repeat(40);
+  const reviewHandoffs = [
+    ['rev-missing-verdict', shaMissing, baseAt + 70_000],
+    ['rev-bad-verdict', shaBadVerdict, baseAt + 71_000],
+    ['rev-untrimmed-author', shaUntrimmed, baseAt + 72_000],
+    ['rev-valid-verdict', shaValid, baseAt + 73_000],
+  ];
+  for (const [id, commitSha, at] of reviewHandoffs) {
+    put(`handoffs/${id}.json`, {
+      id,
+      fromAgent: 'codex',
+      toAgent: 'antigravity',
+      mode: 'review',
+      commitSha,
+      createdAt: new Date(at).toISOString(),
+      goal: `review ${id}`,
+    });
+  }
+
+  const notices = [];
+  const row = await step(async (_, text) => {
+    notices.push(text);
+    if (notices.length === 1) {
+      fs.appendFileSync(join(dir, 'reviews.jsonl'), [
+        // Incomplete: missing verdict
+        JSON.stringify({ schemaVersion: 1, reviewId: 'r1', ts: new Date(now + 1000).toISOString(), author: 'codex', reviewer: 'antigravity', commitSha: shaMissing }),
+        // Malformed: unknown verdict
+        JSON.stringify({ schemaVersion: 1, reviewId: 'r2', ts: new Date(now + 1000).toISOString(), author: 'codex', reviewer: 'antigravity', commitSha: shaBadVerdict, verdict: 'lgtm' }),
+        // Malformed: untrimmed author
+        JSON.stringify({ schemaVersion: 1, reviewId: 'r3', ts: new Date(now + 1000).toISOString(), author: ' codex ', reviewer: 'antigravity', commitSha: shaUntrimmed, verdict: 'approve' }),
+        // Valid canonical verdict
+        JSON.stringify({ schemaVersion: 1, reviewId: 'r4', ts: new Date(now + 1000).toISOString(), author: 'codex', reviewer: 'antigravity', commitSha: shaValid, verdict: 'approve', summary: 'approved' }),
+      ].join('\n') + '\n');
+    }
+    return { queued: true };
+  });
+
+  assert.ok(notices.length >= 2, 'batch 2 must run for pending review handoffs');
+  assert.equal(row.action, 'queued');
+  assert.equal(row.mail.includes('rev-missing-verdict'), true, 'review record missing verdict must NOT suppress pending review');
+  assert.equal(row.mail.includes('rev-bad-verdict'), true, 'review record with invalid verdict must NOT suppress pending review');
+  assert.equal(row.mail.includes('rev-untrimmed-author'), true, 'review record with untrimmed author must NOT suppress pending review');
+  assert.equal(row.mail.includes('rev-valid-verdict'), false, 'valid canonical review verdict must suppress pending review');
+});
