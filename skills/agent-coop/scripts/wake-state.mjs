@@ -61,6 +61,43 @@ function durableAtomicWriteJson(filePath, data) {
   }
 }
 
+function validateReceiptItem(ack, item, errName, { requireAt = false } = {}) {
+  if (!ack || !isPlainObject(item)
+      || typeof item.id !== 'string' || !item.id
+      || typeof item.state !== 'string' || !VALID_WAL_STATES.has(item.state)
+      || (requireAt || item.state !== 'confirmed'
+        ? !Number.isFinite(item.at)
+        : ((item.at !== undefined && !Number.isFinite(item.at))
+          || (item.confirmedAt !== undefined && !Number.isFinite(item.confirmedAt))
+          || (!Number.isFinite(item.at) && !Number.isFinite(item.confirmedAt))))
+      || (item.created !== undefined && !Number.isFinite(item.created))
+      || (item.tries !== undefined && (!Number.isSafeInteger(item.tries) || item.tries < 0))
+      || (item.from !== undefined && typeof item.from !== 'string')
+      || (item.to !== undefined && typeof item.to !== 'string')) {
+    throw new Error(errName);
+  }
+}
+
+function validateWakeMemory(mem, fileName) {
+  const errName = fileName + ': invalid memory';
+  if (!isPlainObject(mem)) throw new Error(errName);
+  if (mem.walGen !== undefined && (!Number.isSafeInteger(mem.walGen) || mem.walGen < 0)) {
+    throw new Error(errName);
+  }
+  if (mem.day !== undefined && (typeof mem.day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(mem.day))) {
+    throw new Error(errName);
+  }
+  if (mem.sent !== undefined && (!Number.isSafeInteger(mem.sent) || mem.sent < 0)) {
+    throw new Error(errName);
+  }
+  if (mem.items !== undefined) {
+    if (!isPlainObject(mem.items)) throw new Error(errName);
+    for (const [ack, item] of Object.entries(mem.items)) {
+      validateReceiptItem(ack, item, errName);
+    }
+  }
+}
+
 function validateWalRecord(rec, walName) {
   if (!isPlainObject(rec)) throw new Error(walName + ': invalid record');
   for (const k of Object.keys(rec)) {
@@ -79,16 +116,7 @@ function validateWalRecord(rec, walName) {
   const entries = Object.entries(rec.items);
   if (!entries.length) throw new Error(walName + ': invalid record');
   for (const [ack, item] of entries) {
-    if (!ack || !isPlainObject(item)
-        || typeof item.id !== 'string' || !item.id
-        || typeof item.state !== 'string' || !VALID_WAL_STATES.has(item.state)
-        || !Number.isFinite(item.at)
-        || (item.created !== undefined && !Number.isFinite(item.created))
-        || (item.tries !== undefined && (!Number.isSafeInteger(item.tries) || item.tries < 0))
-        || (item.from !== undefined && typeof item.from !== 'string')
-        || (item.to !== undefined && typeof item.to !== 'string')) {
-      throw new Error(walName + ': invalid record');
-    }
+    validateReceiptItem(ack, item, walName + ': invalid record', { requireAt: true });
   }
 }
 
@@ -110,9 +138,7 @@ export function readWakeMemory(path, fallback) {
   const fileName = path.split(/[\\/]/).pop();
   let base = rawBase === MISSING ? null : rawBase;
   if (rawBase !== MISSING) {
-    if (!isPlainObject(base) || (base.items !== undefined && !isPlainObject(base.items))) {
-      throw new Error(fileName + ': invalid memory');
-    }
+    validateWakeMemory(base, fileName);
   }
   let rawWal = '';
   try {
@@ -199,9 +225,7 @@ export function appendWakeJournal(path, record) {
 /** Atomically write and fsync target wake memory with an incremented `walGen` checkpoint, then remove the superseded WAL. */
 export function commitWakeMemory(path, memory, writeFn = null) {
   const fileName = path.split(/[\\/]/).pop();
-  if (!isPlainObject(memory) || (memory.items !== undefined && !isPlainObject(memory.items))) {
-    throw new Error(fileName + ': invalid memory');
-  }
+  validateWakeMemory(memory, fileName);
   const nextGen = nextWakeWalGen(memory);
   const snapshot = { ...memory, walGen: nextGen };
   if (typeof writeFn === 'function') {

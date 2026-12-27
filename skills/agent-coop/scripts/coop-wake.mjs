@@ -336,6 +336,7 @@ export function pending(board, agents, now, options = DEFAULTS) {
       failed: h.failed ?? '',
       verify: h.verify ?? '',
       createdAt: h.createdAt,
+      ...(h.originalCreatedAt ? { originalCreatedAt: h.originalCreatedAt } : {}),
     }));
   const mail = (board.mail ?? []).filter((m) => (agents.includes(m.to) || (!options.directOnly && m.to === 'all')) && !agents.includes(m.from)
     && !QUIET_MAIL_KINDS.has(m.kind) && Number.isFinite(Number(m.at)) && Number(m.at) > since(m.to))
@@ -360,7 +361,7 @@ export const prKey = (prs) => hash(prs.map((p) => `${p.number}:${p.headRefOid}`)
 export function decide({ target, board, prs, global, memory, now, options = DEFAULTS, busyAt = 0 }) {
   const mail = pending(board, target.agents, now, {
     ...options,
-    directOnly: options.directOnly ?? target.directOnly,
+    directOnly: target.directOnly ?? options.directOnly,
     since: Math.max(Number(options.since) || 0, Date.parse(target.since) || 0),
   });
   const key = target.architect && prs?.length ? prKey(prs) : null;
@@ -572,6 +573,10 @@ function splitForDelivery(dir, board, target, now, options, openPrHeads, repo) {
     const active = new Map(target.agents.map(a => [a, lastActive(freshBoard, [a])]));
     const consumed = h => {
       if (freshBoard.awaitingReceipt?.has(h)) return false;
+      if (receiptTarget) {
+        const entry = items[ackFor(h)];
+        if (entry && entry.state !== 'failed' && !(entry.state === 'stuck' && !entry.queued)) return false;
+      }
       const created = Date.parse(h.createdAt);
       return (!target.reviewPool || created <= Date.parse(target.reviewPool.since)) && created <= active.get(h.toAgent);
     };
@@ -665,7 +670,7 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
   const walGen = nextWakeWalGen(memory);
   const acks = new Map(board.handoffs.filter(h => h.mode === 'ack').map(h => [h.id, h]));
   const cutoff = now - options.maxAgeHours * HOUR;
-  const all = pending(board, target.agents, now, { ...options, receipts: true, directOnly: target.directOnly, since: Date.parse(target.since) || 0 });
+  const all = pending(board, target.agents, now, { ...options, receipts: true, directOnly: target.directOnly ?? options.directOnly, since: Date.parse(target.since) || 0 });
   const currentSessionAcks = new Set(all.map(m => receiptAckId(target, m.kind, m.id, m.createdAt, m.from, m.to)));
   if (memory.lastReceipt && typeof memory.lastReceipt.session !== 'string') {
     const legacyMatch = Object.entries(items).some(([ack, i]) =>
@@ -1072,7 +1077,7 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
       } else if (flags['review-only']) {
         const suppressed = pending(board, target.agents, now, {
           ...options,
-          directOnly: options.directOnly ?? target.directOnly,
+          directOnly: target.directOnly ?? options.directOnly,
           since: Math.max(Number(options.since) || 0, Date.parse(target.since) || 0),
         }).length;
         row = {
@@ -1114,7 +1119,7 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
           decideBoard = {
             ...board,
             handoffs: board.handoffs.filter(h => !target.agents.includes(h.toAgent)
-              || !isRetainedDispatched('handoff', h.id, h.createdAt, h.fromAgent, h.toAgent)),
+              || !isRetainedDispatched('handoff', h.id, h.originalCreatedAt ?? h.createdAt, h.fromAgent, h.toAgent)),
             mail: board.mail.filter(m => {
               const effTo = m.to === 'all' ? target.agents[0] : m.to;
               if (!target.agents.includes(effTo) || !Number.isFinite(Number(m.at))) return true;
@@ -1138,7 +1143,7 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
             .map(r => r.limitFallbackId);
           let sentOk = false;
           const preserveReceiptHistory = (mem) => {
-            if (memory?.items && typeof memory.items === 'object' && !Array.isArray(memory.items)) mem.items = memory.items;
+            if (!mem.items && memory?.items && typeof memory.items === 'object' && !Array.isArray(memory.items)) mem.items = memory.items;
             if (memory?.lastReceipt) mem.lastReceipt = memory.lastReceipt;
             if (memory?.lastReceipts) mem.lastReceipts = memory.lastReceipts;
             if (Number.isSafeInteger(memory?.walGen) && memory.walGen > 0) mem.walGen = memory.walGen;
@@ -1156,6 +1161,28 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
             sentOk = true;
             const carry = [...new Set([...(memory?.pendingLimitAccepted ?? []), ...(result.memory.pendingLimitAccepted ?? []), ...accepted])];
             if (carry.length) result.memory.pendingLimitAccepted = carry;
+            if (receiptTarget && result.mail?.length) {
+              const archAction = outcome?.resume === 'failed' ? 'resume_failed' : outcome?.resume === 'resumed' ? 'resumed' : 'queued';
+              const archSession = receiptSessionId(receiptTarget);
+              const mergedItems = { ...(memory?.items && typeof memory.items === 'object' && !Array.isArray(memory.items) ? memory.items : {}) };
+              for (const m of result.mail) {
+                const origCreatedAt = m.originalCreatedAt ?? m.createdAt;
+                const ack = receiptAckId(receiptTarget, m.kind, m.id, origCreatedAt, m.from, m.to);
+                if (!ack) continue;
+                mergedItems[ack] = {
+                  id: m.id,
+                  from: m.from,
+                  to: m.to,
+                  created: Date.parse(origCreatedAt),
+                  at: now,
+                  tries: (mergedItems[ack]?.tries ?? 0) + 1,
+                  state: archAction,
+                  ...(outcome?.queued ? { queued: true, ...(outcome.resume !== undefined ? { resume: outcome.resume } : {}) } : {}),
+                  session: archSession,
+                };
+              }
+              result.memory.items = mergedItems;
+            }
             saveNonReceiptMemory(result.memory);
             if (outcome?.resume === 'failed') action = 'resume_failed';
           } catch { action = 'failed'; }

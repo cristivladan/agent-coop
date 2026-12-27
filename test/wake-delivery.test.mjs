@@ -3887,3 +3887,187 @@ test('regression: architect mode honors route-level directOnly and since for bro
   assert.match(sent[0], /ho-new/);
   assert.doesNotMatch(sent[0], /bcast-1|mail-old|ho-old/);
 });
+
+test('regression: architect mode does not drop unconfirmed queued original on unrelated activity between same-SHA duplicates', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const sha = 'e'.repeat(40);
+  const origCreated = new Date(now - 100_000).toISOString();
+  const actTs = new Date(now - 60_000).toISOString();
+  const dupCreated = new Date(now - 30_000).toISOString();
+
+  // Subcase A: non-pool architect route with unrelated activity between queued original and newer duplicate.
+  const f1 = fixture(t);
+  const base1 = { name: 'ag-arch-mid-act', via: 'antigravity', conversation: 'conv-arch-mid-act', agents: ['antigravity'], directOnly: true };
+  f1.put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [base1], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+  f1.put('handoffs/rev-orig.json', { id: 'rev-orig', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: sha, createdAt: origCreated, goal: 'Original queued review' });
+  const [p1] = (await wake.pass(f1.dir, {}, { send: async () => ({ queued: true }), listPrs: async () => [] })).report;
+  assert.equal(p1.action, 'queued');
+  assert.deepEqual(p1.mail, ['rev-orig']);
+
+  // Unrelated activity + newer same-SHA duplicate + switch to architect: true.
+  f1.put('events.jsonl', JSON.stringify({ ts: actTs, type: 'handoff_written', fromAgent: 'antigravity', toAgent: 'other' }) + '\n');
+  f1.put('handoffs/rev-dup.json', { id: 'rev-dup', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: sha, createdAt: dupCreated, goal: 'Duplicate after unrelated activity' });
+  f1.put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [{ ...base1, architect: true }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+  const sent1 = [];
+  const [p2] = (await wake.pass(f1.dir, {}, {
+    send: async (_, text) => { sent1.push(text); return { queued: true }; },
+    listPrs: async () => [{ number: 201, headRefOid: '1'.repeat(40), title: 'Global test PR', isDraft: false }],
+  })).report;
+  assert.equal(p2.action, 'send');
+  assert.deepEqual(p2.prs, [201]);
+  assert.deepEqual(p2.mail, [], 'queued original must stay grouped so duplicate after unrelated activity is not resent in architect mode');
+  assert.equal(sent1.length, 1);
+  assert.doesNotMatch(sent1[0], /rev-orig|rev-dup/);
+
+  // Subcase B: pool architect route where reviewPool.since falls between queued original and newer duplicate.
+  const f2 = fixture(t);
+  const poolRoute = {
+    name: 'ag-arch-mid-act-pool',
+    via: 'antigravity',
+    conversation: 'conv-arch-mid-act-pool',
+    agents: ['antigravity'],
+    directOnly: true,
+    architect: true,
+    reviewPool: { reviewer: 'antigravity', maxParallel: 2, base: 'origin/main', maxPerDay: 5, since: new Date(now - 70_000).toISOString() },
+  };
+  f2.put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [poolRoute], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+  f2.put('handoffs/rev-orig.json', { id: 'rev-orig', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: sha, createdAt: origCreated, goal: 'Original queued review' });
+  f2.put('events.jsonl', JSON.stringify({ ts: actTs, type: 'handoff_written', fromAgent: 'antigravity', toAgent: 'other' }) + '\n');
+  f2.put('handoffs/rev-dup.json', { id: 'rev-dup', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: sha, createdAt: dupCreated, goal: 'Duplicate after pool.since and unrelated activity' });
+  const ackOrig = 'wake-ack-' + createHash('sha256')
+    .update(JSON.stringify([['antigravity', 'conv-arch-mid-act-pool'], 'handoff', 'rev-orig', origCreated, 'codex', 'antigravity']))
+    .digest('hex').slice(0, 16);
+  mkdirSync(join(f2.dir, 'wake'), { recursive: true });
+  writeFileSync(join(f2.dir, 'wake/ag-arch-mid-act-pool.json'), JSON.stringify({
+    day: new Date(now).toISOString().slice(0, 10),
+    sent: 1,
+    items: {
+      [ackOrig]: { id: 'rev-orig', from: 'codex', to: 'antigravity', created: Date.parse(origCreated), at: now - 90_000, tries: 1, state: 'queued', queued: true, session: 'antigravity:conv-arch-mid-act-pool' },
+    },
+  }));
+  const [poolRow] = (await wake.pass(f2.dir, { 'dry-run': true }, { listPrs: async () => [] })).report;
+  assert.equal((poolRow.reviews ?? []).some(r => r.state === 'ready'), false, 'queued original must prevent pool from marking newer same-SHA duplicate ready');
+  assert.deepEqual(poolRow.mail, [], 'pre-pool duplicate must not fall back to primary when original is already queued');
+});
+
+test('regression: new mail accepted during temporary architect pass is recorded in session receipts and not re-queued on return to receipt mode', async (t) => {
+  const { dir, put } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const baseRoute = { name: 'ag-arch-roundtrip', via: 'antigravity', conversation: 'conv-arch-roundtrip', agents: ['antigravity'], directOnly: true };
+  put('wake.json', JSON.stringify({ targets: [{ ...baseRoute, architect: true }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+  put('handoffs/arch-ho-1.json', { id: 'arch-ho-1', fromAgent: 'codex', toAgent: 'antigravity', mode: 'handoff', createdAt: new Date(now - 20_000).toISOString(), goal: 'New handoff during architect pass' });
+  put('mail.jsonl', JSON.stringify({ id: 'arch-mail-1', to: 'antigravity', from: 'codex', kind: 'question', text: 'New mail during architect pass', at: now - 10_000 }) + '\n');
+
+  const sent1 = [];
+  const [r1] = (await wake.pass(dir, {}, {
+    send: async (_, text) => { sent1.push(text); return { queued: true }; },
+    listPrs: async () => [],
+  })).report;
+  assert.equal(r1.action, 'send');
+  assert.deepEqual(r1.mail, ['arch-ho-1', 'arch-mail-1']);
+  assert.equal(sent1.length, 1);
+
+  // Switch back to receipt mode in the same conversation: accepted mail/handoff must NOT be re-queued!
+  put('wake.json', JSON.stringify({ targets: [baseRoute], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+  const sent2 = [];
+  const [r2] = (await wake.pass(dir, {}, {
+    send: async (_, text) => { sent2.push(text); return { queued: true }; },
+    listPrs: async () => [],
+  })).report;
+  assert.equal(sent2.length, 0, 'items accepted during temporary architect pass must not be re-queued on returning to receipt mode');
+  assert.equal(r2.action, 'queued');
+  assert.deepEqual(r2.mail.sort(), ['arch-ho-1', 'arch-mail-1']);
+});
+
+test('regression: route directOnly=true overrides global options.directOnly=false in architect mode and --review-only', async (t) => {
+  const { dir, put } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const route = { name: 'ag-direct-override', via: 'antigravity', conversation: 'conv-direct-override', agents: ['antigravity'], directOnly: true, architect: true };
+  put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, directOnly: false } }));
+  put('mail.jsonl', [
+    JSON.stringify({ id: 'bcast-global-false', to: 'all', from: 'codex', kind: 'question', text: 'broadcast', at: now - 10_000 }),
+    JSON.stringify({ id: 'direct-ok', to: 'antigravity', from: 'codex', kind: 'question', text: 'direct', at: now - 5_000 }),
+  ].join('\n') + '\n');
+
+  const [revOnly] = (await wake.pass(dir, { 'dry-run': true, 'review-only': true }, { listPrs: async () => [] })).report;
+  assert.equal(revOnly.suppressedMail, 1, 'route directOnly=true must override global options.directOnly=false in --review-only');
+
+  const sent = [];
+  const [row] = (await wake.pass(dir, {}, {
+    send: async (_, text) => { sent.push(text); return { queued: true }; },
+    listPrs: async () => [],
+  })).report;
+  assert.equal(row.action, 'send');
+  assert.deepEqual(row.mail, ['direct-ok'], 'route directOnly=true must override global options.directOnly=false in architect mode');
+  assert.equal(sent.length, 1);
+  assert.doesNotMatch(sent[0], /bcast-global-false/);
+});
+
+test('regression: malformed receipt item values and invalid walGen fail closed before WAL replay and compaction', async (t) => {
+  const { dir, put, step } = fixture(t);
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const day = new Date(now).toISOString().slice(0, 10);
+  const ts = now - 5_000;
+  const route = { name: 'ag-malformed-entry', via: 'antigravity', conversation: 'conv-malformed-entry', agents: ['antigravity'], directOnly: true };
+  put('wake.json', JSON.stringify({ targets: [route], options: { ...options, maxPerDay: 10 } }));
+  put('mail.jsonl', JSON.stringify({ id: 'm1', to: 'antigravity', from: 'codex', kind: 'question', text: 'must not resend', at: ts }) + '\n');
+  const ack = 'wake-ack-' + createHash('sha256')
+    .update(JSON.stringify([['antigravity', 'conv-malformed-entry'], 'mail', 'm1', new Date(ts).toISOString(), 'codex', 'antigravity']))
+    .digest('hex').slice(0, 16);
+  const memPath = join(dir, 'wake/ag-malformed-entry.json');
+  const walPath = memPath + '.wal';
+  mkdirSync(join(dir, 'wake'), { recursive: true });
+
+  // Case A: malformed entry value (`false`) must fail closed rather than triggering redelivery.
+  writeFileSync(memPath, JSON.stringify({ day, sent: 1, items: { [ack]: false } }));
+  assert.throws(() => readWakeMemory(memPath, {}), /invalid memory/);
+  let sends = 0;
+  await assert.rejects(() => step(async () => { sends++; return { queued: true }; }), /invalid memory/);
+  assert.equal(sends, 0, 'false receipt entry must fail closed without resending');
+
+  // Case B: invalid string walGen ("1") must fail closed instead of treating walGen as 0 and replaying old gen-1 WAL over confirmed state.
+  writeFileSync(memPath, JSON.stringify({
+    day, sent: 1, walGen: '1',
+    items: { [ack]: { id: 'm1', from: 'codex', to: 'antigravity', created: ts, at: now - 4000, tries: 1, state: 'confirmed', confirmedAt: now - 3000, session: 'antigravity:conv-malformed-entry' } },
+  }));
+  writeFileSync(walPath, JSON.stringify({
+    gen: 1, day, sent: 1,
+    items: { [ack]: { id: 'm1', from: 'codex', to: 'antigravity', created: ts, at: now - 4500, tries: 1, state: 'failed', session: 'antigravity:conv-malformed-entry' } },
+  }) + '\n');
+  assert.throws(() => readWakeMemory(memPath, {}), /invalid memory/);
+  await assert.rejects(() => step(async () => { sends++; return { queued: true }; }), /invalid memory/);
+  assert.equal(sends, 0);
+  assert.equal(existsSync(walPath), true, 'invalid walGen failure must leave WAL intact');
+
+  // Case C: commitWakeMemory must reject malformed item values (including non-confirmed without finite `at`) and invalid walGen without unlinking WAL.
+  assert.throws(() => commitWakeMemory(memPath, { day, sent: 1, items: { [ack]: false } }), /invalid memory/);
+  assert.throws(() => commitWakeMemory(memPath, { day, sent: 1, items: { [ack]: { id: 'm1', state: 'queued', confirmedAt: now } } }), /invalid memory/);
+  assert.throws(() => commitWakeMemory(memPath, { day, sent: 1, walGen: '1', items: {} }), /invalid memory/);
+  assert.equal(existsSync(walPath), true);
+});

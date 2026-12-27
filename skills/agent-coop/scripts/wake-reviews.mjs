@@ -731,7 +731,9 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
       : job.handoffs.findLast(h => !waitingFor || waitingFor.includes(h.toAgent));
     if (fallback) {
       board.handoffs.push(receipts ? fallback : {
-        ...fallback, createdAt: new Date(Math.max(at, Date.parse(fallback.createdAt))).toISOString(),
+        ...fallback,
+        originalCreatedAt: fallback.originalCreatedAt ?? fallback.createdAt,
+        createdAt: new Date(Math.max(at, Date.parse(fallback.createdAt))).toISOString(),
       });
     }
     row.fallback = 'primary';
