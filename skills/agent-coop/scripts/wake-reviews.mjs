@@ -249,7 +249,7 @@ function handoffPrInfo(h, groupHasExplicitPr = false, repo = null) {
     }
     // Catch repository-qualified shorthand such as `other/repo#12`, and record matching same-repo `#N`
     // numbers so multi-PR requests like `Review PR #12 and example/repo#13` are always treated as conflicts.
-    for (const [, shortRepo, num] of text.matchAll(/(?<![\w/.-])([a-z0-9_.-]+\/[a-z0-9_.-]+)#(\d+)\b/gi)) {
+    for (const [, shortRepo, num] of text.matchAll(/(?<![\w/.-])([a-z0-9_.-]+\/[a-z0-9_.-]+)\s*#(\d+)\b/gi)) {
       if (shortRepo.toLowerCase() !== expectedRepo) return { kind: 'conflict' };
       const n = Number(num);
       if (Number.isInteger(n) && n > 0) sameRepoPrs.push(n);
@@ -271,7 +271,55 @@ function handoffPrInfo(h, groupHasExplicitPr = false, repo = null) {
   return { kind: 'none' };
 }
 
-export function splitReviews(board, target, now, options, { consumed, confirmedDispatch, onlyVerdicts = false, openPrHeads, persistedSuperseded, repo } = {}) {
+// A relay may name the original author. Use a single unambiguous hint only
+// to look up an existing verdict, never to launch or attribute a new review.
+function reviewIdentity(h, target, reviewed) {
+  const aliases = target.reviewPool?.authorAliases ?? {};
+  const sender = h.fromAgent.toLowerCase();
+  const author = Object.hasOwn(aliases, sender) ? aliases[sender] : h.fromAgent;
+  const names = new Set([...requestText(h).matchAll(/--author\b(?:[=\s]+['"`]*([\w.-]+))?/gi)]
+    .map(([, name]) => name?.toLowerCase()));
+  const lookup = names.size ? (names.size === 1 ? [...names][0] : null) : author;
+  return {
+    author,
+    mismatch: lookup?.toLowerCase() !== author.toLowerCase(),
+    decided: Boolean(lookup && target.agents.some(alias => reviewed.has(key(lookup, alias, h.commitSha)))),
+  };
+}
+
+// Require explicit local PR scope. An incidental reference in a review
+// description is not enough to discard the request or select another repo.
+const validPrNumber = n => Number.isSafeInteger(n) && n > 0 && n <= 2147483647;
+function reviewPr(h, repo) {
+  const info = handoffPrInfo(h, true, repo);
+  return info.kind === 'pr' && validPrNumber(info.pr) ? info.pr : null;
+}
+
+export function pendingReviewPrs(board, targets, now, options, repo, loadSuperseded) {
+  const numbers = new Set();
+  const saved = new Map();
+  const routes = new Map(targets.flatMap(t => t.agents.map(alias => [alias, t])));
+  for (const h of board.handoffs) {
+    const target = routes.get(h.toAgent);
+    if (!target || !reviewable(h)) continue;
+    const cutoff = Math.max(Date.parse(target.since) || 0, now - options.maxAgeHours * 3600000);
+    if (!(Date.parse(h.createdAt) > cutoff)) continue;
+    const { author, decided } = reviewIdentity(h, target, board.reviewed);
+    if (decided) continue;
+    let pr = reviewPr(h, repo);
+    if (!pr && target.reviewPool) {
+      // A plain follow-up may outlive the PR-prefixed request. The saved
+      // number still needs an open-head lookup to detect a revert.
+      if (!saved.has(target)) saved.set(target, loadSuperseded(target));
+      const id = createHash('sha256').update(key(author, reviewerFor(target), h.commitSha)).digest('hex');
+      pr = saved.get(target)?.[id]?.pr;
+    }
+    if (validPrNumber(pr)) numbers.add(pr);
+  }
+  return [...numbers];
+}
+
+export function splitReviews(board, target, now, options, { consumed, confirmedDispatch, onlyVerdicts = false, openPrHeads, persistedSuperseded, repo = board.reviewRepo } = {}) {
   const pool = target.reviewPool;
   const cutoff = Math.max(Date.parse(target.since) || 0, now - options.maxAgeHours * 3600000);
   const groups = new Map(), resolved = new Set(), confirmedThrough = new Map();
@@ -280,22 +328,22 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
   const handoffs = [...board.handoffs].sort((a, b) => timestamp(a) - timestamp(b)).filter(h => {
     if (!target.agents.includes(h.toAgent) || !reviewable(h)) return true;
     const reviewer = pool ? reviewerFor(target) : target.agents[0];
-    // Board prose must never choose the identity recorded by the gate.
-    const aliases = pool?.authorAliases ?? {};
-    const sender = h.fromAgent.toLowerCase();
-    const author = Object.hasOwn(aliases, sender) ? aliases[sender] : h.fromAgent;
-    if (pool && [...requestText(h).matchAll(/--author\b(?:[=\s]+['"`]*([\w.-]+))?/gi)]
-      .some(([, requested]) => requested?.toLowerCase() !== author.toLowerCase())) return true;
+    const { author, mismatch, decided } = reviewIdentity(h, target, board.reviewed);
     const sha = h.commitSha.toLowerCase();
+    const closed = board.closedPrs?.size && board.closedPrs.get(reviewPr(h, repo));
+    const priorRound = closed?.state === 'MERGED' && Date.parse(h.createdAt) <= Date.parse(closed.mergedAt);
+    if (decided || priorRound || closed?.headRefOid?.toLowerCase() === sha) {
+      resolved.add(handoffKey(h));
+      return false;
+    }
+    // Check provider identity even if a relay would otherwise go straight
+    // to the primary. A durable queue cannot retract an accepted wake-up.
     if (target.agents.some(a => typeof a === 'string' && [author.toLowerCase(), h.fromAgent.toLowerCase()].includes(a.toLowerCase()))
         || (pool && [author, h.fromAgent].some(a => a.toLowerCase().startsWith((target.via === 'command' ? reviewer : target.via) + '-')))) {
       if (pool && Date.parse(h.createdAt) > cutoff) selfReviews.add(sha.slice(0, 8));
       return false;
     }
-    if (target.agents.some(alias => board.reviewed.has(key(author, alias, sha)))) {
-      resolved.add(handoffKey(h));
-      return false;
-    }
+    if (pool && mismatch) return true;
     // Manual wait still knows the route's identities when the service
     // is offline. Leave pending requests with the caller in that case.
     if (onlyVerdicts) return true;
