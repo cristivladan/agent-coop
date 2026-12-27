@@ -649,8 +649,8 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
   const day = new Date(now).toISOString().slice(0, 10);
   const hadWal = hasWakeJournal(path);
   const memory = readWakeMemory(path, {});
-  const hasLegacyFields = !isArchitect && (isLegacyDeliveryMemory(memory)
-    || typeof memory.work === 'string' || Number.isFinite(memory.tries) || Number.isFinite(memory.at));
+  const hasLegacyFields = isLegacyDeliveryMemory(memory)
+    || typeof memory.work === 'string' || Number.isFinite(memory.tries) || Number.isFinite(memory.at);
   let dirty = hadWal;
   if (hasLegacyFields) {
     if (memory.pendingLimitAccepted?.length && Number.isFinite(memory.at) && memory.at > 0) {
@@ -760,17 +760,18 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
       due.push({ ...m, ack });
     }
   }
-  // Architect PR-throttling state is tracked independently of per-ID receipt mail so filtering queued mail
-  // never changes the PR work hash or triggers duplicate PR notices.
+  // Architect PR-throttling state is stored in `memory.architectPr`, completely separate from legacy
+  // activity fields (`work`/`tries`/`at`), so toggling architect off and back on preserves PR throttling.
   const rawPrKey = isArchitect && prs?.length ? prKey(prs) : null;
   const allUntested = rawPrKey !== null && globalRecord?.key !== rawPrKey ? prs : [];
   const prWork = allUntested.length ? hash([[], rawPrKey]) : null;
-  const prSame = prWork !== null && memory.work === prWork;
-  const prTries = prSame ? (memory.tries ?? 0) : 0;
+  const prState = memory.architectPr ?? null;
+  const prSame = prWork !== null && prState?.work === prWork;
+  const prTries = prSame ? (prState.tries ?? 0) : 0;
   const prStuck = prSame && prTries >= options.maxTries;
-  const prWaiting = prSame && !prStuck && now - memory.at < options.retryMin * 60_000;
+  const prWaiting = prSame && !prStuck && now - prState.at < options.retryMin * 60_000;
   const prDue = allUntested.length > 0 && !prStuck && !prWaiting;
-  const prThrottleTriple = prDue ? { work: prWork, tries: prTries + 1, at: now } : null;
+  const prThrottle = prDue ? { work: prWork, tries: prTries + 1, at: now } : null;
   const untestedPrNums = allUntested.map(p => p.number);
 
   const open = Object.entries(items)
@@ -948,7 +949,7 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
         const batchIds = batch.map(m => m.id);
         const batchUntested = untestedPending;
         const batchPrNums = batchUntested.map(p => p.number);
-        const batchPrTriple = (batchUntested.length && prThrottleTriple) ? prThrottleTriple : {};
+        const batchPrWal = (batchUntested.length && prThrottle) ? { architectPr: prThrottle } : {};
         if (!attempted) {
           if (busy) return { mail: batchIds, prs: batchPrNums, action: 'busy' };
           if (memory.sent >= options.maxPerDay) return { mail: batchIds, prs: batchPrNums, action: 'limit' };
@@ -962,9 +963,9 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
         const nextSent = memory.sent + 1;
         // Append O(batch) sending intent (including PR throttle when untested PRs ride with this batch) before mutating
         // in-memory ledger or spawning, so a failed WAL append cannot poison the finally snapshot or waste quota.
-        appendWakeJournal(path, { gen: walGen, day: memory.day, sent: nextSent, items: sendingEntries, ...batchPrTriple });
+        appendWakeJournal(path, { gen: walGen, day: memory.day, sent: nextSent, items: sendingEntries, ...batchPrWal });
         Object.assign(items, sendingEntries);
-        if (batchUntested.length && prThrottleTriple) Object.assign(memory, prThrottleTriple);
+        if (batchUntested.length && prThrottle) memory.architectPr = prThrottle;
         memory.sent = nextSent;
         dirty = true;
         attempted = true;
@@ -997,6 +998,7 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
           if (!batchFailed || action === 'unknown') untestedDelivered = true;
         }
         let batchAccepted = [];
+        const batchAcceptedMeta = {};
         if (batchFailed) {
           interruptedAction = action;
           interruptedFailedMail = batchIds;
@@ -1012,7 +1014,13 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
                 .map(r => r.limitFallbackId);
               if (batchAccepted.length) {
                 memory.pendingLimitAccepted = [...new Set([...(memory.pendingLimitAccepted ?? []), ...batchAccepted])];
-                memory.pendingLimitAcceptedAt ??= batchNow;
+                memory.pendingLimitAcceptedMeta ??= {};
+                for (const lid of batchAccepted) {
+                  const cur = memory.pendingLimitAcceptedMeta[lid] ??= {};
+                  cur.sessions ??= {};
+                  cur.sessions[sessionId] ??= batchNow;
+                  batchAcceptedMeta[lid] = { sessions: { [sessionId]: cur.sessions[sessionId] } };
+                }
               }
             }
           }
@@ -1021,8 +1029,8 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
         appendWakeJournal(path, {
           gen: walGen,
           items: settledEntries,
-          ...batchPrTriple,
-          ...(batchAccepted.length ? { pendingLimitAccepted: memory.pendingLimitAccepted, pendingLimitAcceptedAt: memory.pendingLimitAcceptedAt } : {}),
+          ...batchPrWal,
+          ...(batchAccepted.length ? { pendingLimitAccepted: batchAccepted, pendingLimitAcceptedMeta: batchAcceptedMeta } : {}),
         });
         if (batchFailed) {
           if (deliveredMail.length) {
@@ -1032,13 +1040,13 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
         }
       }
       // PR-only send when no mail was due (or all mail was skipped/oversized) and untested PRs remain.
-      if (!attempted && untestedPending.length && prThrottleTriple) {
+      if (!attempted && untestedPending.length && prThrottle) {
         if (busy) return { mail: [], prs: untestedPrNums, action: 'busy' };
         if (memory.sent >= options.maxPerDay) return { mail: [], prs: untestedPrNums, action: 'limit' };
         if (!canDeliver(target)) return { mail: [], prs: untestedPrNums, action: 'unreachable', why: unreachableReason(target) };
         const nextSent = memory.sent + 1;
-        appendWakeJournal(path, { gen: walGen, day: memory.day, sent: nextSent, ...prThrottleTriple });
-        Object.assign(memory, prThrottleTriple);
+        appendWakeJournal(path, { gen: walGen, day: memory.day, sent: nextSent, architectPr: prThrottle });
+        memory.architectPr = prThrottle;
         memory.sent = nextSent;
         dirty = true;
         attempted = true;
@@ -1050,7 +1058,7 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
           lastAction = outcome?.resume === 'failed' ? 'resume_failed' : 'queued';
         } catch (e) {
           let prFailAction = ['ENOENT', 'EACCES', 'EPERM', 'EAGAIN', 'E2BIG', 'ENOEXEC'].includes(e.code) ? 'failed' : 'unknown';
-          if (prFailAction === 'failed' && prThrottleTriple.tries >= options.maxTries) prFailAction = 'stuck';
+          if (prFailAction === 'failed' && prThrottle.tries >= options.maxTries) prFailAction = 'stuck';
           interruptedAction = prFailAction;
           return { mail: [], deliveredHandoffs, prs: untestedPrNums, action: prFailAction, attempted: true };
         }
@@ -1148,15 +1156,21 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
       // including legacy Antigravity routes upgrading to per-ID receipt tracking.
       if (!dry && memory?.pendingLimitAccepted?.length) {
         try {
-          recordLimitFallbackAccepted(dir, target.name, memory.pendingLimitAccepted, fallbackAcceptedAt);
+          const flushEntries = memory.pendingLimitAccepted.map(id => {
+            const meta = memory.pendingLimitAcceptedMeta?.[id];
+            return meta ? { id, ...meta } : { id, at: fallbackAcceptedAt };
+          });
+          recordLimitFallbackAccepted(dir, target.name, flushEntries, fallbackAcceptedAt);
           delete memory.pendingLimitAccepted;
           delete memory.pendingLimitAcceptedAt;
+          delete memory.pendingLimitAcceptedMeta;
           commitWakeMemory(path, memory);
         } catch {
           pendingLimitFlushFailed = true;
         }
       }
       const confirmedLimitIds = memory?.pendingLimitAccepted?.length ? new Set(memory.pendingLimitAccepted) : null;
+      const confirmedLimitMeta = memory?.pendingLimitAcceptedMeta ?? null;
       // Earlier routes and the GitHub lookup may have taken time. Recheck
       // the verdict log immediately before scheduling or enqueuing this route.
       const snapshot = wakeSnapshot(dir, initial);
@@ -1166,7 +1180,7 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
       const reviews = routing.reviewPool && !(architectConflict && target.architect)
         ? scheduleReviews({ dir, cwd: resolve(flags.cwd ?? process.cwd()), target, board,
           config, options, now, dry, tasks, session,
-          reviewOnly: Boolean(flags['review-only']), primaryReachable: canDeliver(target), confirmedLimitIds, confirmedLimitAt: fallbackAcceptedAt }) : [];
+          reviewOnly: Boolean(flags['review-only']), primaryReachable: canDeliver(target), confirmedLimitIds, confirmedLimitAt: fallbackAcceptedAt, confirmedLimitMeta }) : [];
       let row, attempted = false;
       if (architectConflict && target.architect) {
         row = { action: 'needs_human', why: 'multiple targets claim architect; human must decide', mail: [], prs: [] };
@@ -1207,13 +1221,32 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
             .map(r => r.limitFallbackId);
           if (accepted.length) {
             try {
-              recordLimitFallbackAccepted(dir, target.name, accepted, now);
               const mem = readWakeMemory(path, null);
-              if (mem?.pendingLimitAccepted?.length) {
+              const archSession = receiptSessionId(receiptTarget);
+              const entries = accepted.map(id => {
+                const meta = mem?.pendingLimitAcceptedMeta?.[id];
+                if (!meta) return { id, sessions: { [archSession]: now } };
+                const sessions = { ...(meta.sessions ?? {}) };
+                sessions[archSession] ??= now;
+                return { id, ...(Number.isFinite(meta.at) ? { at: meta.at } : {}), sessions };
+              });
+              recordLimitFallbackAccepted(dir, target.name, entries, now, archSession);
+              if (mem?.pendingLimitAccepted?.length || mem?.pendingLimitAcceptedAt !== undefined || mem?.pendingLimitAcceptedMeta) {
                 const acceptedSet = new Set(accepted);
-                const remaining = mem.pendingLimitAccepted.filter(id => !acceptedSet.has(id));
-                if (remaining.length) mem.pendingLimitAccepted = remaining;
-                else delete mem.pendingLimitAccepted;
+                const remaining = (mem.pendingLimitAccepted ?? []).filter(id => !acceptedSet.has(id));
+                if (mem.pendingLimitAcceptedMeta) {
+                  for (const id of accepted) delete mem.pendingLimitAcceptedMeta[id];
+                  if (Object.keys(mem.pendingLimitAcceptedMeta).length === 0) delete mem.pendingLimitAcceptedMeta;
+                }
+                const hasMetaAt = (m) => Number.isFinite(m?.at) || (m?.sessions && Object.values(m.sessions).some(Number.isFinite));
+                if (remaining.length) {
+                  mem.pendingLimitAccepted = remaining;
+                  if (remaining.every(id => hasMetaAt(mem.pendingLimitAcceptedMeta?.[id]))) delete mem.pendingLimitAcceptedAt;
+                } else {
+                  delete mem.pendingLimitAccepted;
+                  delete mem.pendingLimitAcceptedAt;
+                  delete mem.pendingLimitAcceptedMeta;
+                }
                 commitWakeMemory(path, mem);
               }
             } catch {
@@ -1239,6 +1272,7 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
             if (memory?.items && typeof memory.items === 'object' && !Array.isArray(memory.items)) mem.items = memory.items;
             if (memory?.lastReceipt) mem.lastReceipt = memory.lastReceipt;
             if (memory?.lastReceipts) mem.lastReceipts = memory.lastReceipts;
+            if (memory?.architectPr) mem.architectPr = memory.architectPr;
             if (!Number.isSafeInteger(mem.walGen) && Number.isSafeInteger(memory?.walGen) && memory.walGen > 0) mem.walGen = memory.walGen;
             return mem;
           };
@@ -1258,7 +1292,25 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
                 && r.ids?.some(id => (result.mail ?? []).some(m => m.kind === 'handoff' && m.id === id)))
               .map(r => r.limitFallbackId);
             const carry = [...new Set([...(memory?.pendingLimitAccepted ?? []), ...(result.memory.pendingLimitAccepted ?? []), ...accepted])];
-            if (carry.length) result.memory.pendingLimitAccepted = carry;
+            if (carry.length) {
+              result.memory.pendingLimitAccepted = carry;
+              const nextMeta = {};
+              for (const [id, meta] of Object.entries(memory?.pendingLimitAcceptedMeta ?? {})) {
+                nextMeta[id] = {
+                  ...(Number.isFinite(meta.at) ? { at: meta.at } : {}),
+                  ...(meta.sessions ? { sessions: { ...meta.sessions } } : {}),
+                };
+              }
+              for (const id of carry) {
+                if (accepted.includes(id)) {
+                  nextMeta[id] ??= {};
+                  nextMeta[id].at ??= now;
+                } else if (!nextMeta[id]) {
+                  nextMeta[id] = { at: fallbackAcceptedAt };
+                }
+              }
+              result.memory.pendingLimitAcceptedMeta = nextMeta;
+            }
             try {
               saveNonReceiptMemory(result.memory);
             } catch (err) {
@@ -1277,11 +1329,26 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
             }
             if (accepted.length) {
               try {
-                recordLimitFallbackAccepted(dir, target.name, accepted, now);
+                const entries = accepted.map(id => {
+                  const meta = result.memory.pendingLimitAcceptedMeta?.[id];
+                  return meta ? { id, ...meta } : { id, at: now };
+                });
+                recordLimitFallbackAccepted(dir, target.name, entries, now);
                 const acceptedSet = new Set(accepted);
                 const remaining = (result.memory.pendingLimitAccepted ?? []).filter(id => !acceptedSet.has(id));
-                if (remaining.length) result.memory.pendingLimitAccepted = remaining;
-                else delete result.memory.pendingLimitAccepted;
+                if (result.memory.pendingLimitAcceptedMeta) {
+                  for (const id of accepted) delete result.memory.pendingLimitAcceptedMeta[id];
+                  if (Object.keys(result.memory.pendingLimitAcceptedMeta).length === 0) delete result.memory.pendingLimitAcceptedMeta;
+                }
+                const hasMetaAt = (m) => Number.isFinite(m?.at) || (m?.sessions && Object.values(m.sessions).some(Number.isFinite));
+                if (remaining.length) {
+                  result.memory.pendingLimitAccepted = remaining;
+                  if (remaining.every(id => hasMetaAt(result.memory.pendingLimitAcceptedMeta?.[id]))) delete result.memory.pendingLimitAcceptedAt;
+                } else {
+                  delete result.memory.pendingLimitAccepted;
+                  delete result.memory.pendingLimitAcceptedAt;
+                  delete result.memory.pendingLimitAcceptedMeta;
+                }
                 saveNonReceiptMemory(result.memory);
               } catch {
                 board.reviewError ??= 'Review state update failed for ' + target.name;

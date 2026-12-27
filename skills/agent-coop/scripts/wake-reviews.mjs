@@ -675,7 +675,19 @@ export function scheduleReviews(args) {
   }
 }
 
-function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, tasks, session = reviewSession, waitingFor, reviewOnly = false, primaryReachable = true, confirmedLimitIds = null, confirmedLimitAt = null }) {
+function limitAcceptedAt(entry, sessionId) {
+  if (Number.isFinite(entry)) return entry;
+  if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+    if (sessionId && entry.sessions && typeof entry.sessions === 'object' && !Array.isArray(entry.sessions)
+        && Number.isFinite(entry.sessions[sessionId])) {
+      return entry.sessions[sessionId];
+    }
+    if (Number.isFinite(entry.at)) return entry.at;
+  }
+  return null;
+}
+
+function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, tasks, session = reviewSession, waitingFor, reviewOnly = false, primaryReachable = true, confirmedLimitIds = null, confirmedLimitAt = null, confirmedLimitMeta = null }) {
   const home = join(dir, 'wake', 'reviews');
   const file = join(home, target.name + '.json');
   const state = loadJobs(file);
@@ -704,12 +716,37 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
       changed = true;
     }
   }
-  for (const mapName of ['limitFallbackAt', 'limitFallbackAccepted']) {
-    if (!state[mapName]) continue;
-    for (const [id, at] of Object.entries(state[mapName])) {
-      if (!requested.has(id) && at < cutoff) { delete state[mapName][id]; changed = true; }
+  if (state.limitFallbackAt) {
+    for (const [id, at] of Object.entries(state.limitFallbackAt)) {
+      if (!requested.has(id) && at < cutoff) { delete state.limitFallbackAt[id]; changed = true; }
     }
-    if (Object.keys(state[mapName]).length === 0) delete state[mapName];
+    if (Object.keys(state.limitFallbackAt).length === 0) delete state.limitFallbackAt;
+  }
+  if (state.limitFallbackAccepted) {
+    for (const [id, val] of Object.entries(state.limitFallbackAccepted)) {
+      if (requested.has(id)) continue;
+      if (Number.isFinite(val)) {
+        if (val < cutoff) { delete state.limitFallbackAccepted[id]; changed = true; }
+      } else if (val && typeof val === 'object' && !Array.isArray(val)) {
+        if (Number.isFinite(val.at) && val.at < cutoff) { delete val.at; changed = true; }
+        if (val.sessions !== undefined) {
+          if (val.sessions && typeof val.sessions === 'object' && !Array.isArray(val.sessions)) {
+            for (const [s, at] of Object.entries(val.sessions)) {
+              if (!Number.isFinite(at) || at < cutoff) { delete val.sessions[s]; changed = true; }
+            }
+            if (Object.keys(val.sessions).length === 0) { delete val.sessions; changed = true; }
+          } else {
+            delete val.sessions;
+            changed = true;
+          }
+        }
+        if (!Number.isFinite(val.at) && !val.sessions) { delete state.limitFallbackAccepted[id]; changed = true; }
+      } else {
+        delete state.limitFallbackAccepted[id];
+        changed = true;
+      }
+    }
+    if (Object.keys(state.limitFallbackAccepted).length === 0) delete state.limitFallbackAccepted;
   }
   if (state.superseded) {
     for (const [id, info] of Object.entries(state.superseded)) {
@@ -837,12 +874,16 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
       Object.assign(row, knownSuperseded, { state: 'superseded' });
       continue;
     }
-    if (state.limitFallbackAccepted?.[id] || confirmedLimitIds?.has(id)) {
+    const ledgerAcceptedAt = limitAcceptedAt(state.limitFallbackAccepted?.[id], sessionId);
+    const pendingAcceptedAt = confirmedLimitMeta?.[id]
+      ? limitAcceptedAt(confirmedLimitMeta[id], sessionId)
+      : (confirmedLimitIds?.has(id) ? (confirmedLimitAt ?? now) : null);
+    const acceptedAt = ledgerAcceptedAt ?? pendingAcceptedAt;
+    if (acceptedAt !== null) {
       row.state = 'primary';
       // Keep the fallback visible to decide() until consumed or reviewed (retries are bounded by decide()'s maxTries),
       // while blocking any pool re-run after rollover or cap raise. Check before maxParallel so a full pool never hides it.
       // Prefer the original cap-fallback timestamp so delayed acceptance never shifts createdAt forward.
-      const acceptedAt = state.limitFallbackAccepted?.[id] ?? confirmedLimitAt ?? now;
       if (!reviewOnly) pushFallback(job, state.limitFallbackAt?.[id] ?? acceptedAt, row);
       continue;
     }
@@ -927,16 +968,58 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
 }
 
 /** Record durable primary acceptance for cap-limited fallback jobs without adding non-legacy entries to state.items. */
-export function recordLimitFallbackAccepted(dir, targetName, ids, at = Date.now()) {
-  if (!ids?.length) return;
+export function recordLimitFallbackAccepted(dir, targetName, entries, fallbackAt = Date.now(), defaultSession = null) {
+  if (!entries?.length) return;
   const home = join(dir, 'wake', 'reviews');
   const file = join(home, targetName + '.json');
   const state = loadJobs(file);
   mkdirSync(home, { recursive: true });
   state.limitFallbackAccepted ??= {};
-  for (const id of ids) {
-    if (!Number.isFinite(state.limitFallbackAccepted[id])) {
+  const setSession = (id, session, at) => {
+    const prev = state.limitFallbackAccepted[id];
+    if (prev && typeof prev === 'object' && !Array.isArray(prev)) {
+      if (!prev.sessions || typeof prev.sessions !== 'object' || Array.isArray(prev.sessions)) prev.sessions = {};
+      if (!Number.isFinite(prev.sessions[session])) prev.sessions[session] = at;
+    } else {
+      state.limitFallbackAccepted[id] = {
+        ...(Number.isFinite(prev) ? { at: prev } : {}),
+        sessions: { [session]: at },
+      };
+    }
+  };
+  const setUnscoped = (id, at) => {
+    const prev = state.limitFallbackAccepted[id];
+    if (prev && typeof prev === 'object' && !Array.isArray(prev)) {
+      if (!Number.isFinite(prev.at)) prev.at = at;
+    } else if (!Number.isFinite(prev)) {
       state.limitFallbackAccepted[id] = at;
+    }
+  };
+  for (const raw of entries) {
+    const id = typeof raw === 'string' ? raw : raw?.id;
+    if (!id) continue;
+    if (raw && typeof raw === 'object') {
+      let wrote = false;
+      if (raw.sessions && typeof raw.sessions === 'object' && !Array.isArray(raw.sessions)) {
+        for (const [s, at] of Object.entries(raw.sessions)) {
+          if (s && Number.isFinite(at)) { setSession(id, s, at); wrote = true; }
+        }
+      }
+      if (typeof raw.session === 'string' && raw.session) {
+        setSession(id, raw.session, Number.isFinite(raw.at) ? raw.at : fallbackAt);
+        wrote = true;
+      } else if (Number.isFinite(raw.at)) {
+        setUnscoped(id, raw.at);
+        wrote = true;
+      }
+      if (!wrote) {
+        if (defaultSession) setSession(id, defaultSession, fallbackAt);
+        else setUnscoped(id, fallbackAt);
+      }
+    } else if (defaultSession) {
+      setSession(id, defaultSession, fallbackAt);
+    } else {
+      setUnscoped(id, fallbackAt);
     }
   }
   save(file, state);

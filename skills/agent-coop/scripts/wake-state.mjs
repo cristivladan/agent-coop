@@ -78,6 +78,40 @@ function validateReceiptItem(ack, item, errName, { requireAt = false } = {}) {
   }
 }
 
+function validateArchitectPr(val, errName) {
+  if (!isPlainObject(val)) throw new Error(errName);
+  for (const k of Object.keys(val)) {
+    if (!['work', 'tries', 'at'].includes(k)) throw new Error(errName);
+  }
+  if (typeof val.work !== 'string' || !val.work
+      || !Number.isSafeInteger(val.tries) || val.tries < 1
+      || !Number.isFinite(val.at)) {
+    throw new Error(errName);
+  }
+}
+
+function validatePendingLimitMeta(val, errName) {
+  if (!isPlainObject(val)) throw new Error(errName);
+  for (const [id, meta] of Object.entries(val)) {
+    if (!id || !isPlainObject(meta)) throw new Error(errName);
+    for (const k of Object.keys(meta)) {
+      if (!['at', 'sessions'].includes(k)) throw new Error(errName);
+    }
+    const hasAt = meta.at !== undefined;
+    const hasSessions = meta.sessions !== undefined;
+    if (!hasAt && !hasSessions) throw new Error(errName);
+    if (hasAt && (!Number.isFinite(meta.at) || meta.at <= 0)) throw new Error(errName);
+    if (hasSessions) {
+      if (!isPlainObject(meta.sessions)) throw new Error(errName);
+      const entries = Object.entries(meta.sessions);
+      if (!entries.length) throw new Error(errName);
+      for (const [s, t] of entries) {
+        if (!s || !Number.isFinite(t) || t <= 0) throw new Error(errName);
+      }
+    }
+  }
+}
+
 function validateWakeMemory(mem, fileName) {
   const errName = fileName + ': invalid memory';
   if (!isPlainObject(mem)) throw new Error(errName);
@@ -99,12 +133,18 @@ function validateWakeMemory(mem, fileName) {
   if (mem.at !== undefined && !Number.isFinite(mem.at)) {
     throw new Error(errName);
   }
+  if (mem.architectPr !== undefined) {
+    validateArchitectPr(mem.architectPr, errName);
+  }
   if (mem.pendingLimitAccepted !== undefined
       && (!Array.isArray(mem.pendingLimitAccepted) || !mem.pendingLimitAccepted.every(s => typeof s === 'string' && s))) {
     throw new Error(errName);
   }
   if (mem.pendingLimitAcceptedAt !== undefined && (!Number.isFinite(mem.pendingLimitAcceptedAt) || mem.pendingLimitAcceptedAt <= 0)) {
     throw new Error(errName);
+  }
+  if (mem.pendingLimitAcceptedMeta !== undefined) {
+    validatePendingLimitMeta(mem.pendingLimitAcceptedMeta, errName);
   }
   if (mem.items !== undefined) {
     if (!isPlainObject(mem.items)) throw new Error(errName);
@@ -115,46 +155,45 @@ function validateWakeMemory(mem, fileName) {
 }
 
 function validateWalRecord(rec, walName) {
-  if (!isPlainObject(rec)) throw new Error(walName + ': invalid record');
+  const errName = walName + ': invalid record';
+  if (!isPlainObject(rec)) throw new Error(errName);
   for (const k of Object.keys(rec)) {
-    if (!['gen', 'day', 'sent', 'items', 'work', 'tries', 'at', 'pendingLimitAccepted', 'pendingLimitAcceptedAt'].includes(k)) {
-      throw new Error(walName + ': invalid record');
+    if (!['gen', 'day', 'sent', 'items', 'architectPr', 'pendingLimitAccepted', 'pendingLimitAcceptedAt', 'pendingLimitAcceptedMeta'].includes(k)) {
+      throw new Error(errName);
     }
   }
   if (rec.gen !== undefined && (!Number.isSafeInteger(rec.gen) || rec.gen < 1)) {
-    throw new Error(walName + ': invalid record');
+    throw new Error(errName);
   }
   if (rec.day !== undefined && (typeof rec.day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(rec.day))) {
-    throw new Error(walName + ': invalid record');
+    throw new Error(errName);
   }
   if (rec.sent !== undefined && (!Number.isSafeInteger(rec.sent) || rec.sent < 0)) {
-    throw new Error(walName + ': invalid record');
+    throw new Error(errName);
+  }
+  if (rec.architectPr !== undefined) {
+    validateArchitectPr(rec.architectPr, errName);
   }
   if (rec.pendingLimitAccepted !== undefined
       && (!Array.isArray(rec.pendingLimitAccepted) || !rec.pendingLimitAccepted.length
         || !rec.pendingLimitAccepted.every(s => typeof s === 'string' && s))) {
-    throw new Error(walName + ': invalid record');
+    throw new Error(errName);
   }
   if (rec.pendingLimitAcceptedAt !== undefined && (!Number.isFinite(rec.pendingLimitAcceptedAt) || rec.pendingLimitAcceptedAt <= 0)) {
-    throw new Error(walName + ': invalid record');
+    throw new Error(errName);
   }
-  const hasWorkTriple = rec.work !== undefined || rec.tries !== undefined || rec.at !== undefined;
-  if (hasWorkTriple) {
-    if (typeof rec.work !== 'string' || !rec.work
-        || !Number.isSafeInteger(rec.tries) || rec.tries < 1
-        || !Number.isFinite(rec.at)) {
-      throw new Error(walName + ': invalid record');
-    }
+  if (rec.pendingLimitAcceptedMeta !== undefined) {
+    validatePendingLimitMeta(rec.pendingLimitAcceptedMeta, errName);
   }
   if (rec.items !== undefined) {
-    if (!isPlainObject(rec.items)) throw new Error(walName + ': invalid record');
+    if (!isPlainObject(rec.items)) throw new Error(errName);
     const entries = Object.entries(rec.items);
-    if (!entries.length) throw new Error(walName + ': invalid record');
+    if (!entries.length) throw new Error(errName);
     for (const [ack, item] of entries) {
-      validateReceiptItem(ack, item, walName + ': invalid record', { requireAt: true });
+      validateReceiptItem(ack, item, errName, { requireAt: true });
     }
-  } else if (!hasWorkTriple) {
-    throw new Error(walName + ': invalid record');
+  } else if (rec.architectPr === undefined) {
+    throw new Error(errName);
   }
 }
 
@@ -219,12 +258,24 @@ export function readWakeMemory(path, fallback) {
     if (rec.pendingLimitAcceptedAt !== undefined) {
       base.pendingLimitAcceptedAt ??= rec.pendingLimitAcceptedAt;
     }
-    if (rec.work !== undefined) {
-      base.work = rec.work;
-      base.tries = rec.tries;
-      base.at = rec.at;
-      hadLegacyBase = false;
-    } else if (hadLegacyBase) {
+    if (rec.pendingLimitAcceptedMeta !== undefined) {
+      if (!isPlainObject(base.pendingLimitAcceptedMeta)) base.pendingLimitAcceptedMeta = {};
+      for (const [id, meta] of Object.entries(rec.pendingLimitAcceptedMeta)) {
+        const cur = isPlainObject(base.pendingLimitAcceptedMeta[id]) ? { ...base.pendingLimitAcceptedMeta[id] } : {};
+        if (Number.isFinite(meta.at) && !Number.isFinite(cur.at)) cur.at = meta.at;
+        if (isPlainObject(meta.sessions)) {
+          cur.sessions = isPlainObject(cur.sessions) ? { ...cur.sessions } : {};
+          for (const [s, t] of Object.entries(meta.sessions)) {
+            if (!Number.isFinite(cur.sessions[s])) cur.sessions[s] = t;
+          }
+        }
+        base.pendingLimitAcceptedMeta[id] = cur;
+      }
+    }
+    if (rec.architectPr !== undefined) {
+      base.architectPr = rec.architectPr;
+    }
+    if (hadLegacyBase) {
       if (base.pendingLimitAccepted?.length && Number.isFinite(base.at) && base.at > 0) {
         base.pendingLimitAcceptedAt ??= base.at;
       }

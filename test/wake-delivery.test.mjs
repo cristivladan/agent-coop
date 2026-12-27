@@ -4636,10 +4636,10 @@ test('regression: PR-only ENOENT in architect mode enforces retry backoff and ma
   assert.equal(p2.action, 'waiting', 'PR-only ENOENT must enforce retryMin backoff');
   assert.equal(attempts, 1);
 
-  // Age memory.at past retryMin -> second ENOENT reaches maxTries=2 -> stuck.
+  // Age architectPr.at past retryMin -> second ENOENT reaches maxTries=2 -> stuck.
   const memPath = join(dir, 'wake/ag-pr-enoent.json');
   const mem = JSON.parse(readFileSync(memPath, 'utf8'));
-  mem.at -= 15 * 60_000;
+  mem.architectPr.at -= 15 * 60_000;
   writeFileSync(memPath, JSON.stringify(mem));
   const [p3] = (await wake.pass(dir, {}, { send: failEnoent, listPrs: async () => prs })).report;
   assert.equal(p3.action, 'stuck');
@@ -4922,4 +4922,159 @@ test('regression: temporary switch to non-receipt route preserves receipt histor
   const [r3] = (await wake.pass(dir, {}, { send: async (_, text) => { sent3.push(text); return { queued: true }; } })).report;
   assert.equal(sent3.some(n => n.includes('m-keep-hist')), false, 'returning to original conversation after non-receipt send must not duplicate m-keep-hist');
   assert.equal(r3.mail.includes('m-keep-hist'), false);
+});
+
+test('regression: clearing final pendingLimitAccepted clears pendingLimitAcceptedAt and preserves per-ID timestamps so later recovery is not pruned after 25h', async (t) => {
+  const { dir, put } = fixture(t);
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const sha1 = '1'.repeat(40);
+  const sha2 = '2'.repeat(40);
+  const route = {
+    name: 'ag-limit-ts',
+    via: 'antigravity',
+    conversation: 'conv-limit-ts',
+    agents: ['antigravity'],
+    directOnly: true,
+    architect: true,
+    reviewPool: { reviewer: 'antigravity', maxParallel: 2, base: 'origin/main', maxPerDay: 1 },
+  };
+  put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+  const reviewLedgerPath = join(dir, 'wake/reviews/ag-limit-ts.json');
+  writeFileSync(reviewLedgerPath, JSON.stringify({ day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} }));
+  put('handoffs/rev-day1.json', { id: 'rev-day1', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: sha1, createdAt: new Date(now - 30_000).toISOString(), goal: 'Day 1 capped review' });
+
+  // Pass 1: accepts rev-day1 and flushes to review ledger -> must clear pendingLimitAccepted AND pendingLimitAcceptedAt!
+  await wake.pass(dir, {}, { send: async () => ({ queued: true }) });
+  const memPath = join(dir, 'wake/ag-limit-ts.json');
+  const mem1 = JSON.parse(readFileSync(memPath, 'utf8'));
+  assert.equal(mem1.pendingLimitAccepted, undefined);
+  assert.equal(mem1.pendingLimitAcceptedAt, undefined, 'clearing the final pendingLimitAccepted ID must also clear pendingLimitAcceptedAt');
+
+  // Simulate 25h elapsed: if an older pendingLimitAcceptedAt existed from 25h ago on another still-pending ID,
+  // a NEW acceptance rev-day2 accepted at `now` when the review ledger write fails must record its OWN fresh timestamp!
+  mem1.pendingLimitAccepted = ['stale-job-from-25h-ago'];
+  mem1.pendingLimitAcceptedAt = now - 25 * 3600_000;
+  writeFileSync(memPath, JSON.stringify(mem1));
+  const created2 = new Date(now - 10_000).toISOString();
+  put('handoffs/rev-day2.json', { id: 'rev-day2', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: sha2, createdAt: created2, goal: 'Day 2 capped review' });
+
+  // Force EIO on review-ledger limitFallbackAccepted writes during Pass 2 (both top-of-pass flush of
+  // stale-job-from-25h-ago and post-send flush of rev-day2) while allowing scheduleReviews' limitFallbackAt write.
+  const origWriteFileSync = fs.writeFileSync;
+  let afterSend = false;
+  fs.writeFileSync = (file, content, ...rest) => {
+    if (typeof file === 'string' && file.startsWith(reviewLedgerPath + '.tmp.')
+        && (afterSend || String(content).includes('stale-job-from-25h-ago'))) {
+      const err = new Error('simulated review ledger EIO');
+      err.code = 'EIO';
+      throw err;
+    }
+    return origWriteFileSync(file, content, ...rest);
+  };
+  syncBuiltinESMExports();
+  try {
+    await wake.pass(dir, {}, { send: async () => { afterSend = true; return { queued: true }; } });
+  } finally {
+    fs.writeFileSync = origWriteFileSync;
+    syncBuiltinESMExports();
+  }
+
+  // ACK rev-day2, add same-SHA sibling rev-day2-sib, and raise pool maxPerDay to 5.
+  const ack2 = 'wake-ack-' + createHash('sha256')
+    .update(JSON.stringify([['antigravity', 'conv-limit-ts'], 'handoff', 'rev-day2', created2, 'codex', 'antigravity']))
+    .digest('hex').slice(0, 16);
+  put(`handoffs/${ack2}.json`, { id: ack2, fromAgent: 'antigravity', toAgent: 'codex', mode: 'ack', createdAt: new Date(now + 1000).toISOString(), goal: 'Received' });
+  put('handoffs/rev-day2-sib.json', { id: 'rev-day2-sib', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: sha2, createdAt: new Date(now + 2000).toISOString(), goal: 'Day 2 sibling' });
+  put('wake.json', JSON.stringify({
+    targets: [{ ...route, reviewPool: { ...route.reviewPool, maxPerDay: 5 } }],
+    options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 },
+  }));
+
+  let poolLaunches = 0;
+  const [p3] = (await wake.pass(dir, {}, {
+    send: async () => ({ queued: true }),
+    session: async () => { poolLaunches++; return JSON.stringify({ sha: sha2, verdict: 'approve', summary: 'duplicate' }); },
+  })).report;
+  assert.equal(poolLaunches, 0, 'fresh rev-day2 acceptance must not be backdated 25h and pruned');
+  const sibJob = (p3.reviews ?? []).find(r => r.sha === sha2);
+  assert.equal(sibJob?.state, 'primary', 'rev-day2 acceptance must survive recovery and keep sibling on primary');
+});
+
+test('regression: architect limitFallbackAccepted is session-scoped so switching conversations and raising cap allows new session to use review pool', async (t) => {
+  const { dir, put } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const sha = '3'.repeat(40);
+  const baseRoute = {
+    name: 'ag-arch-sess-limit',
+    via: 'antigravity',
+    conversation: 'conv-arch-1',
+    agents: ['antigravity'],
+    directOnly: true,
+    architect: true,
+    reviewPool: { reviewer: 'antigravity', maxParallel: 2, base: 'origin/main', maxPerDay: 1 },
+  };
+  put('wake.json', JSON.stringify({ targets: [baseRoute], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+  writeFileSync(join(dir, 'wake/reviews/ag-arch-sess-limit.json'), JSON.stringify({ day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} }));
+  put('handoffs/rev-sess.json', { id: 'rev-sess', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: sha, createdAt: new Date(now - 20_000).toISOString(), goal: 'Session scoped review' });
+
+  // Pass 1 on conv-arch-1: hits pool cap and accepts fallback on conv-arch-1.
+  const [p1] = (await wake.pass(dir, {}, { send: async () => ({ queued: true }) })).report;
+  assert.equal(p1.action, 'send');
+  assert.deepEqual(p1.mail, ['rev-sess']);
+
+  // Switch conversation to conv-arch-2 (retaining memory + review ledger) and raise pool cap to 5.
+  put('wake.json', JSON.stringify({
+    targets: [{ ...baseRoute, conversation: 'conv-arch-2', reviewPool: { ...baseRoute.reviewPool, maxPerDay: 5 } }],
+    options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 },
+  }));
+  const [p2] = (await wake.pass(dir, { 'dry-run': true }, {})).report;
+  const job2 = (p2.reviews ?? []).find(r => r.sha === sha);
+  assert.equal(job2?.state, 'ready', 'new conversation conv-arch-2 must be allowed to use its review pool instead of inheriting conv-arch-1 fallback acceptance');
+});
+
+test('regression: idle non-architect pass preserves architect PR throttle so toggling architect off and on does not resend PR under maxTries=1', async (t) => {
+  const { dir, put } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const baseRoute = { name: 'ag-arch-toggle-pr', via: 'antigravity', conversation: 'conv-toggle-pr', agents: ['antigravity'], directOnly: true };
+  const prs = [{ number: 601, headRefOid: '6'.repeat(40), title: 'PR 601', isDraft: false }];
+
+  // Pass 1 (architect: true, maxTries: 1): delivers PR #601.
+  put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [{ ...baseRoute, architect: true }], options: { quietSec: 0, retryMin: 10, maxTries: 1, maxPerDay: 10 } }));
+  let sends = 0;
+  const [p1] = (await wake.pass(dir, {}, { send: async () => { sends++; return { queued: true }; }, listPrs: async () => prs })).report;
+  assert.equal(p1.action, 'send');
+  assert.deepEqual(p1.prs, [601]);
+  assert.equal(sends, 1);
+
+  // Pass 2 (architect: false, idle pass): must NOT wipe architect PR throttle!
+  put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [baseRoute], options: { quietSec: 0, retryMin: 10, maxTries: 1, maxPerDay: 10 } }));
+  const [p2] = (await wake.pass(dir, {}, { send: async () => { sends++; return { queued: true }; }, listPrs: async () => [] })).report;
+  assert.equal(p2.action, 'none');
+  assert.equal(sends, 1);
+
+  // Pass 3 (architect: true again, same PR #601): must stay stuck and NOT resend PR #601 despite maxTries=1!
+  put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [{ ...baseRoute, architect: true }], options: { quietSec: 0, retryMin: 10, maxTries: 1, maxPerDay: 10 } }));
+  const [p3] = (await wake.pass(dir, {}, { send: async () => { sends++; return { queued: true }; }, listPrs: async () => prs })).report;
+  assert.equal(p3.action, 'stuck', 'toggling architect off and back on must preserve PR throttle under maxTries=1');
+  assert.equal(sends, 1, 'PR #601 must not be sent twice after idle non-architect pass');
 });
