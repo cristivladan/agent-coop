@@ -603,13 +603,13 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     if (Object.keys(state.superseded).length === 0) delete state.superseded;
   }
   const maxPerDay = target.reviewPool.maxPerDay ?? options.maxPerDay;
-  const pushFallback = (job, at, row) => {
+  const pushFallback = (job, at, row, { limitAccepted = false } = {}) => {
     // Receipt identity includes the original creation time. Activity-based
     // delivery instead becomes actionable when the session hands work back.
     const receipts = Boolean(receiptSessionId(target)) && !waitingFor;
     const fallback = receipts ? job.handoffs[0]
       : job.handoffs.findLast(h => !waitingFor || waitingFor.includes(h.toAgent));
-    if (fallback) board.handoffs.push(receipts ? { ...fallback, fallbackAt: at } : {
+    if (fallback) board.handoffs.push(receipts ? (limitAccepted ? { ...fallback, limitFallbackAccepted: true } : fallback) : {
       ...fallback, createdAt: new Date(Math.max(at, Date.parse(fallback.createdAt))).toISOString(),
     });
     row.fallback = 'primary';
@@ -712,7 +712,7 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
       // Keep the fallback visible to decide() until consumed or reviewed (retries are bounded by decide()'s maxTries),
       // while blocking any pool re-run after rollover or cap raise. Check before maxParallel so a full pool never hides it.
       // Prefer the original cap-fallback timestamp so delayed acceptance never shifts createdAt forward.
-      if (!reviewOnly) pushFallback(job, state.limitFallbackAt?.[id] ?? state.limitFallbackAccepted?.[id] ?? confirmedLimitAt ?? now, row);
+      if (!reviewOnly) pushFallback(job, state.limitFallbackAt?.[id] ?? state.limitFallbackAccepted?.[id] ?? confirmedLimitAt ?? now, row, { limitAccepted: true });
       continue;
     }
     if (state.sent >= maxPerDay) {

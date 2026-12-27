@@ -345,19 +345,25 @@ test('antigravity receipt route stays unreachable without ANTIGRAVITY_LS_ADDRESS
   assert.equal(ambigCalls, 1);
 });
 
-test('wake.json validates antigravity conversation IDs when provided while allowing review-only omission', (t) => {
+test('wake.json validates conversation IDs for antigravity routes only while allowing non-antigravity compatibility', (t) => {
   const { configure, cli } = fixture(t);
   for (const bad of [{ name: 'ag', via: 'antigravity', conversation: '   ', agents: ['ag'] },
     { name: 'ag', via: 'antigravity', conversation: 42, agents: ['ag'] }]) {
     configure([bad]);
     assert.throws(() => cli(script, 'status'), /wake\.json/);
   }
-  configure([{ name: 'ag', via: 'antigravity', agents: ['ag'] }]);
-  assert.match(cli(script, 'status'), /"target": "ag"/);
+  configure([
+    { name: 'ag', via: 'antigravity', agents: ['ag'] },
+    { name: 'cx', via: 'codex', thread: 't1', conversation: '', agents: ['cx'] },
+    { name: 'cl', via: 'claude', port: 4321, conversation: null, agents: ['cl'] },
+  ]);
+  const out = JSON.parse(cli(script, 'status'));
+  assert.deepEqual(out.map(r => r.target), ['ag', 'cx', 'cl']);
 });
 
-test('upgrading legacy Antigravity delivery memory skips already-delivered items without letting an unrelated reply swallow unread handoffs', async (t) => {
+test('upgrading legacy Antigravity delivery memory skips only proven delivered items and preserves earlier unread handoffs', async (t) => {
   const { dir, configure, handoff, put, sent, step } = fixture(t);
+  const { createHash } = await import('node:crypto');
   const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
   process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
   t.after(() => {
@@ -375,45 +381,48 @@ test('upgrading legacy Antigravity delivery memory skips already-delivered items
     directOnly: true,
   }]);
   mkdirSync(join(dir, 'wake'), { recursive: true });
-  // Pre-upgrade activity-based delivery memory written by decide() (no items map).
-  put('wake/ag-legacy.json', { work: 'legacyhash123456', tries: 1, at: legacyAt, day, sent: 2 });
-  // Already delivered by legacy worker at legacyAt: must NOT be replayed on upgrade.
+  // Handoff #0 arrived BEFORE an unrelated outbound reply and BEFORE a subsequent legacy delivery of Handoff #1:
+  // it has NO evidence of acceptance and must be preserved and delivered on upgrade.
+  handoff('swallowed-before-legacy-delivery', { fromAgent: 'codex', toAgent: 'antigravity', createdAt: new Date(legacyAt - 8000).toISOString() });
+  // Handoff #1 WAS actually delivered by legacy decide() at legacyAt (proven by memory.work hash).
   handoff('delivered-before-upgrade', { fromAgent: 'codex', toAgent: 'antigravity', createdAt: new Date(legacyAt - 2000).toISOString() });
-  // Arrived AFTER legacyAt, followed by an unrelated outbound reply BEFORE the first upgraded pass:
-  // must NOT be swallowed during migration.
+  // Handoffs #2 and #3 arrived AFTER legacyAt, followed by an unrelated outbound reply before upgrade.
   handoff('unread-before-reply', { fromAgent: 'codex', toAgent: 'antigravity', createdAt: new Date(legacyAt + 1000).toISOString() });
   handoff('unread-for-alias', { fromAgent: 'codex', toAgent: 'antigravity-alias', createdAt: new Date(legacyAt + 1500).toISOString() });
-  put('events.jsonl', JSON.stringify({
-    ts: new Date(legacyAt + 2000).toISOString(),
-    type: 'handoff_written',
-    fromAgent: 'antigravity',
-    toAgent: 'codex',
-    id: 'unrelated-outbound-reply',
-  }) + '\n');
+  put('events.jsonl', [
+    JSON.stringify({ ts: new Date(legacyAt - 5000).toISOString(), type: 'handoff_written', fromAgent: 'antigravity', toAgent: 'codex', id: 'earlier-unrelated-reply' }),
+    JSON.stringify({ ts: new Date(legacyAt + 2000).toISOString(), type: 'handoff_written', fromAgent: 'antigravity', toAgent: 'codex', id: 'later-unrelated-reply' }),
+  ].join('\n') + '\n');
+  const legacyWork = createHash('sha256').update(JSON.stringify([['delivered-before-upgrade'], null])).digest('hex').slice(0, 16);
+  // Pre-upgrade activity-based delivery memory written by decide() (no items map).
+  put('wake/ag-legacy.json', { work: legacyWork, tries: 1, at: legacyAt, day, sent: 2 });
+
   // Dry-run status must preview post-migration behavior without mutating wake/ag-legacy.json.
   const dryRow = (await wake.pass(dir, { 'dry-run': true }, { send: async () => { throw new Error('dry run'); } })).report[0];
   assert.equal(dryRow.action, 'send');
-  assert.deepEqual(dryRow.mail, ['unread-before-reply', 'unread-for-alias']);
+  assert.deepEqual(dryRow.mail, ['swallowed-before-legacy-delivery', 'unread-before-reply', 'unread-for-alias']);
   const beforeWrite = JSON.parse(readFileSync(join(dir, 'wake/ag-legacy.json'), 'utf8'));
-  assert.equal(beforeWrite.work, 'legacyhash123456', 'dry-run must not mutate legacy memory on disk');
+  assert.equal(beforeWrite.work, legacyWork, 'dry-run must not mutate legacy memory on disk');
 
-  // First live pass migrates state, preserves daily sent count, skips only delivered-before-upgrade,
-  // and delivers both unread handoffs with per-ID wake-ack receipts.
+  // First live pass migrates state, preserves daily sent count, skips only proven delivered-before-upgrade,
+  // and delivers the earlier swallowed handoff plus both post-legacyAt unread handoffs with per-ID receipts.
   const sendAg = async (_, text) => { sent.push(text); return { queued: true }; };
   const first = await step(sendAg);
   assert.equal(first.action, 'queued');
-  assert.deepEqual(first.mail, ['unread-before-reply', 'unread-for-alias']);
+  assert.deepEqual(first.mail, ['swallowed-before-legacy-delivery', 'unread-before-reply', 'unread-for-alias']);
   assert.equal(sent.length, 1);
   const migrated = JSON.parse(readFileSync(join(dir, 'wake/ag-legacy.json'), 'utf8'));
   assert.equal(migrated.work, undefined);
   assert.equal(migrated.sent, 3, 'migration must preserve existing daily sent count');
-  assert.equal(migrated.migratedAt, legacyAt);
+  const confirmedIds = Object.values(migrated.items).filter(i => i.state === 'confirmed' && i.migrated).map(i => i.id);
+  assert.deepEqual(confirmedIds, ['delivered-before-upgrade']);
 
   // Subsequent pass must not replay delivered-before-upgrade or queued items, while new work still arrives.
   const postCreated = new Date(now - 2000).toISOString();
   handoff('post-upgrade-msg', { fromAgent: 'codex', toAgent: 'antigravity', createdAt: postCreated });
   put('events.jsonl', [
-    JSON.stringify({ ts: new Date(legacyAt + 2000).toISOString(), type: 'handoff_written', fromAgent: 'antigravity', toAgent: 'codex', id: 'unrelated-outbound-reply' }),
+    JSON.stringify({ ts: new Date(legacyAt - 5000).toISOString(), type: 'handoff_written', fromAgent: 'antigravity', toAgent: 'codex', id: 'earlier-unrelated-reply' }),
+    JSON.stringify({ ts: new Date(legacyAt + 2000).toISOString(), type: 'handoff_written', fromAgent: 'antigravity', toAgent: 'codex', id: 'later-unrelated-reply' }),
     JSON.stringify({ ts: new Date(now - 500).toISOString(), type: 'handoff_written', fromAgent: 'antigravity', toAgent: 'codex', id: 'post-upgrade-reply' }),
   ].join('\n') + '\n');
   const second = await step(sendAg);

@@ -2487,7 +2487,8 @@ test('regression: upgrading legacy Antigravity route flushes pendingLimitAccepte
   assert.ok(ledger.limitFallbackAccepted?.[limitId], 'pendingLimitAccepted must be flushed into review ledger on upgrade');
   const mem = JSON.parse(readFileSync(join(dir, 'wake/ag-upgrade.json'), 'utf8'));
   assert.equal(mem.pendingLimitAccepted, undefined, 'flushed pendingLimitAccepted must be cleared from target memory');
-  assert.equal(mem.migratedAt, legacyAt);
+  assert.equal(mem.work, undefined);
+  assert.ok(Object.values(mem.items).some(i => i.id === 'pr44-ag-limit' && i.state === 'confirmed' && i.migrated));
 
   // Review #2: interrupted in-flight review recovers as unknown (never silently re-launched or duplicated to primary).
   assert.equal(launchedShas.includes(shaRunning), false, 'interrupted in-flight review must not be silently re-launched on upgrade');

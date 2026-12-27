@@ -38,7 +38,7 @@ export function loadWakeConfig(dir, flags = {}) {
         || (t.paused !== undefined && typeof t.paused !== 'boolean')
         || (t.since !== undefined && !Number.isFinite(Date.parse(t.since)))
         || (t.via === 'codex' && (typeof t.thread !== 'string' || !t.thread.trim()))
-        || (t.conversation !== undefined && (typeof t.conversation !== 'string' || !t.conversation.trim()))) {
+        || (t.via === 'antigravity' && t.conversation !== undefined && (typeof t.conversation !== 'string' || !t.conversation.trim()))) {
       throw new Error('wake.json: invalid or duplicate route');
     }
     names.add(t.name.toLowerCase());
