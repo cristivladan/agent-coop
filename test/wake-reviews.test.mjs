@@ -3258,3 +3258,36 @@ test('regression: repeated ENOENT launch failures reaching stuck do not count as
   assert.equal(resolvedItem?.state, 'reviewed');
   assert.equal(resolvedItem?.reason, undefined);
 });
+
+test('regression: pre-upgrade Codex stuck entry without reason or queued flag is excluded from dispatched and recovers in pool after rollover', async t => {
+  const { dir, configure, put, request, step, sent } = fixture(t);
+  const { cwd, commits: [sha] } = repository(dir, 1);
+  const base = Date.now();
+  const createdAt = new Date(base - 4000).toISOString();
+  configure([{
+    ...route,
+    reviewPool: { ...pool, since: new Date(base - 30_000).toISOString(), maxPerDay: 1 },
+  }]);
+  request('pr93-legacy-codex-stuck', { fromAgent: 'alice', toAgent: 'codex', commitSha: sha, goal: 'Review PR #93', createdAt });
+  const { createHash } = await import('node:crypto');
+  const ack = 'wake-ack-' + createHash('sha256')
+    .update(JSON.stringify([route.thread, 'handoff', 'pr93-legacy-codex-stuck', createdAt, 'alice', 'codex']))
+    .digest('hex').slice(0, 16);
+  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+  // Seed pre-upgrade Codex target memory written after exhausting known launch failures (no `reason`, no `queued`).
+  put('wake/audit.json', {
+    day: new Date(base).toISOString().slice(0, 10),
+    sent: 3,
+    items: {
+      [ack]: { id: 'pr93-legacy-codex-stuck', from: 'alice', to: 'codex', created: Date.parse(createdAt), at: base - 2000, tries: 3, state: 'stuck' },
+    },
+  });
+  put('wake/reviews/audit.json', { day: '2020-01-01', sent: 1, items: {} });
+
+  let launches = 0;
+  const session = async () => { launches++; return { sha, verdict: 'approve', summary: 'Pool recovered pre-upgrade Codex stuck item.' }; };
+  const [recovered] = await step({ send: async (_, text) => { sent.push(text); return { queued: true }; }, session }, { cwd });
+  assert.equal(launches, 1, 'pre-upgrade Codex stuck entry without queued must not block pool recovery after rollover');
+  assert.equal(recovered.reviews.find(r => r.sha === sha)?.state, 'reviewed');
+  assert.equal(sent.length, 0);
+});

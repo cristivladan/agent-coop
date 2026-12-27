@@ -626,7 +626,7 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
       .digest('hex').slice(0, 16)
     : null;
   const isUndeliveredReceipt = (item) => item?.state === 'failed'
-    || (item?.state === 'stuck' && !item.queued && ['oversized', 'launch-failed'].includes(item.reason));
+    || (item?.state === 'stuck' && !item.queued);
   const dispatchedAcks = new Set(Object.entries(previous.items ?? {})
     .filter(([, i]) => !isUndeliveredReceipt(i))
     .map(([ack]) => ack));
