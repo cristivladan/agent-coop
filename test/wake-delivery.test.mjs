@@ -9,7 +9,7 @@ import { test } from 'node:test';
 
 import * as wake from '../skills/agent-coop/scripts/coop-wake.mjs';
 import { deliver } from '../skills/agent-coop/scripts/wake-adapters.mjs';
-import { appendWakeJournal, commitWakeMemory, readWakeMemory } from '../skills/agent-coop/scripts/wake-state.mjs';
+import { appendWakeJournal, commitWakeMemory, readWakeMemory, wakeHealth } from '../skills/agent-coop/scripts/wake-state.mjs';
 
 const script = join(import.meta.dirname, '../skills/agent-coop/scripts/coop-wake.mjs');
 const status = join(import.meta.dirname, '../skills/agent-coop/scripts/coop-status.mjs');
@@ -3224,4 +3224,171 @@ test('regression: multi-batch drain stays linear in event log reads even when un
   assert.ok(bytes150 > 0);
   const ratio = bytes600 / bytes150;
   assert.ok(ratio < 5.5, `expected linear event reads (~4x) under per-batch appends, got ${ratio.toFixed(2)}x (${bytes150} -> ${bytes600})`);
+});
+
+test('regression: architect-mode review-pool fallback uses activity-based timestamp so unrelated activity does not suppress it', async (t) => {
+  const { dir, put } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const sha = 'a'.repeat(40);
+  put('wake.json', JSON.stringify({
+    targets: [{
+      name: 'ag-arch-fb',
+      via: 'antigravity',
+      conversation: 'conv-arch-fb',
+      architect: true,
+      agents: ['antigravity'],
+      directOnly: true,
+      reviewPool: { reviewer: 'antigravity', maxParallel: 1, base: 'origin/main', maxPerDay: 1 },
+    }],
+    options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 },
+  }));
+  // Exhaust pool daily quota (1/1) so the review falls back to primary delivery (which in architect mode uses decide()).
+  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+  writeFileSync(join(dir, 'wake/reviews/ag-arch-fb.json'), JSON.stringify({
+    day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {},
+  }));
+  // Review handoff created at -60s; unrelated recipient activity happened at -30s (between creation and pool cap fallback).
+  put('handoffs/arch-fb-rev.json', {
+    id: 'arch-fb-rev', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: sha,
+    createdAt: new Date(now - 60_000).toISOString(), goal: 'Review PR under architect mode fallback',
+  });
+  put('events.jsonl', JSON.stringify({
+    ts: new Date(now - 30_000).toISOString(), type: 'handoff_written', fromAgent: 'antigravity', toAgent: 'codex',
+  }) + '\n');
+
+  const sent = [];
+  const [row] = (await wake.pass(dir, {}, {
+    send: async (_, text) => { sent.push(text); return { queued: true }; },
+  })).report;
+
+  assert.equal(sent.length, 1, 'architect-mode primary fallback must not be dropped due to earlier unrelated activity');
+  assert.equal(row.action, 'send');
+  assert.deepEqual(row.mail, ['arch-fb-rev']);
+});
+
+test('regression: syncing an older same-SHA duplicate without pool or before pool cutover prefers existing session receipt', async (t) => {
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  // Sub-case A: no reviewPool configured (queued item + failed-backoff item)
+  {
+    const { dir, put, step } = fixture(t);
+    const now = Date.now();
+    const shaQ = '1'.repeat(40);
+    const shaF = '2'.repeat(40);
+    put('wake.json', JSON.stringify({
+      targets: [{ name: 'ag-nopool-dup', via: 'antigravity', conversation: 'conv-nopool-dup', agents: ['antigravity'], directOnly: true }],
+      options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 },
+    }));
+    put('handoffs/dup-q-later.json', {
+      id: 'dup-q-later', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: shaQ,
+      createdAt: new Date(now - 30_000).toISOString(), goal: 'queued later handoff',
+    });
+    const sent1 = [];
+    const r1 = await step(async (_, text) => { sent1.push(text); return { queued: true }; });
+    assert.equal(r1.action, 'queued');
+    assert.equal(sent1.length, 1);
+
+    // Also create a second review that fails with ENOENT (entering retryMin backoff).
+    put('handoffs/dup-f-later.json', {
+      id: 'dup-f-later', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: shaF,
+      createdAt: new Date(now - 25_000).toISOString(), goal: 'failed later handoff',
+    });
+    const rFail = await step(async () => { const e = new Error('ENOENT'); e.code = 'ENOENT'; throw e; });
+    assert.equal(rFail.action, 'failed');
+
+    // Now older duplicates for BOTH SHAs sync onto the board with earlier createdAt timestamps.
+    put('handoffs/dup-q-older.json', {
+      id: 'dup-q-older', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: shaQ,
+      createdAt: new Date(now - 90_000).toISOString(), goal: 'older synced duplicate of queued review',
+    });
+    put('handoffs/dup-f-older.json', {
+      id: 'dup-f-older', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: shaF,
+      createdAt: new Date(now - 85_000).toISOString(), goal: 'older synced duplicate of failed-backoff review',
+    });
+
+    const sent2 = [];
+    await step(async (_, text) => { sent2.push(text); return { queued: true }; });
+    assert.equal(sent2.length, 0, 'older synced duplicates must neither requeue queued work nor bypass failed backoff');
+  }
+
+  // Sub-case B: prePool (created before reviewPool.since cutover)
+  {
+    const { dir, put, step } = fixture(t);
+    const now = Date.now();
+    const shaPre = '3'.repeat(40);
+    put('wake.json', JSON.stringify({
+      targets: [{
+        name: 'ag-prepool-dup',
+        via: 'antigravity',
+        conversation: 'conv-prepool-dup',
+        agents: ['antigravity'],
+        directOnly: true,
+        reviewPool: { reviewer: 'antigravity', maxParallel: 1, base: 'origin/main', since: new Date(now - 10_000).toISOString() },
+      }],
+      options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 },
+    }));
+    put('handoffs/pre-later.json', {
+      id: 'pre-later', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: shaPre,
+      createdAt: new Date(now - 30_000).toISOString(), goal: 'pre-pool later handoff',
+    });
+    const sent1 = [];
+    const r1 = await step(async (_, text) => { sent1.push(text); return { queued: true }; });
+    assert.equal(r1.action, 'queued');
+    assert.equal(sent1.length, 1);
+
+    // Sync an older pre-pool duplicate of the same SHA.
+    put('handoffs/pre-older.json', {
+      id: 'pre-older', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: shaPre,
+      createdAt: new Date(now - 90_000).toISOString(), goal: 'pre-pool older synced duplicate',
+    });
+    const sent2 = [];
+    await step(async (_, text) => { sent2.push(text); return { queued: true }; });
+    assert.equal(sent2.length, 0, 'older pre-pool duplicate must prefer existing session receipt and not requeue');
+  }
+});
+
+test('regression: wakeHealth does not leak previous session unconfirmed heartbeat into another conversation or architect mode', (t) => {
+  const { dir } = fixture(t);
+  const now = Date.now();
+  mkdirSync(join(dir, 'wake'), { recursive: true });
+  const targetConv1 = { name: 'ag-hb-leak', via: 'antigravity', conversation: 'conv-1', agents: ['antigravity'] };
+  const targetConv2 = { name: 'ag-hb-leak', via: 'antigravity', conversation: 'conv-2', agents: ['antigravity'] };
+  const targetArch = { name: 'ag-hb-leak', via: 'antigravity', conversation: 'conv-1', architect: true, agents: ['antigravity'] };
+
+  writeFileSync(join(dir, 'wake/ag-hb-leak.json'), JSON.stringify({
+    day: new Date(now).toISOString().slice(0, 10),
+    sent: 1,
+    items: {
+      'wake-ack-old': { id: 'old-item', from: 'codex', to: 'antigravity', created: now - 600_000, at: now - 600_000, tries: 1, state: 'unconfirmed', session: 'antigravity:conv-1' },
+    },
+  }));
+
+  // Case 1: unscoped legacy heartbeat (no session field) with action: 'unconfirmed'
+  writeFileSync(join(dir, 'wake/ag-hb-leak.service.json'), JSON.stringify({
+    at: now, pid: process.pid, intervalSec: 30, action: 'unconfirmed',
+  }));
+  const h1 = wakeHealth(dir, 'ag-hb-leak', now, targetConv1);
+  assert.match(h1.delivery, /unconfirmed · old-item/, 'same session must still show its own unconfirmed item');
+  const h2 = wakeHealth(dir, 'ag-hb-leak', now, targetConv2);
+  assert.doesNotMatch(h2.delivery, /unconfirmed/, 'different conversation must not leak previous session unconfirmed heartbeat');
+  const hArch = wakeHealth(dir, 'ag-hb-leak', now, targetArch);
+  assert.doesNotMatch(hArch.delivery, /unconfirmed/, 'architect mode must not leak previous session unconfirmed heartbeat');
+
+  // Case 2: session-scoped heartbeat from conv-1 with action: 'failed'
+  writeFileSync(join(dir, 'wake/ag-hb-leak.service.json'), JSON.stringify({
+    at: now, pid: process.pid, intervalSec: 30, action: 'failed', session: 'antigravity:conv-1',
+  }));
+  assert.doesNotMatch(wakeHealth(dir, 'ag-hb-leak', now, targetConv2).delivery, /failed/, 'session-scoped heartbeat from conv-1 must not leak to conv-2');
+  assert.doesNotMatch(wakeHealth(dir, 'ag-hb-leak', now, targetArch).delivery, /failed/, 'session-scoped heartbeat from conv-1 must not leak to architect mode');
 });

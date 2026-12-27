@@ -389,12 +389,17 @@ export function wakeHealth(dir, name, now, target = null) {
     if (running && Number.isInteger(beat.suppressedMail) && beat.suppressedMail > 0) {
       states.unshift(`review-only · ${beat.suppressedMail} held`);
     }
-    if (beat?.action && !['none', 'queued', 'waiting', 'send', 'review-only'].includes(beat.action)
+    const hasTarget = target !== null && target !== undefined;
+    const sessionId = hasTarget ? receiptSessionId(target) : null;
+    const receiptOnlyActions = new Set(['sending', 'resumed', 'resume_failed', 'unknown', 'unconfirmed']);
+    const beatMatchesSession = !hasTarget || (beat?.session === undefined
+      ? !receiptOnlyActions.has(beat?.action)
+      : beat.session === sessionId);
+    if (beat?.action && beatMatchesSession
+        && !['none', 'queued', 'waiting', 'send', 'review-only'].includes(beat.action)
         && !pending.some(i => i.state === beat.action)) {
       states.unshift(beat.why ? `${beat.action} (${beat.why})` : beat.action);
     }
-    const hasTarget = target !== null && target !== undefined;
-    const sessionId = hasTarget ? receiptSessionId(target) : null;
     let last = null;
     if (!hasTarget) {
       last = memory?.lastReceipt ?? null;

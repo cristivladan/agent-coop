@@ -365,7 +365,25 @@ export function pendingReviewPrs(board, targets, now, options, repo, loadSuperse
   return [...numbers];
 }
 
-export function splitReviews(board, target, now, options, { consumed, confirmedDispatch, onlyVerdicts = false, openPrHeads, persistedSuperseded, repo = board.reviewRepo } = {}) {
+const isUndeliveredReceipt = (item) => item?.state === 'failed' || (item?.state === 'stuck' && !item.queued);
+
+function pickGroupHandoff(groupHandoffs, previousItems, ackFor) {
+  if (previousItems && typeof ackFor === 'function') {
+    const dispatched = groupHandoffs.find(h => {
+      const ack = ackFor(h);
+      return ack && Object.hasOwn(previousItems, ack) && !isUndeliveredReceipt(previousItems[ack]);
+    });
+    if (dispatched) return dispatched;
+    const tracked = groupHandoffs.find(h => {
+      const ack = ackFor(h);
+      return ack && Object.hasOwn(previousItems, ack);
+    });
+    if (tracked) return tracked;
+  }
+  return groupHandoffs[0];
+}
+
+export function splitReviews(board, target, now, options, { consumed, confirmedDispatch, onlyVerdicts = false, openPrHeads, persistedSuperseded, repo = board.reviewRepo, trackedItems = null, ackFor = null } = {}) {
   const pool = target.reviewPool;
   const cutoff = Math.max(Date.parse(target.since) || 0, now - options.maxAgeHours * 3600000);
   const groups = new Map(), resolved = new Set(), confirmedThrough = new Map();
@@ -482,7 +500,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
       job.isCurrentHead = true;
     }
     if (!pool) {
-      handoffs.push(job.handoffs[0]);
+      handoffs.push(pickGroupHandoff(job.handoffs, trackedItems, ackFor));
       continue;
     }
     // Moving the pool cutoff must not bypass a previous launch. Keep every
@@ -663,11 +681,10 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
   if (state.day !== day) Object.assign(state, { day, sent: 0 });
   const receiptTarget = receiptIdentityTarget(target);
   const sessionId = receiptSessionId(receiptTarget);
+  const activeReceiptMode = Boolean(receiptSessionId(target));
   const previous = sessionId
     ? readWakeMemory(join(dir, 'wake', target.name + '.json'), {}) : {};
   const handoffAckId = (h) => receiptAckId(receiptTarget, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent);
-  const isUndeliveredReceipt = (item) => item?.state === 'failed'
-    || (item?.state === 'stuck' && !item.queued);
   const dispatchedAcks = new Set(Object.entries(previous.items ?? {})
     .filter(([, i]) => !isUndeliveredReceipt(i))
     .map(([ack]) => ack));
@@ -707,10 +724,10 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
   const maxPerDay = target.reviewPool.maxPerDay ?? options.maxPerDay;
   const pushFallback = (job, at, row) => {
     // Receipt identity includes the original creation time. Activity-based
-    // delivery instead becomes actionable when the session hands work back.
-    const receipts = Boolean(sessionId) && !waitingFor;
+    // delivery (including architect mode) instead becomes actionable when the session hands work back.
+    const receipts = activeReceiptMode && !waitingFor;
     const fallback = receipts
-      ? (job.handoffs.find(h => Object.hasOwn(previousItems, handoffAckId(h))) || job.handoffs[0])
+      ? pickGroupHandoff(job.handoffs, previousItems, handoffAckId)
       : job.handoffs.findLast(h => !waitingFor || waitingFor.includes(h.toAgent));
     if (fallback) {
       board.handoffs.push(receipts ? fallback : {
@@ -765,7 +782,7 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
       } else if (knownSuperseded) {
         jobs.push({ ...row, jobId: id, ...knownSuperseded, state: 'superseded' });
       } else {
-        board.handoffs.push(job.handoffs[0]);
+        board.handoffs.push(pickGroupHandoff(job.handoffs, previousItems, handoffAckId));
       }
       continue;
     }

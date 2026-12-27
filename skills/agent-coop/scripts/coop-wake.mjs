@@ -556,7 +556,14 @@ function splitForDelivery(dir, board, target, now, options, openPrHeads, repo) {
     if (items[id]?.state === 'confirmed' || (reply?.fromAgent === h.toAgent && reply.toAgent === h.fromAgent
         && Date.parse(reply.createdAt) >= sentAt)) return sentAt;
   };
-  return splitReviews(freshBoard, target, now, options, { confirmedDispatch, openPrHeads, persistedSuperseded, repo });
+  return splitReviews(freshBoard, target, now, options, {
+    confirmedDispatch,
+    openPrHeads,
+    persistedSuperseded,
+    repo,
+    trackedItems: items,
+    ackFor: (h) => receiptAckId(target, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent),
+  });
 }
 
 function buildReceiptNotice(target, dir, cli, batch, { compact = false } = {}) {
@@ -1117,6 +1124,7 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
           // Keep active running/reviewed states visible even when a stale superseded SHA is present.
           const summary = row.reviewError ?? ([critical || statusPart, skipped].filter(Boolean).join(' / '));
           write(join(home, target.name + '.service.json'), { at: Date.now(), pid: process.pid, intervalSec, action: row.action,
+            session: receiptSessionId(target),
             ...(row.why ? { why: row.why } : {}),
             ...(row.suppressedMail ? { suppressedMail: row.suppressedMail } : {}),
             ...(summary ? { reviews: 'Reviews · ' + summary.slice(0, 240) } : {}) });
