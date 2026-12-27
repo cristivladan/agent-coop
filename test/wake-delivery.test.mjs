@@ -5215,3 +5215,133 @@ test('regression: array-valued limitFallbackAccepted in review ledger fails clos
   const ledgerAfterRepair = JSON.parse(readFileSync(reviewLedgerPath, 'utf8'));
   assert.ok(Number.isFinite(ledgerAfterRepair.limitFallbackAccepted?.[jobId]?.sessions?.['antigravity:conv-array-ledger']));
 });
+
+test('regression: confirm replacing items[id] during expiry with failed review ledger flush preserves limitFallbackId for post-repair sibling recovery', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const { dir, put } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const sha = '7'.repeat(40);
+  const jobId = createHash('sha256').update(JSON.stringify(['codex', 'antigravity', sha]).toLowerCase()).digest('hex');
+  const route = {
+    name: 'ag-exp-ack',
+    via: 'antigravity',
+    conversation: 'conv-exp-ack',
+    agents: ['antigravity'],
+    directOnly: true,
+    architect: true,
+    reviewPool: { reviewer: 'antigravity', maxParallel: 2, base: 'origin/main', maxPerDay: 5 },
+  };
+  put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+  const reviewLedgerPath = join(dir, 'wake/reviews/ag-exp-ack.json');
+  // Corrupted array ledger blocks top-of-pass flush while first valid ACK arrives right as item.created expires (>24h).
+  writeFileSync(reviewLedgerPath, JSON.stringify({ day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {}, limitFallbackAccepted: [] }));
+  const createdOld = now - 25 * 3600_000;
+  const ackId = 'wake-ack-' + createHash('sha256')
+    .update(JSON.stringify([['antigravity', 'conv-exp-ack'], 'handoff', 'rev-exp-1', new Date(createdOld).toISOString(), 'codex', 'antigravity']))
+    .digest('hex').slice(0, 16);
+  const memPath = join(dir, 'wake/ag-exp-ack.json');
+  writeFileSync(memPath, JSON.stringify({
+    day: new Date(now).toISOString().slice(0, 10),
+    sent: 1,
+    walGen: 1,
+    items: {
+      [ackId]: {
+        id: 'rev-exp-1',
+        from: 'codex',
+        to: 'antigravity',
+        created: createdOld,
+        at: now - 60_000,
+        tries: 1,
+        state: 'sending',
+        session: 'antigravity:conv-exp-ack',
+        limitFallbackId: jobId,
+      },
+    },
+  }));
+  put(`handoffs/${ackId}.json`, { id: ackId, fromAgent: 'antigravity', toAgent: 'codex', mode: 'ack', createdAt: new Date(now - 5000).toISOString(), goal: 'Received rev-exp-1' });
+
+  // Pass 1: top-of-pass flush fails (corrupted ledger), then receiptPass confirms and prunes expired items[ackId].
+  const [p1] = (await wake.pass(dir, {}, { send: async () => ({ queued: true }) })).report;
+  assert.ok(p1.reviewError);
+  const memAfterPrune = JSON.parse(readFileSync(memPath, 'utf8'));
+  assert.equal(memAfterPrune.items?.[ackId], undefined, 'expired item is pruned');
+  assert.deepEqual(memAfterPrune.pendingLimitAccepted, [jobId], 'confirmed expired item must promote limitFallbackId to pendingLimitAccepted before pruning');
+  assert.ok(Number.isFinite(memAfterPrune.pendingLimitAcceptedMeta?.[jobId]?.sessions?.['antigravity:conv-exp-ack']));
+
+  // Repair ledger and add newer same-SHA sibling -> must stay on primary and never launch duplicate pool review.
+  writeFileSync(reviewLedgerPath, JSON.stringify({ day: new Date(now).toISOString().slice(0, 10), sent: 0, items: {} }));
+  put('handoffs/rev-exp-2.json', { id: 'rev-exp-2', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: sha, createdAt: new Date(now - 1000).toISOString(), goal: 'Same-SHA sibling after expiry+repair' });
+  let poolLaunches = 0;
+  const [p2] = (await wake.pass(dir, {}, {
+    send: async () => ({ queued: true }),
+    session: async () => { poolLaunches++; return JSON.stringify({ sha, verdict: 'approve', summary: 'duplicate' }); },
+  })).report;
+  assert.equal(poolLaunches, 0, 'promoted acceptance must prevent duplicate pool review after ledger repair');
+  assert.equal((p2.reviews ?? []).find(r => r.sha === sha)?.state, 'primary');
+});
+
+test('regression: ordinary non-architect Antigravity receipt route records session-scoped limitFallbackAccepted and blocks same-SHA sibling pool relaunch after ACK and cap raise', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const { dir, put } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const sha = '8'.repeat(40);
+  const baseRoute = {
+    name: 'ag-non-arch-limit',
+    via: 'antigravity',
+    conversation: 'conv-na-1',
+    agents: ['antigravity'],
+    directOnly: true,
+    reviewPool: { reviewer: 'antigravity', maxParallel: 2, base: 'origin/main', maxPerDay: 1 },
+  };
+  put('wake.json', JSON.stringify({ targets: [baseRoute], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+  writeFileSync(join(dir, 'wake/reviews/ag-non-arch-limit.json'), JSON.stringify({ day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} }));
+  const created1 = new Date(now - 20_000).toISOString();
+  put('handoffs/rev-na-1.json', { id: 'rev-na-1', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: sha, createdAt: created1, goal: 'Ordinary route capped fallback' });
+
+  // Pass 1: hits pool cap and delivers rev-na-1 to primary.
+  const [p1] = (await wake.pass(dir, {}, { send: async () => ({ queued: true }) })).report;
+  assert.equal(p1.action, 'queued');
+  assert.deepEqual(p1.mail, ['rev-na-1']);
+
+  // Agent ACKs rev-na-1, same-SHA sibling rev-na-2 arrives, and pool cap rises to 5.
+  const ack1 = 'wake-ack-' + createHash('sha256')
+    .update(JSON.stringify([['antigravity', 'conv-na-1'], 'handoff', 'rev-na-1', created1, 'codex', 'antigravity']))
+    .digest('hex').slice(0, 16);
+  put(`handoffs/${ack1}.json`, { id: ack1, fromAgent: 'antigravity', toAgent: 'codex', mode: 'ack', createdAt: new Date(now + 1000).toISOString(), goal: 'Received rev-na-1' });
+  put('handoffs/rev-na-2.json', { id: 'rev-na-2', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: sha, createdAt: new Date(now + 2000).toISOString(), goal: 'Same-SHA sibling' });
+  put('wake.json', JSON.stringify({
+    targets: [{ ...baseRoute, reviewPool: { ...baseRoute.reviewPool, maxPerDay: 5 } }],
+    options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 },
+  }));
+
+  // Same session conv-na-1 must keep same-SHA sibling on primary (no duplicate pool launch).
+  let poolLaunches = 0;
+  const [p2] = (await wake.pass(dir, {}, {
+    send: async () => ({ queued: true }),
+    session: async () => { poolLaunches++; return JSON.stringify({ sha, verdict: 'approve', summary: 'duplicate' }); },
+  })).report;
+  assert.equal(poolLaunches, 0, 'ordinary Antigravity receipt route must not relaunch same-SHA sibling in pool on same session');
+  assert.equal((p2.reviews ?? []).find(r => r.sha === sha)?.state, 'primary');
+
+  // Switching conversation to conv-na-2 must still allow the new session to use its review pool.
+  put('wake.json', JSON.stringify({
+    targets: [{ ...baseRoute, conversation: 'conv-na-2', reviewPool: { ...baseRoute.reviewPool, maxPerDay: 5 } }],
+    options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 },
+  }));
+  const [p3] = (await wake.pass(dir, { 'dry-run': true }, {})).report;
+  assert.equal((p3.reviews ?? []).find(r => r.sha === sha)?.state, 'ready', 'new conversation conv-na-2 must not inherit conv-na-1 fallback acceptance');
+});

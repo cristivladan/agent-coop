@@ -727,13 +727,14 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
         dirty = true;
       }
     }
-    if (item.created < cutoff) {
-      if (item.limitFallbackId && item.state === 'confirmed') {
-        memory.pendingLimitAccepted = [...new Set([...(memory.pendingLimitAccepted ?? []), item.limitFallbackId])];
+    const curItem = items[id];
+    if (curItem.created < cutoff) {
+      if (curItem.limitFallbackId && curItem.state === 'confirmed') {
+        memory.pendingLimitAccepted = [...new Set([...(memory.pendingLimitAccepted ?? []), curItem.limitFallbackId])];
         memory.pendingLimitAcceptedMeta ??= {};
-        const cur = memory.pendingLimitAcceptedMeta[item.limitFallbackId] ??= {};
-        const acceptAt = Number.isFinite(item.at) && item.at > 0 ? item.at : (Number.isFinite(item.confirmedAt) && item.confirmedAt > 0 ? item.confirmedAt : now);
-        const ownerSession = typeof item.session === 'string' && item.session ? item.session : sessionId;
+        const cur = memory.pendingLimitAcceptedMeta[curItem.limitFallbackId] ??= {};
+        const acceptAt = Number.isFinite(curItem.at) && curItem.at > 0 ? curItem.at : (Number.isFinite(curItem.confirmedAt) && curItem.confirmedAt > 0 ? curItem.confirmedAt : now);
+        const ownerSession = typeof curItem.session === 'string' && curItem.session ? curItem.session : sessionId;
         if (ownerSession) {
           cur.sessions ??= {};
           cur.sessions[ownerSession] ??= acceptAt;
@@ -742,10 +743,10 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
         }
       }
       if (memory.lastReceipt && typeof memory.lastReceipt.session !== 'string'
-          && memory.lastReceipt.id === item.id && item.state === 'confirmed' && item.confirmedAt === memory.lastReceipt.at) {
-        const ownerSession = typeof item.session === 'string'
-          ? item.session
-          : (receiptMatchesSession(id, item, receiptTarget) ? sessionId : null);
+          && memory.lastReceipt.id === curItem.id && curItem.state === 'confirmed' && curItem.confirmedAt === memory.lastReceipt.at) {
+        const ownerSession = typeof curItem.session === 'string'
+          ? curItem.session
+          : (receiptMatchesSession(id, curItem, receiptTarget) ? sessionId : null);
         if (ownerSession) {
           memory.lastReceipts ??= {};
           if (memory.lastReceipt.at >= (memory.lastReceipts[ownerSession]?.at ?? 0)) {
@@ -971,7 +972,7 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
           if (!canDeliver(target)) return { mail: batchIds, prs: batchPrNums, action: 'unreachable', why: unreachableReason(target) };
         }
         const limitFallbackByHandoff = new Map();
-        if (isArchitect && reviews.length) {
+        if (reviews.length) {
           for (const r of reviews) {
             if (r.state === 'limit' && r.fallback === 'primary' && r.limitFallbackId && r.ids?.length) {
               for (const hid of r.ids) limitFallbackByHandoff.set(hid, r.limitFallbackId);
@@ -1036,7 +1037,7 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
           const batchHandoffIds = batch.filter(m => m.kind === 'handoff').map(m => m.id);
           if (batchHandoffIds.length) {
             deliveredHandoffs.push(...batchHandoffIds);
-            if (isArchitect && reviews.length) {
+            if (reviews.length) {
               batchAccepted = reviews
                 .filter(r => r.state === 'limit' && r.fallback === 'primary' && r.limitFallbackId
                   && r.ids?.some(id => batchHandoffIds.includes(id)))
@@ -1289,7 +1290,7 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
           ...(delivery.failedMail ? { failedMail: delivery.failedMail } : {}),
           prs: delivery.prs,
         };
-        if (!dry && target.architect && delivery.deliveredHandoffs?.length) {
+        if (!dry && delivery.deliveredHandoffs?.length) {
           const accepted = reviews
             .filter(r => r.state === 'limit' && r.fallback === 'primary' && r.limitFallbackId
               && r.ids?.some(id => delivery.deliveredHandoffs.includes(id)))
@@ -1297,15 +1298,15 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
           if (accepted.length) {
             try {
               const mem = readWakeMemory(path, null);
-              const archSession = receiptSessionId(receiptTarget);
+              const routeSession = receiptSessionId(receiptTarget);
               const entries = accepted.map(id => {
                 const meta = mem?.pendingLimitAcceptedMeta?.[id];
-                if (!meta) return { id, sessions: { [archSession]: now } };
+                if (!meta) return { id, sessions: { [routeSession]: now } };
                 const sessions = { ...(meta.sessions ?? {}) };
-                sessions[archSession] ??= now;
+                sessions[routeSession] ??= now;
                 return { id, ...(Number.isFinite(meta.at) ? { at: meta.at } : {}), sessions };
               });
-              recordLimitFallbackAccepted(dir, target.name, entries, now, archSession);
+              recordLimitFallbackAccepted(dir, target.name, entries, now, routeSession);
               if (mem?.pendingLimitAccepted?.length || mem?.pendingLimitAcceptedAt !== undefined || mem?.pendingLimitAcceptedMeta) {
                 const acceptedSet = new Set(accepted);
                 const remaining = (mem.pendingLimitAccepted ?? []).filter(id => !acceptedSet.has(id));
