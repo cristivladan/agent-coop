@@ -288,44 +288,38 @@ function savedSuperseded(dir, target) {
   catch { /* Handled by scheduleReviews. */ }
 }
 
-// Identify items with concrete evidence of prior legacy delivery by full receipt identity
-// (unambiguous log.jsonl entries, exact memory.work hash match, or persisted limitFallbackAccepted).
-// Never suppress unread items solely because they predate memory.at or share a bare ID.
-function legacyAcceptedAcks(dir, target, sessionId, memory, board, options, candidates) {
-  const ackOf = (m) => 'wake-ack-' + hash([sessionId, m.kind, m.id, m.createdAt, m.from, m.to]);
+// Identify items with concrete evidence of prior legacy delivery by full receipt identity.
+// Reconstructs legacy pending() at memory.at in O(N) (one hash, no suffix search) and rejects
+// any bare-ID collision across raw handoffs, mail, and handoff_written events (even if deleted).
+function legacyAcceptedAcks(target, sessionId, memory, rawBoard, options) {
   const accepted = new Set();
-  const loggedAt = new Map();
-  for (const e of lines(join(dir, 'wake', 'log.jsonl'))) {
-    const at = Date.parse(e?.ts);
-    if (e?.target === target.name && ['send', 'queued', 'resumed', 'resume_failed'].includes(e.action)
-        && Array.isArray(e.mail) && Number.isFinite(at)) {
-      for (const id of e.mail) {
-        if (typeof id === 'string' && at > (loggedAt.get(id) ?? 0)) loggedAt.set(id, at);
-      }
+  if (typeof memory?.work !== 'string' || !Number.isFinite(memory.at) || memory.at <= 0) return accepted;
+  const legacyAt = memory.at;
+  const rawHandoffs = (rawBoard.handoffs ?? []).filter(h => Date.parse(h.createdAt) <= legacyAt);
+  const rawMail = (rawBoard.mail ?? []).filter(m => Number.isFinite(Number(m.at)) && Number(m.at) <= legacyAt);
+  const rawEvents = (rawBoard.events ?? []).filter(e => Date.parse(e.ts) <= legacyAt);
+  const boardAtLegacy = { handoffs: rawHandoffs, mail: rawMail, events: rawEvents, locks: [] };
+  const legacyPending = pending(boardAtLegacy, target.agents, legacyAt, {
+    ...options,
+    directOnly: target.directOnly,
+    since: Date.parse(target.since) || 0,
+  });
+  if (!legacyPending.length || hash([legacyPending.map(m => m.id), null]) !== memory.work) return accepted;
+
+  const countById = new Map();
+  const seenHandoffIds = new Set();
+  const addId = (id) => { if (typeof id === 'string') countById.set(id, (countById.get(id) ?? 0) + 1); };
+  for (const h of rawHandoffs) { addId(h.id); seenHandoffIds.add(h.id); }
+  for (const m of rawMail) addId(m.id);
+  for (const e of rawEvents) {
+    if (e.type === 'handoff_written' && typeof e.id === 'string' && !seenHandoffIds.has(e.id)) {
+      seenHandoffIds.add(e.id);
+      addId(e.id);
     }
   }
-  for (const [id, sentAt] of loggedAt) {
-    const matches = candidates.filter(m => m.id === id && Date.parse(m.createdAt) <= sentAt);
-    if (matches.length === 1) accepted.add(ackOf(matches[0]));
-  }
-  if (typeof memory?.work === 'string' && Number.isFinite(memory.at) && memory.at > 0) {
-    const legacyAt = memory.at;
-    const eligible = candidates.filter(m => Date.parse(m.createdAt) <= legacyAt);
-    const countById = new Map();
-    for (const m of eligible) countById.set(m.id, (countById.get(m.id) ?? 0) + 1);
-    const matchesWork = (list) => list.length > 0 && hash([list.map(m => m.id), null]) === memory.work;
-    const legacyPending = pending(board, target.agents, legacyAt, { ...options, directOnly: target.directOnly, since: Date.parse(target.since) || 0 })
-      .filter(m => Date.parse(m.createdAt) <= legacyAt);
-    if (matchesWork(legacyPending) && legacyPending.every(m => countById.get(m.id) === 1)) {
-      for (const m of legacyPending) accepted.add(ackOf(m));
-    }
-    for (let i = 0; i < eligible.length; i++) {
-      const slice = eligible.slice(i);
-      if (matchesWork(slice) && slice.every(m => countById.get(m.id) === 1)) {
-        for (const m of slice) accepted.add(ackOf(m));
-        break;
-      }
-    }
+  if (!legacyPending.every(m => countById.get(m.id) === 1)) return accepted;
+  for (const m of legacyPending) {
+    accepted.add('wake-ack-' + hash([sessionId, m.kind, m.id, m.createdAt, m.from, m.to]));
   }
   return accepted;
 }
@@ -356,7 +350,7 @@ function splitForDelivery(dir, board, target, now, options, openPrHeads, repo) {
 
 // A queue/message acceptance is durable. Never re-deliver it to recover a missing receipt.
 // Only a matching ack from the addressed alias to the original sender confirms an item.
-async function receiptPass({ dir, path, target, board, options, now, config, dry, send }) {
+async function receiptPass({ dir, path, target, board, rawBoard = board, options, now, config, dry, send }) {
   const sessionId = receiptSessionId(target);
   const day = new Date(now).toISOString().slice(0, 10);
   const memory = readJson(path, {});
@@ -399,7 +393,7 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
     if (item.created < cutoff) { delete items[id]; dirty = true; }
   }
   const all = pending(board, target.agents, now, { ...options, receipts: true, directOnly: target.directOnly, since: Date.parse(target.since) || 0 });
-  const migratedAccepted = migrating ? legacyAcceptedAcks(dir, target, sessionId, legacySnapshot, board, options, all) : null;
+  const migratedAccepted = migrating ? legacyAcceptedAcks(target, sessionId, legacySnapshot, rawBoard, options) : null;
   const due = [];
   for (const m of all) {
     const ack = 'wake-ack-' + hash([sessionId, m.kind, m.id, m.createdAt, m.from, m.to]);
@@ -565,7 +559,7 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
           prs: [],
         };
       } else if (receipts) {
-        const delivery = await receiptPass({ dir, path, target, board, options, now, config, dry, send });
+        const delivery = await receiptPass({ dir, path, target, board, rawBoard: snapshot, options, now, config, dry, send });
         attempted = delivery.attempted;
         row = { action: delivery.action, ...(delivery.why ? { why: delivery.why } : {}), mail: delivery.mail, prs: delivery.prs };
       } else {

@@ -592,3 +592,98 @@ test('work-only legacy memory without valid delivery timestamp never suppresses 
   assert.deepEqual(row.mail, ['reused-id']);
   assert.equal(sent.length, 1);
 });
+
+test('legacy migration does not drop an unread mail when a delivered handoff sharing its ID is no longer pending', async (t) => {
+  const { dir, configure, put, sent, step } = fixture(t);
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const legacyAt = now - 10_000;
+  const day = new Date(now).toISOString().slice(0, 10);
+  configure([{
+    name: 'ag-absent-handoff',
+    via: 'antigravity',
+    conversation: 'conv-absent-1',
+    agents: ['antigravity'],
+    directOnly: true,
+  }]);
+  mkdirSync(join(dir, 'wake'), { recursive: true });
+  // Handoff "same-1" was previously written (recorded in events.jsonl), delivered at legacyAt, and later deleted from handoffs/.
+  // Unread mail "same-1" also predates legacyAt and is the sole remaining pending candidate with ID "same-1".
+  put('events.jsonl', JSON.stringify({
+    ts: new Date(legacyAt - 2000).toISOString(),
+    type: 'handoff_written',
+    id: 'same-1',
+    fromAgent: 'codex',
+    toAgent: 'antigravity',
+  }) + '\n');
+  put('mail.jsonl', JSON.stringify({
+    id: 'same-1',
+    to: 'antigravity',
+    from: 'codex',
+    kind: 'question',
+    text: 'unread mail predating legacyAt',
+    at: legacyAt - 3000,
+  }) + '\n');
+  put('wake/log.jsonl', JSON.stringify({ ts: new Date(legacyAt).toISOString(), target: 'ag-absent-handoff', action: 'send', mail: ['same-1'], prs: [] }) + '\n');
+  const legacyWork = createHash('sha256').update(JSON.stringify([['same-1'], null])).digest('hex').slice(0, 16);
+  put('wake/ag-absent-handoff.json', { work: legacyWork, tries: 1, at: legacyAt, day, sent: 1 });
+
+  const sendAg = async (_, text) => { sent.push(text); return { queued: true }; };
+  const row = await step(sendAg);
+  assert.equal(row.action, 'queued');
+  assert.deepEqual(row.mail, ['same-1']);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], /Unread mail for antigravity: same-1/);
+  const mem = JSON.parse(readFileSync(join(dir, 'wake/ag-absent-handoff.json'), 'utf8'));
+  assert.equal(Object.values(mem.items).some(i => i.migrated), false, 'deleted handoff with same ID must not suppress unread mail');
+});
+
+test('legacy migration handles a large unmatched backlog in linear time without dropping unread items', async (t) => {
+  const { dir, configure, put, sent, step } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const legacyAt = now - 10_000;
+  const day = new Date(now).toISOString().slice(0, 10);
+  configure([{
+    name: 'ag-large-backlog',
+    via: 'antigravity',
+    conversation: 'conv-large-1',
+    agents: ['antigravity'],
+    directOnly: true,
+  }]);
+  mkdirSync(join(dir, 'wake'), { recursive: true });
+  const count = 400;
+  const mailLines = [];
+  for (let i = 0; i < count; i++) {
+    mailLines.push(JSON.stringify({
+      id: `backlog-${i}`,
+      to: 'antigravity',
+      from: 'codex',
+      kind: 'question',
+      text: `msg ${i}`,
+      at: legacyAt - (count - i) * 10,
+    }));
+  }
+  put('mail.jsonl', mailLines.join('\n') + '\n');
+  put('wake/ag-large-backlog.json', { work: '0000000000000000', tries: 1, at: legacyAt, day, sent: 1 });
+
+  const started = Date.now();
+  const sendAg = async (_, text) => { sent.push(text); return { queued: true }; };
+  const row = await step(sendAg);
+  const elapsedMs = Date.now() - started;
+  assert.equal(row.action, 'queued');
+  assert.equal(row.mail.length, count);
+  assert.equal(sent.length, 1);
+  assert.ok(elapsedMs < 3000, `expected linear migration under 3s for ${count} unmatched items, took ${elapsedMs}ms`);
+});
