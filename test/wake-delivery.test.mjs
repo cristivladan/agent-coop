@@ -1376,6 +1376,10 @@ test('regression: failed second batch WAL intent append does not poison finally 
   assert.ok(afterFailItems.length > 0 && afterFailItems.length < total, 'snapshot must retain only batch 1 items');
   assert.ok(afterFailItems.every(i => i.state === 'queued'), 'failed batch 2 must not be committed as sending');
   const batch1Ids = new Set(afterFailItems.map(i => i.id));
+  const partialLogs = readFileSync(join(dir, 'wake/log.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.equal(partialLogs.length, 1, 'batch 1 successful delivery must be preserved in audit log even when batch 2 WAL throws');
+  assert.equal(partialLogs[0].interrupted, true);
+  assert.equal(partialLogs[0].mail.length, batch1Ids.size);
 
   // Restart with healthy disk: batch 1 must not replay, and batch 2 must be delivered cleanly.
   let secondPassSends = 0;
@@ -1387,6 +1391,8 @@ test('regression: failed second batch WAL intent append does not poison finally 
   const finalMem = JSON.parse(readFileSync(memPath, 'utf8'));
   assert.equal(finalMem.sent, 2, 'final daily quota count must equal the 2 actually sent batches');
   assert.equal(Object.keys(finalMem.items).length, total);
+  const allLoggedIds = new Set(readFileSync(join(dir, 'wake/log.jsonl'), 'utf8').trim().split('\n').flatMap(l => JSON.parse(l).mail));
+  assert.equal(allLoggedIds.size, total, 'audit log across interrupted pass and retry must cover every delivered item');
 });
 
 test('regression: WAL replay during legacy migration preserves pendingLimitAcceptedAt across restart', async (t) => {
@@ -3391,4 +3397,104 @@ test('regression: wakeHealth does not leak previous session unconfirmed heartbea
   }));
   assert.doesNotMatch(wakeHealth(dir, 'ag-hb-leak', now, targetConv2).delivery, /failed/, 'session-scoped heartbeat from conv-1 must not leak to conv-2');
   assert.doesNotMatch(wakeHealth(dir, 'ag-hb-leak', now, targetArch).delivery, /failed/, 'session-scoped heartbeat from conv-1 must not leak to architect mode');
+});
+
+test('regression: valid snapshot ACK replaced with invalid sender during listPrs does not persist confirmed', async (t) => {
+  const { dir, put } = fixture(t);
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const sha = 'b'.repeat(40);
+  const createdAt = new Date(now - 30_000).toISOString();
+  put('wake.json', JSON.stringify({
+    repo: 'owner/test-repo',
+    targets: [{ name: 'ag-stale-ack', via: 'antigravity', conversation: 'conv-stale-ack', agents: ['antigravity'], directOnly: true }],
+    options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 },
+  }));
+  put('handoffs/pr301-rev.json', {
+    id: 'pr301-rev', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: sha,
+    createdAt, goal: 'Review PR #301',
+  });
+  // Also include a non-review handoff whose initially valid ACK is replaced with an invalid sender during listPrs.
+  put('handoffs/task-stale-ack.json', {
+    id: 'task-stale-ack', fromAgent: 'codex', toAgent: 'antigravity', mode: 'handoff',
+    createdAt, goal: 'Task with ACK replaced during listPrs',
+  });
+  const ackTask = 'wake-ack-' + createHash('sha256')
+    .update(JSON.stringify([['antigravity', 'conv-stale-ack'], 'handoff', 'task-stale-ack', createdAt, 'codex', 'antigravity']))
+    .digest('hex').slice(0, 16);
+  // Seed a VALID ACK before readBoard() snapshot so board.handoffs / acks Map initially contains it.
+  put(`handoffs/${ackTask}.json`, {
+    id: ackTask, fromAgent: 'antigravity', toAgent: 'codex', mode: 'ack',
+    createdAt: new Date(now - 10_000).toISOString(), goal: 'Initial valid ACK',
+  });
+
+  const sent = [];
+  const [row] = (await wake.pass(dir, {}, {
+    send: async (_, text) => { sent.push(text); return { queued: true }; },
+    listPrs: async () => {
+      // Replace the ACK file in place with an INVALID sender during listPrs (after readBoard, before receiptPass).
+      put(`handoffs/${ackTask}.json`, {
+        id: ackTask, fromAgent: 'wrong-sender', toAgent: 'codex', mode: 'ack',
+        createdAt: new Date(now + 1000).toISOString(), goal: 'Replaced with wrong sender',
+      });
+      return [{ number: 301, headRefOid: sha, state: 'OPEN' }];
+    },
+  })).report;
+
+  assert.equal(sent.length, 1);
+  assert.ok(row.mail.includes('task-stale-ack'), 'handoff whose ACK was replaced with invalid sender during listPrs must be delivered, not confirmed');
+  const mem = JSON.parse(readFileSync(join(dir, 'wake/ag-stale-ack.json'), 'utf8'));
+  assert.equal(mem.items[ackTask]?.state, 'queued', 'replaced wrong-sender ACK must NOT persist confirmed');
+});
+
+test('regression: architect mode without pool does not resend older same-SHA duplicate when later duplicate is already queued', async (t) => {
+  const { dir, put } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const sha = 'd'.repeat(40);
+  const baseRoute = { name: 'ag-arch-nopool-dup', via: 'antigravity', conversation: 'conv-arch-nopool-dup', agents: ['antigravity'], directOnly: true };
+  put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [baseRoute], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+  put('handoffs/arch-dup-later.json', {
+    id: 'arch-dup-later', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: sha,
+    createdAt: new Date(now - 30_000).toISOString(), goal: 'Later same-SHA review',
+  });
+
+  // Pass 1 (receipt mode): queues arch-dup-later.
+  const [r1] = (await wake.pass(dir, {}, {
+    send: async () => ({ queued: true }),
+    listPrs: async () => [],
+  })).report;
+  assert.equal(r1.action, 'queued');
+  assert.deepEqual(r1.mail, ['arch-dup-later']);
+
+  // Older duplicate for the exact same SHA syncs in, and route toggles to architect: true (without reviewPool).
+  put('handoffs/arch-dup-older.json', {
+    id: 'arch-dup-older', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: sha,
+    createdAt: new Date(now - 90_000).toISOString(), goal: 'Older synced duplicate for same SHA',
+  });
+  put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [{ ...baseRoute, architect: true }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+
+  const sent2 = [];
+  const [r2] = (await wake.pass(dir, {}, {
+    send: async (_, text) => { sent2.push(text); return { queued: true }; },
+    listPrs: async () => [{ number: 105, headRefOid: 'e'.repeat(40), title: 'Needs global test', isDraft: false }],
+  })).report;
+
+  assert.equal(r2.action, 'send');
+  assert.deepEqual(r2.prs, [105]);
+  assert.deepEqual(r2.mail, [], 'architect mode without pool must use retained session receipts when grouping same-SHA duplicates');
+  assert.equal(sent2.length, 1);
+  assert.equal(sent2[0].includes('arch-dup-older'), false);
+  assert.equal(sent2[0].includes('arch-dup-later'), false);
 });

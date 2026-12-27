@@ -524,6 +524,19 @@ function savedSuperseded(dir, target) {
   catch { /* Handled by scheduleReviews. */ }
 }
 
+function resolveLiveAck(dir, id, acks, handoffPaths) {
+  const directPath = join(dir, 'handoffs', id + '.json');
+  const directReply = json(directPath, null);
+  if (directReply?.mode === 'ack' && directReply.id === id) return directReply;
+  const snapReply = acks.get(id);
+  if (!snapReply) return null;
+  const snap = handoffPaths?.get(snapReply);
+  if (!snap) return snapReply;
+  if (snap.path === directPath) return null;
+  const current = json(snap.path, null);
+  return (current?.mode === 'ack' && current.id === id) ? current : null;
+}
+
 function splitForDelivery(dir, board, target, now, options, openPrHeads, repo) {
   const sessionId = receiptSessionId(target);
   const persistedSuperseded = target.reviewPool ? savedSuperseded(dir, target) : undefined;
@@ -540,21 +553,27 @@ function splitForDelivery(dir, board, target, now, options, openPrHeads, repo) {
       const created = Date.parse(h.createdAt);
       return (!target.reviewPool || created <= Date.parse(target.reviewPool.since)) && created <= active.get(h.toAgent);
     };
-    return splitReviews(freshBoard, target, now, options, { consumed, openPrHeads, persistedSuperseded, repo });
+    const retainedTarget = target.architect ? receiptIdentityTarget(target) : null;
+    const retainedItems = retainedTarget ? (readWakeMemory(join(dir, 'wake', target.name + '.json'), {}).items ?? {}) : null;
+    const retainedAckFor = retainedTarget ? (h) => receiptAckId(retainedTarget, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent) : null;
+    return splitReviews(freshBoard, target, now, options, {
+      consumed,
+      openPrHeads,
+      persistedSuperseded,
+      repo,
+      trackedItems: retainedItems,
+      ackFor: retainedAckFor,
+    });
   }
   const items = readWakeMemory(join(dir, 'wake', target.name + '.json'), {}).items ?? {};
   const acks = new Map(freshBoard.handoffs.filter(h => h.mode === 'ack').map(h => [h.id, h]));
   const confirmedDispatch = h => {
     const id = receiptAckId(target, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent);
-    // Always check disk for `<ack>.json` so a previously invalid ack corrected during listPrs/earlier routes takes effect.
-    const diskReply = json(join(dir, 'handoffs', id + '.json'), null);
-    const snapReply = acks.get(id);
-    const reply = (diskReply?.mode === 'ack' && diskReply.id === id)
-      ? diskReply
-      : (snapReply && !isHandoffSnapshotStale(snapReply, freshBoard.handoffPaths) ? snapReply : null);
     const sentAt = items[id]?.at ?? Date.parse(h.createdAt);
-    if (items[id]?.state === 'confirmed' || (reply?.fromAgent === h.toAgent && reply.toAgent === h.fromAgent
-        && Date.parse(reply.createdAt) >= sentAt)) return sentAt;
+    if (items[id]?.state === 'confirmed') return sentAt;
+    const reply = resolveLiveAck(dir, id, acks, freshBoard.handoffPaths);
+    if (reply?.fromAgent === h.toAgent && reply.toAgent === h.fromAgent
+        && Date.parse(reply.createdAt) >= sentAt) return sentAt;
   };
   return splitReviews(freshBoard, target, now, options, {
     confirmedDispatch,
@@ -652,7 +671,7 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
     }
   }
   function confirm(id, item) {
-    const reply = acks.get(id);
+    const reply = resolveLiveAck(dir, id, acks, board.handoffPaths);
     if (!reply || reply.fromAgent !== item.to || reply.toAgent !== item.from) return false;
     const at = Date.parse(reply.createdAt);
     if (!Number.isFinite(at) || at < (item.at ?? item.created)) return false;
@@ -712,7 +731,7 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
     if (seenDueAcks.has(ack)) continue;
     const entry = items[ack];
     // The local worker state can disappear while the board still has the receipt.
-    if (!entry && acks.has(ack) && confirm(ack, {
+    if (!entry && confirm(ack, {
       id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt), session: sessionId,
     })) continue;
     if (!entry || (entry.state === 'failed' && now - entry.at >= options.retryMin * 60000)) {
@@ -771,8 +790,8 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
     let remainingQuota = Math.max(0, options.maxPerDay - memory.sent);
     let dryOffset = 0;
     const isSkippedDry = (m) => {
-      const reply = json(join(dir, 'handoffs', m.ack + '.json'), null);
-      if (reply?.mode === 'ack' && reply.id === m.ack && reply.fromAgent === m.to && reply.toAgent === m.from) {
+      const reply = resolveLiveAck(dir, m.ack, acks, board.handoffPaths);
+      if (reply && reply.fromAgent === m.to && reply.toAgent === m.from) {
         const at = Date.parse(reply.createdAt);
         const minAt = items[m.ack]?.at ?? Date.parse(m.createdAt);
         if (Number.isFinite(at) && at >= minAt) return true;
@@ -805,13 +824,9 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
     return files(join(dir, 'locks')).some(l => target.agents.includes(l.agent)) || at - lastActivity < options.quietSec * 1000;
   };
   const isStillPending = (m) => {
-    const reply = json(join(dir, 'handoffs', m.ack + '.json'), null);
-    if (reply?.mode === 'ack' && reply.id === m.ack) {
-      acks.set(m.ack, reply);
-      if (confirm(m.ack, items[m.ack] ?? {
-        id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt), session: sessionId,
-      })) return false;
-    }
+    if (confirm(m.ack, items[m.ack] ?? {
+      id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt), session: sessionId,
+    })) return false;
     if (m.kind === 'handoff') {
       if (isReviewedNow(m)) {
         if (items[m.ack]) {
@@ -830,88 +845,118 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
   let lastAction = 'none';
   let attempted = false;
   let offset = 0;
+  let interruptedAction = null;
+  let interruptedFailedMail = null;
+  const logInterrupted = (err) => {
+    if (!deliveredMail.length && !interruptedFailedMail?.length) return;
+    try {
+      const allMail = interruptedFailedMail?.length ? [...deliveredMail, ...interruptedFailedMail] : deliveredMail;
+      const entry = {
+        ts: new Date(now).toISOString(),
+        target: target.name,
+        action: interruptedAction ?? lastAction,
+        mail: allMail,
+        ...(deliveredMail.length && interruptedFailedMail?.length ? { deliveredMail, failedMail: interruptedFailedMail } : {}),
+        prs: [],
+        interrupted: true,
+        error: err?.code ?? err?.message ?? 'interrupted',
+      };
+      appendFileSync(join(dir, 'wake', 'log.jsonl'), JSON.stringify(entry) + '\n');
+    } catch { /* Best-effort audit log when disk is failing. */ }
+  };
   try {
-    while (offset < due.length) {
-      const batchNow = attempted ? Math.max(now, Date.now()) : now;
-      const batchDay = new Date(batchNow).toISOString().slice(0, 10);
-      if (attempted) {
-        const effectiveSent = memory.day === batchDay ? memory.sent : 0;
-        if (effectiveSent >= options.maxPerDay) break;
-        if (refreshBetweenBatches(batchNow)) break;
-        if (!canDeliver(target)) break;
-        if (memory.day !== batchDay) Object.assign(memory, { day: batchDay, sent: 0 });
-      }
-      const { batch, notice, oversized, nextOffset } = selectReceiptBatch(target, dir, cli, due, MAX_RECEIPT_NOTICE_CHARS, offset, shouldSkip);
-      offset = nextOffset;
-      if (oversized.length) {
-        const oversizedEntries = {};
-        for (const m of oversized) {
-          oversizedEntries[m.ack] = { id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt),
-            at: batchNow, tries: options.maxTries, state: 'stuck', reason: 'oversized', session: sessionId };
+    try {
+      while (offset < due.length) {
+        const batchNow = attempted ? Math.max(now, Date.now()) : now;
+        const batchDay = new Date(batchNow).toISOString().slice(0, 10);
+        if (attempted) {
+          const effectiveSent = memory.day === batchDay ? memory.sent : 0;
+          if (effectiveSent >= options.maxPerDay) break;
+          if (refreshBetweenBatches(batchNow)) break;
+          if (!canDeliver(target)) break;
+          if (memory.day !== batchDay) Object.assign(memory, { day: batchDay, sent: 0 });
         }
-        appendWakeJournal(path, { gen: walGen, day: memory.day, sent: memory.sent, items: oversizedEntries });
-        Object.assign(items, oversizedEntries);
+        const { batch, notice, oversized, nextOffset } = selectReceiptBatch(target, dir, cli, due, MAX_RECEIPT_NOTICE_CHARS, offset, shouldSkip);
+        offset = nextOffset;
+        if (oversized.length) {
+          const oversizedEntries = {};
+          for (const m of oversized) {
+            oversizedEntries[m.ack] = { id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt),
+              at: batchNow, tries: options.maxTries, state: 'stuck', reason: 'oversized', session: sessionId };
+          }
+          appendWakeJournal(path, { gen: walGen, day: memory.day, sent: memory.sent, items: oversizedEntries });
+          Object.assign(items, oversizedEntries);
+          dirty = true;
+        }
+        if (!batch.length) {
+          if (attempted) break;
+          if (!oversized.length) return idle;
+          return { action: 'stuck', mail: oversized.map(m => m.id), prs: [] };
+        }
+        const batchIds = batch.map(m => m.id);
+        if (!attempted) {
+          if (busy) return { mail: batchIds, prs: [], action: 'busy' };
+          if (memory.sent >= options.maxPerDay) return { mail: batchIds, prs: [], action: 'limit' };
+          if (!canDeliver(target)) return { mail: batchIds, prs: [], action: 'unreachable', why: unreachableReason(target) };
+        }
+        const sendingEntries = {};
+        for (const m of batch) {
+          sendingEntries[m.ack] = { id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt),
+            at: batchNow, tries: (items[m.ack]?.tries ?? 0) + 1, state: 'sending', session: sessionId };
+        }
+        const nextSent = memory.sent + 1;
+        // Append O(batch) sending intent before mutating in-memory ledger or spawning, so a failed WAL append
+        // cannot poison the finally snapshot with an unsent `sending` batch or consumed quota.
+        appendWakeJournal(path, { gen: walGen, day: memory.day, sent: nextSent, items: sendingEntries });
+        Object.assign(items, sendingEntries);
+        memory.sent = nextSent;
         dirty = true;
-      }
-      if (!batch.length) {
-        if (attempted) break;
-        if (!oversized.length) return idle;
-        return { action: 'stuck', mail: oversized.map(m => m.id), prs: [] };
-      }
-      const batchIds = batch.map(m => m.id);
-      if (!attempted) {
-        if (busy) return { mail: batchIds, prs: [], action: 'busy' };
-        if (memory.sent >= options.maxPerDay) return { mail: batchIds, prs: [], action: 'limit' };
-        if (!canDeliver(target)) return { mail: batchIds, prs: [], action: 'unreachable', why: unreachableReason(target) };
-      }
-      const sendingEntries = {};
-      for (const m of batch) {
-        sendingEntries[m.ack] = { id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt),
-          at: batchNow, tries: (items[m.ack]?.tries ?? 0) + 1, state: 'sending', session: sessionId };
-      }
-      const nextSent = memory.sent + 1;
-      // Append O(batch) sending intent before mutating in-memory ledger or spawning, so a failed WAL append
-      // cannot poison the finally snapshot with an unsent `sending` batch or consumed quota.
-      appendWakeJournal(path, { gen: walGen, day: memory.day, sent: nextSent, items: sendingEntries });
-      Object.assign(items, sendingEntries);
-      memory.sent = nextSent;
-      dirty = true;
-      attempted = true;
-      let action, outcome;
-      try {
-        outcome = await send(target, notice, config);
-        action = outcome?.resume === 'failed' ? 'resume_failed' : outcome?.resume === 'resumed' ? 'resumed' : 'queued';
-      } catch (e) {
-        // An unsuccessful exit can follow a successful enqueue. Retry only known launch failures.
-        action = ['ENOENT', 'EACCES', 'EPERM', 'EAGAIN', 'E2BIG', 'ENOEXEC'].includes(e.code) ? 'failed' : 'unknown';
-      }
-      const settledEntries = {};
-      for (const m of batch) {
-        const item = items[m.ack];
-        if (outcome?.queued) Object.assign(item, { queued: true, ...(outcome.resume !== undefined ? { resume: outcome.resume } : {}) });
-        if (action === 'failed') {
-          item.reason = 'launch-failed';
-          item.state = item.tries >= options.maxTries ? 'stuck' : 'failed';
+        attempted = true;
+        let action, outcome;
+        try {
+          outcome = await send(target, notice, config);
+          action = outcome?.resume === 'failed' ? 'resume_failed' : outcome?.resume === 'resumed' ? 'resumed' : 'queued';
+        } catch (e) {
+          // An unsuccessful exit can follow a successful enqueue. Retry only known launch failures.
+          action = ['ENOENT', 'EACCES', 'EPERM', 'EAGAIN', 'E2BIG', 'ENOEXEC'].includes(e.code) ? 'failed' : 'unknown';
+        }
+        const settledEntries = {};
+        for (const m of batch) {
+          const item = items[m.ack];
+          if (outcome?.queued) Object.assign(item, { queued: true, ...(outcome.resume !== undefined ? { resume: outcome.resume } : {}) });
+          if (action === 'failed') {
+            item.reason = 'launch-failed';
+            item.state = item.tries >= options.maxTries ? 'stuck' : 'failed';
+          } else {
+            delete item.reason;
+            item.state = action;
+          }
+          settledEntries[m.ack] = item;
+        }
+        if (batch.every(m => items[m.ack].state === 'stuck')) action = 'stuck';
+        const batchFailed = ['failed', 'unknown', 'stuck'].includes(action);
+        if (batchFailed) {
+          interruptedAction = action;
+          interruptedFailedMail = batchIds;
         } else {
-          delete item.reason;
-          item.state = action;
+          deliveredMail.push(...batchIds);
+          if (lastAction !== 'resume_failed') lastAction = action;
         }
-        settledEntries[m.ack] = item;
-      }
-      appendWakeJournal(path, { gen: walGen, items: settledEntries });
-      if (batch.every(m => items[m.ack].state === 'stuck')) action = 'stuck';
-      if (['failed', 'unknown', 'stuck'].includes(action)) {
-        if (deliveredMail.length) {
-          return { mail: [...deliveredMail, ...batchIds], deliveredMail, failedMail: batchIds, prs: [], action, attempted: true };
+        appendWakeJournal(path, { gen: walGen, items: settledEntries });
+        if (batchFailed) {
+          if (deliveredMail.length) {
+            return { mail: [...deliveredMail, ...batchIds], deliveredMail, failedMail: batchIds, prs: [], action, attempted: true };
+          }
+          return { mail: batchIds, prs: [], action, attempted: true };
         }
-        return { mail: batchIds, prs: [], action, attempted: true };
       }
-      deliveredMail.push(...batchIds);
-      if (lastAction !== 'resume_failed') lastAction = action;
+      return { mail: deliveredMail, prs: [], action: lastAction, attempted };
+    } finally {
+      if (dirty) commitWakeMemory(path, memory);
     }
-    return { mail: deliveredMail, prs: [], action: lastAction, attempted };
-  } finally {
-    if (dirty) commitWakeMemory(path, memory);
+  } catch (err) {
+    logInterrupted(err);
+    throw err;
   }
 }
 
