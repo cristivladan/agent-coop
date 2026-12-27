@@ -100,7 +100,7 @@ export function pending(board, agents, now, options = DEFAULTS) {
       failed: h.failed ?? '',
       verify: h.verify ?? '',
       createdAt: h.createdAt,
-      ...(h.limitFallbackAccepted ? { limitFallbackAccepted: true } : {}),
+      ...(Number.isFinite(h.limitFallbackAcceptedAt) ? { limitFallbackAcceptedAt: h.limitFallbackAcceptedAt } : {}),
     }));
   const mail = (board.mail ?? []).filter((m) => (agents.includes(m.to) || (!options.directOnly && m.to === 'all')) && !agents.includes(m.from)
     && !QUIET_MAIL_KINDS.has(m.kind) && Number.isFinite(Number(m.at)) && Number(m.at) > since(m.to))
@@ -231,25 +231,20 @@ function legacyAcceptedAcks(dir, target, sessionId, memory, board, options, cand
       }
     }
   }
-  for (const m of candidates) {
-    if (m.limitFallbackAccepted) accepted.add(ackOf(m));
-  }
   for (const [id, sentAt] of loggedAt) {
     const matches = candidates.filter(m => m.id === id && Date.parse(m.createdAt) <= sentAt);
     if (matches.length === 1) accepted.add(ackOf(matches[0]));
   }
-  if (typeof memory?.work === 'string') {
-    const legacyAt = Number.isFinite(memory.at) && memory.at > 0 ? memory.at : Infinity;
+  if (typeof memory?.work === 'string' && Number.isFinite(memory.at) && memory.at > 0) {
+    const legacyAt = memory.at;
     const eligible = candidates.filter(m => Date.parse(m.createdAt) <= legacyAt);
     const countById = new Map();
     for (const m of eligible) countById.set(m.id, (countById.get(m.id) ?? 0) + 1);
     const matchesWork = (list) => list.length > 0 && hash([list.map(m => m.id), null]) === memory.work;
-    if (Number.isFinite(legacyAt)) {
-      const legacyPending = pending(board, target.agents, legacyAt, { ...options, directOnly: target.directOnly, since: Date.parse(target.since) || 0 })
-        .filter(m => Date.parse(m.createdAt) <= legacyAt);
-      if (matchesWork(legacyPending)) {
-        for (const m of legacyPending) accepted.add(ackOf(m));
-      }
+    const legacyPending = pending(board, target.agents, legacyAt, { ...options, directOnly: target.directOnly, since: Date.parse(target.since) || 0 })
+      .filter(m => Date.parse(m.createdAt) <= legacyAt);
+    if (matchesWork(legacyPending)) {
+      for (const m of legacyPending) accepted.add(ackOf(m));
     }
     for (let i = 0; i < eligible.length; i++) {
       const slice = eligible.slice(i);
@@ -341,9 +336,10 @@ async function receiptPass({ dir, path, target, board, options, now, config, dry
   for (const m of all) {
     const ack = 'wake-ack-' + hash([sessionId, m.kind, m.id, m.createdAt, m.from, m.to]);
     const entry = items[ack];
-    if (!entry && migratedAccepted?.has(ack)) {
+    if (!entry && (Number.isFinite(m.limitFallbackAcceptedAt) || migratedAccepted?.has(ack))) {
+      const acceptedAt = Number.isFinite(m.limitFallbackAcceptedAt) ? m.limitFallbackAcceptedAt : legacyAt;
       items[ack] = { id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt),
-        at: legacyAt, state: 'confirmed', confirmedAt: legacyAt, migrated: true };
+        at: acceptedAt, state: 'confirmed', confirmedAt: acceptedAt, migrated: true };
       dirty = true;
       continue;
     }

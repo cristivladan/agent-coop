@@ -2502,4 +2502,19 @@ test('regression: upgrading legacy Antigravity route flushes pendingLimitAccepte
   assert.deepEqual(second.mail, ['pr46-ag-retry']);
   assert.equal(sent.length, 1);
   assert.match(sent[0], /wake-ack-[a-f0-9]+/);
+
+  // Durable ledger recovery: if target memory disappears after migration (without a board ack),
+  // review #1's limitFallbackAccepted in wake/reviews/ag-upgrade.json still prevents replay to primary or pool.
+  rmSync(join(dir, 'wake/ag-upgrade.json'));
+  const [afterDelete] = await step({
+    send,
+    session: async (_, __, prompt) => {
+      const m = prompt.match(/\b[a-f0-9]{40}\b/);
+      if (m) launchedShas.push(m[0]);
+      throw new Error('must not re-launch');
+    },
+  }, { cwd });
+  assert.equal(launchedShas.includes(shaLimit), false, 'durable limitFallbackAccepted must still prevent pool re-launch after target memory deletion');
+  assert.equal(afterDelete.reviews.find(r => r.sha === shaLimit)?.state, 'primary');
+  assert.equal(afterDelete.mail.includes('pr44-ag-limit'), false, 'durable limitFallbackAccepted must prevent primary replay when target memory is lost');
 });

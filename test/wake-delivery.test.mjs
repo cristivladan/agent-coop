@@ -518,3 +518,32 @@ test('legacy migration keys acceptance by full identity so a delivered handoff n
   assert.equal(Object.values(migrated.items).filter(i => i.state === 'confirmed' && i.migrated).length, 1);
   assert.equal(Object.values(migrated.items).filter(i => i.state === 'queued').length, 1);
 });
+
+test('work-only legacy memory without valid delivery timestamp never suppresses a reused handoff ID', async (t) => {
+  const { dir, configure, handoff, put, sent, step } = fixture(t);
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  configure([{
+    name: 'ag-work-only',
+    via: 'antigravity',
+    conversation: 'conv-work-only-1',
+    agents: ['antigravity'],
+    directOnly: true,
+  }]);
+  mkdirSync(join(dir, 'wake'), { recursive: true });
+  // Work-only legacy memory (no valid `at` timestamp) cannot prove a newer replacement with the same ID was delivered.
+  const staleWork = createHash('sha256').update(JSON.stringify([['reused-id'], null])).digest('hex').slice(0, 16);
+  put('wake/ag-work-only.json', { work: staleWork, tries: 1, day: new Date().toISOString().slice(0, 10), sent: 1 });
+  handoff('reused-id', { fromAgent: 'codex', toAgent: 'antigravity', goal: 'unread replacement with reused id' });
+
+  const sendAg = async (_, text) => { sent.push(text); return { queued: true }; };
+  const row = await step(sendAg);
+  assert.equal(row.action, 'queued');
+  assert.deepEqual(row.mail, ['reused-id']);
+  assert.equal(sent.length, 1);
+});
