@@ -81,10 +81,10 @@ export function createBatch(tools, { cwd, stateDir, agent, base, refs }) {
       if (result.status !== 1 || result.error) {
         throw new CliError('git merge-tree failed for ' + ref + '. ' + diagnostic(result), 2);
       }
-      withTxnLock(stateDir, paths => {
+      withTxnLock(stateDir, (paths, cfg, fence) => {
         appendJsonLineAtomic(paths.escalationsLog, { id, agent, ts: new Date().toISOString(),
           status: 'NEEDS_HUMAN', kind: 'batch_conflict', base: target, inputs, ref });
-        announce(paths, agent, 'NEEDS_HUMAN batch ' + id + ' blocked on ' + ref);
+        announce(paths, fence, agent, 'NEEDS_HUMAN batch ' + id + ' blocked on ' + ref);
       });
       throw new CliError('NEEDS_HUMAN: cannot combine ' + ref + '. ' + diagnostic(result), 2);
     }
@@ -96,7 +96,7 @@ export function createBatch(tools, { cwd, stateDir, agent, base, refs }) {
     if (old && !matches(old)) {
       appendJsonLineAtomic(paths.escalationsLog, { id, agent, ts: new Date().toISOString(),
         status: 'NEEDS_HUMAN', kind: 'batch_owner_or_refs', owner: old.agent, base: target, inputs });
-      announce(paths, agent, 'NEEDS_HUMAN owner or refs differ for batch ' + id + ' owned by ' + old.agent);
+      announce(paths, fence, agent, 'NEEDS_HUMAN owner or refs differ for batch ' + id + ' owned by ' + old.agent);
       throw new CliError('NEEDS_HUMAN: this set already has an owner and pinned refs. See batch ' + id, 2);
     }
     if (prior && !old) throw new CliError('Batch manifest disappeared during planning.', 2);
@@ -122,7 +122,7 @@ export function createBatch(tools, { cwd, stateDir, agent, base, refs }) {
       }
       throw new CliError('Cannot pin batch. Check refs and retry. ' + diagnostic(transaction) + cleanup, 2);
     }
-    if (!exists) announce(paths, agent, 'Combined batch ' + id + ' HEAD ' + candidate.head + ' from ' + inputs.map(p => p.ref).join(', '));
+    if (!exists) announce(paths, fence, agent, 'Combined batch ' + id + ' HEAD ' + candidate.head + ' from ' + inputs.map(p => p.ref).join(', '));
     return candidate;
   });
 }
@@ -153,7 +153,7 @@ export async function runBatch(tools, { cwd, stateDir, agent, id, context, comma
       if (!retry) throw new CliError('Prior run failed or was interrupted. Inspect it before --retry.', 2);
     }
     atomicWriteJson(receipt, { id, agent, key, head: batch.head, state, code, at: new Date().toISOString() });
-    announce(paths, agent, 'Batch ' + id + ' ' + state + ' HEAD ' + batch.head + ' run ' + key);
+    announce(paths, fence, agent, 'Batch ' + id + ' ' + state + ' HEAD ' + batch.head + ' run ' + key);
     return true;
   });
   if (!record('running')) {

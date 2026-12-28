@@ -257,6 +257,41 @@ test('a malformed mailbox does not hide active claims or silently discard the er
   assert.equal(status.claims[0].agent, 'a');
   assert.match(status.mailError, /mail.jsonl/);
   assert.equal(status.updates.length, 1);
+  writeFileSync(join(cwd, '.git', 'agent-coop', 'mail.jsonl'), '{"id":"unfinished"}');
+  assert.match(JSON.parse(coop(['status', '--json'])).mailError, /mail.jsonl/);
+});
+
+test('damaged mail falls back to quiet handoffs without changing claims, debates or batch outcomes', t => {
+  const { root, cwd, coop, git, commit } = fixture(t);
+  const mail = join(cwd, '.git', 'agent-coop', 'mail.jsonl');
+  writeFileSync(mail, '{incomplete');
+  const claim = ['claim', '--agent', 'a', '--feature', 'tax', '--branch', 'main', '--files', 'src'];
+  assert.equal(JSON.parse(coop([...claim, '--json'])).claimed, true);
+  assert.equal(JSON.parse(coop(['release', '--agent', 'a', '--json'])).released, true);
+  const topic = ['--topic', 'format', '--agent', 'a'];
+  coop(['debate', 'open', ...topic, '--summary', 'file format', '--proposal', 'json']);
+  coop(['debate', 'reply', ...topic, '--agent', 'b', '--stance', 'counter', '--proposal', 'csv']);
+  assert.equal(JSON.parse(coop(['status', '--json'])).debates[0].status, 'NEEDS_HUMAN');
+  coop(['debate', 'resolve', ...topic, '--human-approved', 'Use csv']);
+  git('switch', '-c', 'left');
+  commit('x', 'one');
+  git('switch', '-c', 'right', 'main');
+  commit('y', 'two');
+  const batch = JSON.parse(coop(['batch', '--agent', 'a', '--base', 'refs/heads/main',
+    '--refs', 'refs/heads/left,refs/heads/right', '--json']));
+  const dir = join(root, 'merged');
+  git('worktree', 'add', '--detach', dir, batch.head);
+  const count = join(root, 'count');
+  const run = ['run', '--agent', 'a', '--batch', batch.id, '--context', 'test', '--',
+    process.execPath, '-e', "require('node:fs').appendFileSync(process.argv[1], 'x')", count];
+  coop(run, 0, dir);
+  coop(run, 0, dir);
+  assert.equal(readFileSync(count, 'utf8'), 'x');
+  assert.equal(readFileSync(mail, 'utf8'), '{incomplete');
+  const handoffs = JSON.parse(coop(['handoff', 'list', '--json'])).handoffs;
+  assert.equal(handoffs.length, 7);
+  assert.ok(handoffs.every(h => h.mode === 'status' && h.toAgent === 'all'));
+  assert.ok(handoffs.some(h => h.goal.includes('passed')));
 });
 
 test('Git operational failures preserve diagnostics and never fabricate a conflict', t => {

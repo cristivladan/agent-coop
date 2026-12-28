@@ -1317,9 +1317,9 @@ function cmdStatus(flags) {
   let mail = [];
   if (cfg.team) {
     const file = path.join(paths.root, "mail.jsonl");
-    try { mail = readJsonLinesStrict(file); }
+    try { mail = readWorkMail(file); }
     catch (error) {
-      mailError = error.message;
+      mailError = "Check mail.jsonl and read fallback updates with coop handoff list.";
       mail = readJsonLines(file);
     }
   }
@@ -1432,13 +1432,41 @@ function cmdStatus(flags) {
 
 // Same mailbox format and transaction as mailbox.mjs. Status is visible to
 // everyone, including future sessions, without waking an idle model.
-function announce(paths, from, text) {
+function readWorkMail(file) {
+  let raw;
+  try { raw = retryFs(() => fs.readFileSync(file, "utf8")); }
+  catch (error) { if (error.code === "ENOENT") return []; throw error; }
+  // Match mailbox.mjs history() including its record boundary and cursor.
+  if (raw && !raw.endsWith("\n")) throw new CliError("Incomplete mailbox record.", 4);
+  const rows = raw.split("\n").filter(Boolean).map(line => JSON.parse(line));
+  if (rows.some(row => !row || typeof row !== "object" || Array.isArray(row))) {
+    throw new CliError("Invalid mailbox record.", 4);
+  }
+  return rows;
+}
+
+function announce(paths, fence, from, text) {
   const file = path.join(paths.root, "mail.jsonl");
-  const seq = readJsonLinesStrict(file).length + 1;
-  appendJsonLineAtomic(file, {
-    id: "work-" + crypto.randomUUID(), topic: "shared-work", from, to: "all",
-    kind: "status", text: text.replace(/[\x00-\x1f]/g, " ").slice(0, 640), seq, at: Date.now(),
-  });
+  const id = "work-" + crypto.randomUUID();
+  const goal = text.replace(/[\x00-\x1f]/g, " ").slice(0, 640);
+  try {
+    const seq = readWorkMail(file).length + 1;
+    appendJsonLineAtomic(file, {
+      id, topic: "shared-work", from, to: "all", kind: "status", text: goal, seq, at: Date.now(),
+    }, fence);
+  } catch (error) {
+    // The operation has committed. Preserve its result, never repair or
+    // truncate a peer's journal and never write with a superseded lease.
+    try {
+      const capsule = { schemaVersion: 1, id, fromAgent: from, toAgent: "all",
+        mode: "status", commitSha: null, goal, files: [], failedHypotheses: [],
+        verifyCmd: "", notes: "Mailbox fallback", createdAt: nowIso() };
+      atomicWriteFile(path.join(paths.handoffsDir, id + ".json"), JSON.stringify(capsule) + "\n", fence);
+      process.stderr.write(`[agent-coop] WARNING: mail.jsonl unavailable. Read status handoff ${id}.\n`);
+    } catch (fallbackError) {
+      process.stderr.write(`[agent-coop] WARNING: status ${id} was not delivered. Check mailbox and transaction lease.\n`);
+    }
+  }
 }
 
 function cmdClaim(flags) {
@@ -1489,7 +1517,7 @@ function cmdClaim(flags) {
     : null;
   const isArchitectRole = Boolean(role && role.trim().toLowerCase() === "architect");
 
-  const outcome = withTxnLock(stateDir, (paths, cfg) => {
+  const outcome = withTxnLock(stateDir, (paths, cfg, assertLeaseHeld) => {
     const nowMs = Date.now();
     const caseInsensitive = cfg.caseInsensitivePaths !== false;
     const { active, expired } = readActiveClaims(paths, nowMs);
@@ -1508,7 +1536,7 @@ function cmdClaim(flags) {
           kind: "session_collision", agent, branch, feature, nodeId,
           activeBranch: owner.branch, activeFeature: owner.feature, activeNode: owner.nodeId,
         });
-        announce(paths, agent, `NEEDS_HUMAN session ID collision for ${feature} on ${branch}. Active work: ${owner.feature} on ${owner.branch}.`);
+        announce(paths, assertLeaseHeld, agent, `NEEDS_HUMAN session ID collision for ${feature} on ${branch}. Active work: ${owner.feature} on ${owner.branch}.`);
         logEvent(paths, "human_escalation", { id: escalationId, kind: "session_collision", agent, code, nodeId });
         return { claimed: false, needsHuman: true, code, escalationId, agent, nodeId, feature, branch };
       }
@@ -1610,7 +1638,7 @@ function cmdClaim(flags) {
       };
       appendJsonLineAtomic(paths.escalationsLog, escalation);
       logEvent(paths, "claim_blocked", { agent, normalizedPaths, feature, overlaps, featureOverlaps });
-      if (cfg.team) announce(paths, agent, `NEEDS_HUMAN ${reason} for ${feature} on ${branch}. See ${escalation.id}.`);
+      if (cfg.team) announce(paths, assertLeaseHeld, agent, `NEEDS_HUMAN ${reason} for ${feature} on ${branch}. See ${escalation.id}.`);
       logEvent(paths, "human_escalation", { id: escalation.id, kind: reason, agent, nodeId, feature, overlapCount: overlaps.length, featureOverlapCount: featureOverlaps.length });
       return { claimed: false, needsHuman: true, code: "OVERLAP_NEEDS_HUMAN", escalationReason: reason, escalationId: escalation.id, agent, nodeId, overlaps, featureOverlaps, architectContenders };
     }
@@ -1632,7 +1660,7 @@ function cmdClaim(flags) {
     };
     const claimFile = path.join(paths.claimsDir, `${agent}.json`);
     atomicWriteJson(claimFile, record);
-    if (publishClaim) announce(paths, agent, `Claimed ${feature} on ${branch} ${pr || ""} [${record.paths.join(", ")}]`);
+    if (publishClaim) announce(paths, assertLeaseHeld, agent, `Claimed ${feature} on ${branch} ${pr || ""} [${record.paths.join(", ")}]`);
     logEvent(paths, "claim_acquired", {
       agent,
       nodeId,
@@ -1703,7 +1731,7 @@ function cmdRelease(flags) {
     ...getListFlag(flags, "file"),
   ].map(normalizeClaimPath);
 
-  const outcome = withTxnLock(stateDir, (paths, cfg) => {
+  const outcome = withTxnLock(stateDir, (paths, cfg, assertLeaseHeld) => {
     const claimFile = path.join(paths.claimsDir, `${agent}.json`);
     const existing = readJsonSafe(claimFile);
     if (!existing) {
@@ -1712,7 +1740,7 @@ function cmdRelease(flags) {
     if (removePaths.length === 0) {
       retryFs(() => fs.unlinkSync(claimFile));
       logEvent(paths, "claim_released", { agent, all: true });
-      if (cfg.team) announce(paths, agent, `Released ${existing.feature || agent} on ${existing.branch || "-"}`);
+      if (cfg.team) announce(paths, assertLeaseHeld, agent, `Released ${existing.feature || agent} on ${existing.branch || "-"}`);
       return { released: true, agent, remainingPaths: [] };
     }
     const ci = cfg.caseInsensitivePaths !== false;
@@ -1727,7 +1755,7 @@ function cmdRelease(flags) {
       existing.updatedAt = nowIso();
       atomicWriteJson(claimFile, existing);
     }
-    if (cfg.team) announce(paths, agent, `Released paths for ${existing.feature || agent}. Remaining [${remaining.join(", ")}]`);
+    if (cfg.team) announce(paths, assertLeaseHeld, agent, `Released paths for ${existing.feature || agent}. Remaining [${remaining.join(", ")}]`);
     logEvent(paths, "claim_released", {
       agent,
       removed: removePaths,
@@ -2905,7 +2933,7 @@ function cmdDebate(subcmd, flags) {
       const updatedTopics = replayDebates([...events, ev]);
       syncDecisionsFile(paths, updatedTopics, null, assertLeaseHeld);
       logEvent(paths, "debate_replied", { topicId, agent, stance });
-      if (ev.needsHuman) announce(paths, agent, `NEEDS_HUMAN disagreement on ${topicId}. Pause and ask the human.`);
+      if (ev.needsHuman) announce(paths, assertLeaseHeld, agent, `NEEDS_HUMAN disagreement on ${topicId}. Pause and ask the human.`);
       return updatedTopics.get(topicId);
     });
 
@@ -2965,7 +2993,7 @@ function cmdDebate(subcmd, flags) {
         mode: ev.mode,
         winnerAgent: ev.winnerAgent,
       });
-      if (manual) announce(paths, agent, `Human decision recorded for ${topicId}. See decisions.md.`);
+      if (manual) announce(paths, assertLeaseHeld, agent, `Human decision recorded for ${topicId}. See decisions.md.`);
       return updatedTopics.get(topicId);
     });
 

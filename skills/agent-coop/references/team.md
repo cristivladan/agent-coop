@@ -68,6 +68,8 @@ For multiple machines use an already authorized private PR or CI service as the 
 
 ## Shared draft and single test
 
+If the mailbox is damaged, check `coop status --json` for `mailError` and read `coop handoff list` for quiet fallback updates. A delivery warning does not undo a claim or a completed test. Verify the operation before retrying. Preserve the journal for recovery.
+
 Enable `coop init --team` in the project. Each job starts with `coop status` and a mailbox read from the last cursor. Use a unique session ID and an agreed topic even across disjoint paths. Renew the same claim before expiry. Additional paths extend the reservation. Use `release --files` to shrink it.
 
 ```sh
