@@ -14000,3 +14000,99 @@ test('regression: git revision ranges with refs/pull/N, patch-diff URLs, repo-re
     }
   }
 });
+
+test('regression: Markdown emphasis PR URLs, relative ../pull/N links, comma-adjacent /pull/N, remote-tracking origin/pull/N/head, and foreign patch-diff/root-relative repo validation work across both adapters', async (t) => {
+  const { extractPrNumber } = await import('../skills/agent-coop/scripts/wake-reviews.mjs');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  // 1) Emphasis URLs, relative ../pull/19, comma-adjacent /pull/19, and remote-tracking origin/pull/19/head MUST conflict with PR18.
+  for (const goal of [
+    'Review PR18 and **https://github.com/owner/repo/pull/19**',
+    'Review PR18 and *https://github.com/owner/repo/pull/19*.',
+    'Review PR18 and ***https://github.com/owner/repo/pull/19***',
+    'Review PR18 and ~~https://github.com/owner/repo/pull/19~~',
+    'Review PR18 and **https://github.com/owner/repo/pull/19.patch**',
+    '|https://github.com/owner/repo/pull/18|/pull/19|',
+    'Review PR18 and [second](../pull/19)',
+    'Review PR18 and [second](../../pull/19/files)',
+    'Review PR18 and [second](./pull/19)',
+    'Review PR18 and https://github.com/owner/repo/pull/18,/pull/19',
+    'Review PR18 and https://github.com/owner/repo/pull/18,../pull/19',
+    'Review PR18 and https://github.com/owner/repo/pull/18,/owner/repo/pull/19',
+    'Review PR18 and origin/pull/19/head',
+    'Review PR18 and upstream/pull/19/merge',
+    'Review PR18 and refs/remotes/origin/pull/19/head',
+    'Review PR18 and origin/main...origin/pull/19/head',
+    'Review https://github.com/owner/repo/pull/18 and https://patch-diff.githubusercontent.com/raw/other/repo/pull/18.patch',
+    'Review https://github.com/owner/repo/pull/18 and [other](/other/repo/pull/18)',
+  ]) {
+    assert.equal(extractPrNumber({ id: 'pr18-emph', goal }), null, `expected conflict for: ${goal}`);
+  }
+
+  // 2) Glob paths like /pull/2/files/* or /pull/2/files/** and ../pull/2/test.js MUST NOT invent PR 2.
+  assert.equal(extractPrNumber({ id: 'pr18-glob', goal: 'Review PR18', verifyCmd: 'node --test /pull/2/files/* /pull/2/files/** /pull/2/files/*.test.js ../pull/2/test.js src/pull/2/head/test.js' }), 18);
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-emph-rel', via: 'antigravity', conversation: 'conv-emph-rel', agents: ['antigravity'], directOnly: true }, reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-emph-rel', via: 'codex', thread: 'thread-emph-rel', agents: ['codex'], directOnly: true }, reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    // 1) All 5 conflict cases (including foreign patch-diff and root-relative links for PR18) MUST stay preserved when local owner/repo PR18 merges.
+    for (const [idx, goal] of [
+      'Review PR18 and **https://github.com/owner/repo/pull/19**',
+      'Review PR18 and [second](../pull/19)',
+      'Review PR18 and https://github.com/owner/repo/pull/18,/pull/19',
+      'Review PR18 and origin/pull/19/head',
+      'Review https://patch-diff.githubusercontent.com/raw/other/repo/pull/18.patch',
+      'Review [other](/other/repo/pull/18)',
+    ].entries()) {
+      const { dir, put } = fixture(t);
+      const now = Date.now();
+      const shaA = 'c'.repeat(40);
+      const poolCfg = { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 };
+      put('wake.json', JSON.stringify({ repo: 'owner/repo', targets: [{ ...a.route, reviewPool: poolCfg }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+      put('wake/reviews/' + a.route.name + '.json', { day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} });
+      const id = `pr18-ef-${idx}`;
+      put(`handoffs/${id}.json`, {
+        id, fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review',
+        commitSha: shaA, createdAt: new Date(now - 10_000).toISOString(),
+        goal,
+      });
+      const [dryRow] = (await wake.pass(dir, { 'dry-run': true }, {
+        listPrs: async () => [{ number: 18, state: 'MERGED', headRefOid: shaA, mergedAt: new Date(now - 5_000).toISOString() }],
+      })).report;
+      assert.deepEqual(dryRow.mail, [id], `${a.label} (${goal}): request must NOT settle when only local owner/repo PR18 merges`);
+    }
+
+    // 2) Same-repo patch-diff & root-relative links for PR18, plus glob paths, MUST settle cleanly when owner/repo PR18 merges.
+    for (const [idx, hSpec] of [
+      { goal: 'Review https://patch-diff.githubusercontent.com/raw/owner/repo/pull/18.patch', verifyCmd: '' },
+      { goal: 'Review [same](/owner/repo/pull/18)', verifyCmd: '' },
+      { goal: 'Review PR18', verifyCmd: 'node --test /pull/2/files/* /pull/2/files/** /pull/2/files/*.test.js' },
+    ].entries()) {
+      const { dir, put } = fixture(t);
+      const now = Date.now();
+      const shaA = 'd'.repeat(40);
+      const poolCfg = { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 };
+      put('wake.json', JSON.stringify({ repo: 'owner/repo', targets: [{ ...a.route, reviewPool: poolCfg }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+      put('wake/reviews/' + a.route.name + '.json', { day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} });
+      put(`handoffs/pr18-ok-${idx}.json`, {
+        id: `pr18-ok-${idx}`, fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review',
+        commitSha: shaA, createdAt: new Date(now - 10_000).toISOString(),
+        goal: hSpec.goal, verifyCmd: hSpec.verifyCmd,
+      });
+      const [dryRow] = (await wake.pass(dir, { 'dry-run': true }, {
+        listPrs: async () => [{ number: 18, state: 'MERGED', headRefOid: shaA, mergedAt: new Date(now - 5_000).toISOString() }],
+      })).report;
+      assert.deepEqual(dryRow.mail, [], `${a.label} (${hSpec.goal} | ${hSpec.verifyCmd}): same-repo PR18 must settle cleanly`);
+    }
+  }
+});

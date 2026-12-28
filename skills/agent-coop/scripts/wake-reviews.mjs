@@ -251,11 +251,18 @@ function reviewable(h) {
 const handoffKey = h => deliveryKey({ id: h.id, from: h.fromAgent, to: h.toAgent, created: Date.parse(h.createdAt) });
 
 const urlEndChar = '[\\s"\'`>\\)\\]},;?#|—–]';
-const urlTerm = `(?=$|${urlEndChar}|[.:!]+(?=$|${urlEndChar}))`;
-const prUrlSuffix = `(?:\\.(?:diff|patch)|\\/(?:(?:files|commits|checks|changes|conflicts)(?:\\/[a-f0-9]{7,40}(?:\\.\\.[a-f0-9]{7,40})?)?\\/?)?)?${urlTerm}`;
-const fullPrUrlRe = new RegExp(`(?:https?:\\/\\/(?:patch-diff\\.githubusercontent\\.com\\/raw|[^/\\s#?]+)|\\bgithub\\.com)\\/[^/\\s#?]+\\/[^/\\s#?]+\\/pull\\/(\\d+)${prUrlSuffix}`, 'gi');
-const standalonePullRe = new RegExp(`(?<![A-Za-z0-9_./-])(?:\\/[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+)?\\/pull\\/(\\d+)${prUrlSuffix}`, 'gi');
-const gitPullRefRe = new RegExp(`(?<![A-Za-z0-9_/-])(?<!(?<!\\.)\\.)refs\\/pull\\/(\\d+)\\/(?:head|merge)(?=$|${urlEndChar}|[~^:]|\\.\\.|[.:!]+(?=$|${urlEndChar}))`, 'gi');
+const slashTerm = `(?=$|${urlEndChar}|[.:!]+(?=$|${urlEndChar}))`;
+const emphTerm = `(?:\\*{1,3}|~~)(?=$|${urlEndChar}|[.:!]+(?=$|${urlEndChar}))`;
+const urlTerm = `(?=$|${urlEndChar}|[.:!]+(?=$|${urlEndChar})|${emphTerm})`;
+const prUrlSuffix = `(?:\\.(?:diff|patch)${urlTerm}|\\/(?:(?:files|commits|checks|changes|conflicts)(?:\\/[a-f0-9]{7,40}(?:\\.\\.[a-f0-9]{7,40})?)?(?:\\/${slashTerm}|${urlTerm})|${slashTerm})|${urlTerm})`;
+const urlBody = '(?:[^\\s"\'`<>()\\[\\]{}|,;]|[,;](?!(?:\\/[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+)?\\/pull\\/|(?:\\.{1,2}\\/)+pull\\/|[A-Za-z0-9_./-]+\\/pull\\/\\d+\\/(?:head|merge)|https?:\\/\\/|github\\.com\\/))+';
+const schemeUrlRe = new RegExp(`\\b[a-z][a-z0-9+.-]*:\\/\\/${urlBody}`, 'gi');
+const bareGhUrlRe = new RegExp(`\\bgithub\\.com\\/${urlBody}`, 'gi');
+const stripUrls = text => text.replace(schemeUrlRe, '\0').replace(bareGhUrlRe, '\0');
+const fullPrUrlRe = new RegExp(`(?:https?:\\/\\/(?:patch-diff\\.githubusercontent\\.com\\/raw|[^/\\s#?]+)|\\bgithub\\.com)\\/([^/\\s#?]+\\/[^/\\s#?]+)\\/pull\\/(\\d+)${prUrlSuffix}`, 'gi');
+const repoRelPullRe = new RegExp(`(?<![A-Za-z0-9_./-])\\/([A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+)\\/pull\\/(\\d+)${prUrlSuffix}`, 'gi');
+const standalonePullRe = new RegExp(`(?<![A-Za-z0-9_./-])(?:(?:\\/[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+)?\\/|(?:\\.{1,2}\\/)+)pull\\/(\\d+)${prUrlSuffix}`, 'gi');
+const gitPullRefRe = new RegExp(`\\/pull\\/(\\d+)\\/(?:head|merge)(?=$|${urlEndChar}|[~^:]|\\.\\.|${emphTerm}|[.:!]+(?=$|${urlEndChar}))`, 'gi');
 const prSegRe = /^(?:prs?[-\s#]?|#)?\d+$/i;
 const priorPrListRe = /(?<![\w/.-])(?:(?:prs?|pull[ \t]+requests?)[- \t#]*|#)\d+(?:[ \t,\/&+;–—-]+(?:(?:and|or)\b[ \t,]*)*(?:(?:prs?|pull[ \t]+requests?)[- \t#]*|#)?\d+)*[ \t]+$/i;
 const priorPrTrailRe = /(?<![\w/.-])(?:(?:prs?|pull[ \t]+requests?)[- \t#]*|#)\d+(?:[ \t,\/&+;–—-]+(?:(?:and|or)\b[ \t,]*)*(?:(?:prs?|pull[ \t]+requests?)[- \t#]*|#)?\d+)*\/$/i;
@@ -264,15 +271,13 @@ const nextPrItemRe = /^[ \t]+(?:(?:prs?|pull[ \t]+requests?)[- \t#]*|#)?\d+\b/i;
 /** Collect PR numbers mentioned in text (`PR #1151`, `PR#1151`, `PR-1151`, `PR #1151 and #1152`, `/pull/1151`). */
 function textPrNumbers(text, { includeBareHash = false } = {}) {
   const found = new Set();
-  // Match full PR URLs (`https://<host>/<owner>/<repo>/pull/<N>` or `github.com/<owner>/<repo>/pull/<N>`),
-  // standalone `/pull/<N>` references, and `refs/pull/<N>/(head|merge)` without matching file paths like `src/pull/2/test.js` or `/pull/2/files/test.js`.
-  for (const [, num] of text.matchAll(fullPrUrlRe)) {
+  // Match full PR URLs (`https://<host>/<owner>/<repo>/pull/<N>`, `patch-diff.githubusercontent.com/raw/...`, `github.com/...`),
+  // standalone/relative `/pull/<N>` links, and git PR refs (`.../pull/<N>/(head|merge)`) without matching file paths.
+  for (const [, , num] of text.matchAll(fullPrUrlRe)) {
     const n = Number(num);
     if (Number.isInteger(n) && n > 0) found.add(n);
   }
-  const withoutUrls = text
-    .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>()[\]{}]+/gi, '\0')
-    .replace(/\bgithub\.com\/[^\s"'`<>()[\]{}]+/gi, '\0');
+  const withoutUrls = stripUrls(text);
   for (const re of [standalonePullRe, gitPullRefRe]) {
     for (const [, num] of withoutUrls.matchAll(re)) {
       const n = Number(num);
@@ -326,8 +331,14 @@ export function extractPrNumber(h) {
 function handoffMentionedRepos(h) {
   const text = requestText(h);
   const repos = new Set();
-  for (const [, urlRepo] of text.matchAll(/github\.com\/([^/\s]+\/[^/\s]+)\/pull\/\d+\b/gi)) {
+  for (const [, urlRepo] of text.matchAll(/github\.com\/([^/\s#?]+\/[^/\s#?]+)\/pull\/\d+\b/gi)) {
     repos.add(urlRepo.toLowerCase());
+  }
+  for (const [, urlRepo] of text.matchAll(fullPrUrlRe)) {
+    repos.add(urlRepo.toLowerCase());
+  }
+  for (const [, relRepo] of stripUrls(text).matchAll(repoRelPullRe)) {
+    repos.add(relRepo.toLowerCase());
   }
   for (const [, shortRepo] of text.matchAll(/(?<![\w/.-])([a-z0-9_.-]+\/[a-z0-9_.-]+)#(\d+)\b/gi)) {
     repos.add(shortRepo.toLowerCase());
@@ -339,10 +350,11 @@ function handoffMentionedRepos(h) {
 function handoffPrInfo(h, groupHasExplicitPr = false, repo = null) {
   const text = requestText(h);
   const sameRepoPrs = [];
+  const mentionedRepos = handoffMentionedRepos(h);
   if (repo) {
     const expectedRepo = repo.toLowerCase();
-    for (const [, urlRepo] of text.matchAll(/github\.com\/([^/\s]+\/[^/\s]+)\/pull\/\d+\b/gi)) {
-      if (urlRepo.toLowerCase() !== expectedRepo) return { kind: 'conflict' };
+    for (const r of mentionedRepos) {
+      if (r !== expectedRepo) return { kind: 'conflict' };
     }
     // Catch repository-qualified shorthand such as `other/repo#12`, and record matching same-repo `#N`
     // numbers so multi-PR requests like `Review PR #12 and example/repo#13` are always treated as conflicts.
@@ -352,7 +364,7 @@ function handoffPrInfo(h, groupHasExplicitPr = false, repo = null) {
       if (Number.isInteger(n) && n > 0) sameRepoPrs.push(n);
     }
   } else {
-    if (handoffMentionedRepos(h).size > 1) return { kind: 'conflict' };
+    if (mentionedRepos.size > 1) return { kind: 'conflict' };
     for (const [, , num] of text.matchAll(/(?<![\w/.-])([a-z0-9_.-]+\/[a-z0-9_.-]+)#(\d+)\b/gi)) {
       const n = Number(num);
       if (Number.isInteger(n) && n > 0) sameRepoPrs.push(n);
