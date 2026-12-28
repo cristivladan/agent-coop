@@ -8498,3 +8498,199 @@ test('regression: EACCES reading reviews.jsonl inside refreshLogs does not abort
     syncBuiltinESMExports();
   }
 });
+
+test('regression: manual wait with healthy reviews.jsonl and unreadable receipt memory still honors heldJobs and invalid review ledger instead of routing through onlyVerdicts', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-hlth-invmem', via: 'antigravity', conversation: 'conv-hlth-invmem', agents: ['antigravity'], directOnly: true }, reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-hlth-invmem', via: 'codex', thread: 'thread-hlth-invmem', agents: ['codex'], directOnly: true }, reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    for (const ledgerMode of ['running', 'unknown', 'reviewed', 'invalid']) {
+      const { dir, put, cli } = fixture(t);
+      const now = Date.now();
+      const sha = 'a'.repeat(40);
+      const jobId = createHash('sha256').update(JSON.stringify([a.fromAgent, a.reviewer, sha]).toLowerCase()).digest('hex');
+      const route = {
+        ...a.route,
+        reviewPool: { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 5 },
+      };
+      put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+      mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+      // Healthy reviews.jsonl, healthy heartbeat, CORRUPT receipt memory!
+      put('reviews.jsonl', '');
+      put('wake/' + a.route.name + '.service.json', { pid: process.pid, intervalSec: 60, at: now });
+      put('wake/' + a.route.name + '.json', '{broken\n');
+      if (ledgerMode === 'invalid') {
+        put('wake/reviews/' + a.route.name + '.json', '{broken\n');
+      } else {
+        put('wake/reviews/' + a.route.name + '.json', {
+          day: new Date(now).toISOString().slice(0, 10),
+          sent: 1,
+          items: { [jobId]: { state: ledgerMode, at: now - 1000 } },
+        });
+      }
+      put('handoffs/held-rev.json', { id: 'held-rev', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: sha, createdAt: new Date(now - 5000).toISOString(), goal: 'Held review' });
+      put('handoffs/ordinary.json', { id: 'ordinary', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'handoff', createdAt: new Date(now - 4000).toISOString(), goal: 'Ordinary handoff' });
+
+      const waitOut = cli(script, 'wait', '--agent', a.reviewer, '--max-min', '0.001');
+      assert.match(waitOut, /ordinary/, `${a.label}/${ledgerMode}: ordinary handoff must still reach manual wait`);
+      assert.doesNotMatch(waitOut, /held-rev/, `${a.label}/${ledgerMode}: healthy reviews.jsonl + corrupt receipt memory must hold ${ledgerMode} review instead of falling through to onlyVerdicts`);
+    }
+  }
+});
+
+test('regression: acknowledged primary A coexisting with active desk A still persists primary supersession when primary B becomes HEAD', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-coexist-sup', via: 'antigravity', conversation: 'conv-coexist', agents: ['antigravity', 'desk'], directOnly: true }, ns: ['antigravity', 'conv-coexist'], reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-coexist-sup', via: 'codex', thread: 'thread-coexist', agents: ['codex', 'desk'], directOnly: true }, ns: 'thread-coexist', reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    for (const damaged of [false, true]) {
+      const { dir, put } = fixture(t);
+      const now = Date.now();
+      const shaA = 'a'.repeat(40);
+      const shaB = 'b'.repeat(40);
+      const route = {
+        ...a.route,
+        reviewPool: { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 },
+      };
+      put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+      writeFileSync(join(dir, 'wake/reviews/' + a.route.name + '.json'), JSON.stringify({ day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} }));
+      const createdPrimary = new Date(now - 20_000).toISOString();
+      put('handoffs/pr18-primary-a.json', { id: 'pr18-primary-a', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaA, prNumber: 18, createdAt: createdPrimary, goal: 'PR 18 A on primary' });
+
+      // Pass 1: deliver pr18-primary-a and ACK it.
+      await wake.pass(dir, {}, {
+        send: async () => ({ queued: true }),
+        listPrs: async () => [{ number: 18, state: 'OPEN', headRefOid: shaA }],
+      });
+      const afterP1 = Date.now();
+      await new Promise(r => setTimeout(r, 20));
+      const ackPrimary = 'wake-ack-' + createHash('sha256')
+        .update(JSON.stringify([a.ns, 'handoff', 'pr18-primary-a', createdPrimary, a.fromAgent, a.reviewer]))
+        .digest('hex').slice(0, 16);
+      put(`handoffs/${ackPrimary}.json`, { id: ackPrimary, fromAgent: a.reviewer, toAgent: a.fromAgent, mode: 'ack', createdAt: new Date(Date.now()).toISOString(), goal: 'ACK primary' });
+
+      // Pass 2: active desk A coexists with acknowledged primary A as primary B becomes HEAD!
+      if (damaged) put('reviews.jsonl', '{broken\n');
+      const createdDesk = new Date(afterP1 + 5).toISOString();
+      const tB = Date.now() + 500;
+      put('handoffs/pr18-desk-a.json', { id: 'pr18-desk-a', fromAgent: a.fromAgent, toAgent: 'desk', mode: 'review', commitSha: shaA, prNumber: 18, createdAt: createdDesk, goal: 'Active desk A' });
+      put('handoffs/pr18-primary-b.json', { id: 'pr18-primary-b', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaB, prNumber: 18, createdAt: new Date(tB).toISOString(), goal: 'PR 18 B on primary' });
+      const [p2] = (await wake.pass(dir, {}, {
+        send: async () => ({ queued: true }),
+        listPrs: async () => [{ number: 18, state: 'OPEN', headRefOid: shaB }],
+      })).report;
+      const afterP2 = Date.now();
+      // Active desk A MUST still deliver (not suppressed by primary B)!
+      assert.equal(p2.mail.includes('pr18-desk-a'), true, `${a.label}/damaged=${damaged}: active desk A must NOT be suppressed by primary B`);
+      const jobA = createHash('sha256').update(JSON.stringify([a.fromAgent, a.reviewer, shaA]).toLowerCase()).digest('hex');
+      const ledgerAfterP2 = JSON.parse(readFileSync(join(dir, 'wake/reviews/' + a.route.name + '.json'), 'utf8'));
+      assert.equal(ledgerAfterP2.superseded?.[jobA]?.aliases?.[a.reviewer], tB, `${a.label}/damaged=${damaged}: primary A supersession must be persisted even while active desk A coexists`);
+
+      // ACK desk A, remove desk A, then go OFFLINE and inject a late-synced stale primary A created AFTER Pass 2 dispatch (> afterP2) and BEFORE primary B (< tB):
+      // sessionAcceptedAt is afterP2, so ONLY persisted primary supersession suppresses pr18-primary-late offline!
+      const ackDesk = 'wake-ack-' + createHash('sha256')
+        .update(JSON.stringify([a.ns, 'handoff', 'pr18-desk-a', createdDesk, a.fromAgent, 'desk']))
+        .digest('hex').slice(0, 16);
+      put(`handoffs/${ackDesk}.json`, { id: ackDesk, fromAgent: 'desk', toAgent: a.fromAgent, mode: 'ack', createdAt: new Date(afterP2 + 10).toISOString(), goal: 'ACK desk' });
+      rmSync(join(dir, 'handoffs/pr18-desk-a.json'));
+      put('handoffs/pr18-primary-late.json', { id: 'pr18-primary-late', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaA, prNumber: 18, createdAt: new Date(afterP2 + 100).toISOString(), goal: 'Late-synced stale primary A' });
+
+      const [dryOffline] = (await wake.pass(dir, { 'dry-run': true }, { listPrs: async () => { throw new Error('offline'); } })).report;
+      assert.equal(dryOffline.mail.includes('pr18-primary-late'), false, `${a.label}/damaged=${damaged}: persisted primary supersession must suppress late-synced stale primary A offline`);
+    }
+  }
+});
+
+test('regression: mergeSupersededRecord retains prior alias cutoffs across currentSha updates and never narrows legacy wildcard records', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  // Part 1: primary A superseded by primary B, then desk A superseded by desk C -> BOTH primary A and desk A stay suppressed offline!
+  const { dir, put } = fixture(t);
+  const now = Date.now();
+  const shaA = 'a'.repeat(40);
+  const shaB = 'b'.repeat(40);
+  const shaC = 'c'.repeat(40);
+  const jobA = createHash('sha256').update(JSON.stringify(['codex', 'antigravity', shaA]).toLowerCase()).digest('hex');
+  const route = {
+    name: 'ag-merge-sup',
+    via: 'antigravity',
+    conversation: 'conv-merge-sup',
+    agents: ['antigravity', 'desk'],
+    directOnly: true,
+    reviewPool: { reviewer: 'antigravity', maxParallel: 1, base: 'origin/main', maxPerDay: 1 },
+  };
+  put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+  const ledgerPath = join(dir, 'wake/reviews/ag-merge-sup.json');
+  writeFileSync(ledgerPath, JSON.stringify({ day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} }));
+  put('handoffs/pr18-primary-a.json', { id: 'pr18-primary-a', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: shaA, prNumber: 18, createdAt: new Date(now - 30_000).toISOString(), goal: 'Primary A' });
+  put('handoffs/pr18-primary-b.json', { id: 'pr18-primary-b', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: shaB, prNumber: 18, createdAt: new Date(now - 20_000).toISOString(), goal: 'Primary B' });
+
+  // Pass 1: primary A superseded by primary B.
+  await wake.pass(dir, {}, {
+    send: async () => ({ queued: true }),
+    listPrs: async () => [{ number: 18, state: 'OPEN', headRefOid: shaB }],
+  });
+
+  // Pass 2: desk A superseded by desk C (new currentSha = shaC!).
+  put('handoffs/pr18-desk-a.json', { id: 'pr18-desk-a', fromAgent: 'codex', toAgent: 'desk', mode: 'review', commitSha: shaA, prNumber: 18, createdAt: new Date(now - 15_000).toISOString(), goal: 'Desk A' });
+  put('handoffs/pr18-desk-c.json', { id: 'pr18-desk-c', fromAgent: 'codex', toAgent: 'desk', mode: 'review', commitSha: shaC, prNumber: 18, createdAt: new Date(now - 5000).toISOString(), goal: 'Desk C' });
+  await wake.pass(dir, {}, {
+    send: async () => ({ queued: true }),
+    listPrs: async () => [{ number: 18, state: 'OPEN', headRefOid: shaC }],
+  });
+
+  const ledgerAfterC = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+  assert.equal(ledgerAfterC.superseded?.[jobA]?.currentSha, shaC);
+  assert.ok(Number.isFinite(ledgerAfterC.superseded?.[jobA]?.aliases?.antigravity), 'primary alias cutoff must survive currentSha update to shaC');
+  assert.ok(Number.isFinite(ledgerAfterC.superseded?.[jobA]?.aliases?.desk), 'desk alias cutoff must be recorded on shaC');
+
+  // Offline check: stale primary A MUST still be suppressed!
+  const [dryOffline] = (await wake.pass(dir, { 'dry-run': true }, { listPrs: async () => { throw new Error('offline'); } })).report;
+  assert.equal(dryOffline.mail.includes('pr18-primary-a'), false, 'stale primary A must remain suppressed offline after desk A -> desk C');
+  assert.equal(dryOffline.mail.includes('pr18-desk-a'), false, 'stale desk A must remain suppressed offline');
+
+  // Part 2: Refreshing a legacy wildcard record (no aliases field) must NOT silently narrow it to only the currently observed alias!
+  writeFileSync(ledgerPath, JSON.stringify({
+    day: new Date(now).toISOString().slice(0, 10),
+    sent: 1,
+    items: {},
+    superseded: { [jobA]: { pr: 18, currentSha: shaB, at: now - 10_000, supersededByAt: now - 12_000 } },
+  }));
+  rmSync(join(dir, 'handoffs/pr18-desk-a.json'));
+  rmSync(join(dir, 'handoffs/pr18-desk-c.json'));
+  put('handoffs/pr18-primary-c.json', { id: 'pr18-primary-c', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: shaC, prNumber: 18, createdAt: new Date(now - 2000).toISOString(), goal: 'Primary C' });
+  await wake.pass(dir, {}, {
+    send: async () => ({ queued: true }),
+    listPrs: async () => [{ number: 18, state: 'OPEN', headRefOid: shaC }],
+  });
+  const ledgerAfterLegacyRefresh = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+  assert.equal(ledgerAfterLegacyRefresh.superseded?.[jobA]?.aliases, undefined, 'refreshing a legacy wildcard supersession record must preserve wildcard coverage instead of narrowing to observed alias');
+});

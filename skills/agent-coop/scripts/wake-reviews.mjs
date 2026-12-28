@@ -456,7 +456,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     const through = confirmedThrough.get(job.id) ?? 0;
     job.handoffs = job.handoffs.filter(h => Date.parse(h.createdAt) >= through);
     const hasActive = job.handoffs.length > 0;
-    const prHandoffs = hasActive ? job.handoffs : job.allHandoffs;
+    const prHandoffs = job.allHandoffs;
     const jid = hasPool ? createHash('sha256').update(job.id).digest('hex') : null;
     if (hasActive) {
       job.created = Date.parse(job.handoffs[0].createdAt);
@@ -583,14 +583,25 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     }
     if (hasPool && !fallbackCoverage?.ledgerInvalid) {
       const remaining = job.handoffs.filter(h => !isAliasSuperseded(h.toAgent));
-      if (remaining.length > 0 && remaining.length < job.handoffs.length) {
-        // Partial alias supersession: persist superseded aliases without suppressing unsuperseded aliases.
+      if (remaining.length > 0) {
+        // Persist any superseded aliases (including acknowledged-only aliases) without suppressing remaining active aliases.
         if (job.superseded) {
           fallbackSuperseded.set(jid, job.superseded);
           delete job.superseded;
         }
-        job.handoffs = remaining;
-        job.created = Date.parse(job.handoffs[0].createdAt);
+        if (matchesSaved && !job.isCurrentHead) {
+          const clearedFromAll = [...explicitByAlias.entries()]
+            .filter(([alias, ts]) => {
+              const cutoffAt = savedAliasCutoff(savedEntry, alias);
+              return Number.isFinite(cutoffAt) && ts >= cutoffAt;
+            })
+            .map(([alias]) => alias);
+          if (clearedFromAll.length) fallbackClearedSuperseded.set(jid, clearedFromAll);
+        }
+        if (remaining.length < job.handoffs.length) {
+          job.handoffs = remaining;
+          job.created = Date.parse(job.handoffs[0].createdAt);
+        }
       }
     }
     if (!pool) {
@@ -848,15 +859,21 @@ function savedAliasCutoff(entry, alias) {
 }
 function mergeSupersededRecord(prev, info, now) {
   const nextByAt = Number.isFinite(info.supersededByAt) ? info.supersededByAt : now;
-  const sameHead = Boolean(prev && prev.pr === info.pr && prev.currentSha === info.currentSha);
+  const samePr = Boolean(prev && prev.pr === info.pr && isValidSavedSuperseded(prev));
+  const sameHead = Boolean(samePr && prev.currentSha === info.currentSha);
   let nextAliases;
-  if (isPlainObject(info.aliases) && Object.keys(info.aliases).length) {
-    nextAliases = (sameHead && isPlainObject(prev.aliases)) ? { ...prev.aliases } : {};
+  if (samePr && prev.aliases === undefined) {
+    // Preserve legacy wildcard coverage instead of silently narrowing it to currently observed aliases.
+    nextAliases = undefined;
+  } else if (isPlainObject(info.aliases) && Object.keys(info.aliases).length) {
+    nextAliases = (samePr && isPlainObject(prev.aliases)) ? { ...prev.aliases } : {};
     for (const [alias, ts] of Object.entries(info.aliases)) {
       if (alias && Number.isFinite(ts)) nextAliases[alias] = Math.max(nextAliases[alias] ?? -Infinity, ts);
     }
+  } else if (samePr && isPlainObject(prev.aliases)) {
+    nextAliases = { ...prev.aliases };
   }
-  const mergedByAt = sameHead && Number.isFinite(prev.supersededByAt) ? Math.max(prev.supersededByAt, nextByAt) : nextByAt;
+  const mergedByAt = samePr && Number.isFinite(prev.supersededByAt) ? Math.max(prev.supersededByAt, nextByAt) : nextByAt;
   const aliasesEqual = (a, b) => {
     if (!a && !b) return true;
     if (!a || !b) return false;

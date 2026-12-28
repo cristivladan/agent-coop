@@ -1759,7 +1759,8 @@ async function main(argv) {
             });
             continue;
           }
-          if (!target.reviewPool || !wakeHealth(dir, target.name, now).service.startsWith('Running')) {
+          const health = target.reviewPool ? wakeHealth(dir, target.name, now) : null;
+          if (!target.reviewPool || (health.service !== 'Invalid worker state' && !health.service.startsWith('Running'))) {
             board = splitReviews(board, target, now, options, {
               onlyVerdicts: true,
               openPrHeads,
