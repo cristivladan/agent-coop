@@ -305,93 +305,559 @@ const pathSegStartRe = /^(?:[\p{L}\p{N}_@~+$%=(\[{\/-]|\.[\p{L}\p{N}_]|\.{1,2}\/
 const cmdDotSegRe = /^\.(?!\.)/;
 const mdRefLinePrefixRe = /^ {0,3}(?:>(?: {0,4}|\t {0,3})|(?:[-+*]|\d{1,9}[.)])(?: {1,4}|\t {0,3}))*$/;
 const mdRefPrefixCharRe = /[ \t>0-9.*+)-]/;
+const mdHtmlType1StartRe = /^<(?:pre|script|style|textarea)(?:[ \t>]|$)/i;
+const mdHtmlType1EndRe = /<\/(?:pre|script|style|textarea)>/i;
+const mdHtmlType6StartRe = /^<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:[ \t>]|$|\/(?=>))/i;
 const handoffFields = h => [
   [h.goal, false],
   [h.notes, false],
   [h.verifyCmd, true],
   [h.verify, true],
 ];
-function visualCols(s, startCol = 0) {
-  let col = startCol;
-  for (let i = 0; i < s.length; i++) {
-    col = s[i] === '\t' ? col + (4 - (col % 4)) : col + 1;
-  }
-  return col;
-}
-function isListContinuationIndentAt(str, lineStartIdx, prefix) {
-  let pIdx = 0;
-  let bqDepth = 0;
-  while (pIdx < prefix.length) {
-    let sp = 0;
-    while (sp < 3 && prefix[pIdx + sp] === ' ') sp++;
-    if (prefix[pIdx + sp] === '>') {
-      bqDepth++;
-      pIdx += sp + 1;
-      if (prefix[pIdx] === ' ') pIdx++;
-      continue;
-    }
-    break;
-  }
-  const indentPart = prefix.slice(pIdx);
-  if (!/^[ \t]+$/.test(indentPart)) return false;
-  let targetIndent = visualCols(indentPart);
-  if (targetIndent < 4) return false;
-  const minScan = Math.max(0, lineStartIdx - 4000);
-  let end = lineStartIdx;
-  let inLazyPara = false;
-  while (end > minScan) {
-    if (str[end - 1] === '\n') end--;
-    if (end > minScan && str[end - 1] === '\r') end--;
-    let start = end;
-    while (start > minScan && str[start - 1] !== '\n' && str[start - 1] !== '\r') start--;
-    let line = str.slice(start, end);
-    end = start;
-    if (bqDepth > 0) {
-      let ok = true;
-      for (let d = 0; d < bqDepth; d++) {
-        const bq = line.match(/^ {0,3}> ?/);
-        if (!bq) { ok = false; break; }
-        line = line.slice(bq[0].length);
+function buildMdNonCodeLineStarts(str) {
+  const valid = new Set();
+  const stack = [];
+  const bqIndices = [];
+  let firstEmpty = Infinity;
+  const trimStack = (len) => {
+    stack.length = len;
+    while (bqIndices.length && bqIndices[bqIndices.length - 1] >= len) bqIndices.pop();
+    if (firstEmpty >= len) firstEmpty = Infinity;
+  };
+  const noTitleCloseUntil = { '"': -1, "'": -1, '(': -1 };
+  let inParagraph = false;
+  let fence = null;
+  let htmlBlock = null;
+  let i = 0;
+  const n = str.length;
+
+  const isAtxHeading = (p, end) => {
+    if (str[p] !== '#') return false;
+    let q = p;
+    while (q < end && str[q] === '#' && q - p < 7) q++;
+    return q - p <= 6 && (q === end || str[q] === ' ' || str[q] === '\t');
+  };
+  const isSetextUnderline = (p, end) => {
+    const ch = str[p];
+    if (ch !== '=' && ch !== '-') return false;
+    let q = p + 1;
+    while (q < end && str[q] === ch) q++;
+    while (q < end && (str[q] === ' ' || str[q] === '\t')) q++;
+    return q === end;
+  };
+  const matchFenceOpen = (p, end) => {
+    const ch = str[p];
+    if (ch !== '`' && ch !== '~') return null;
+    let q = p;
+    while (q < end && str[q] === ch) q++;
+    const len = q - p;
+    if (len < 3) return null;
+    if (ch === '`') {
+      for (let r = q; r < end; r++) {
+        if (str[r] === '`') return null;
       }
-      if (!ok) return false;
     }
-    if (/^[ \t]*$/.test(line)) {
-      if (inLazyPara) return false;
+    return { char: ch, len };
+  };
+  const isHtmlType7Tag = (p, end) => {
+    if (p + 2 >= end || str[p] !== '<') return false;
+    let q = p + 1;
+    if (str[q] === '/') {
+      q++;
+      if (q >= end || !/[A-Za-z]/.test(str[q])) return false;
+      q++;
+      while (q < end && /[A-Za-z0-9-]/.test(str[q])) q++;
+      while (q < end && (str[q] === ' ' || str[q] === '\t')) q++;
+      if (q >= end || str[q] !== '>') return false;
+      q++;
+      while (q < end && (str[q] === ' ' || str[q] === '\t')) q++;
+      return q === end;
+    }
+    if (!/[A-Za-z]/.test(str[q])) return false;
+    q++;
+    while (q < end && /[A-Za-z0-9-]/.test(str[q])) q++;
+    while (true) {
+      const wsStart = q;
+      while (q < end && (str[q] === ' ' || str[q] === '\t')) q++;
+      const hadWs = q > wsStart;
+      if (q >= end) return false;
+      if (str[q] === '/' || str[q] === '>') {
+        if (str[q] === '/') {
+          q++;
+          if (q >= end || str[q] !== '>') return false;
+        }
+        q++;
+        while (q < end && (str[q] === ' ' || str[q] === '\t')) q++;
+        return q === end;
+      }
+      if (!hadWs || !/[A-Za-z_:]/.test(str[q])) return false;
+      q++;
+      while (q < end && /[A-Za-z0-9_.:-]/.test(str[q])) q++;
+      const afterAttr = q;
+      while (q < end && (str[q] === ' ' || str[q] === '\t')) q++;
+      if (q < end && str[q] === '=') {
+        q++;
+        while (q < end && (str[q] === ' ' || str[q] === '\t')) q++;
+        if (q >= end) return false;
+        if (str[q] === '"' || str[q] === "'") {
+          const quote = str[q++];
+          while (q < end && str[q] !== quote) q++;
+          if (q >= end) return false;
+          q++;
+        } else {
+          const vStart = q;
+          while (q < end && !/[ \t"'=<>`]/.test(str[q])) q++;
+          if (q === vStart) return false;
+        }
+      } else {
+        q = afterAttr;
+      }
+    }
+  };
+  const matchHtmlBlockStart = (p, end, inPara) => {
+    if (str[p] !== '<') return 0;
+    const head = str.slice(p, Math.min(end, p + 16));
+    if (mdHtmlType1StartRe.test(head)) return 1;
+    if (head.startsWith('<!--')) return 2;
+    if (head.startsWith('<?')) return 3;
+    if (/^<![A-Za-z]/.test(head)) return 4;
+    if (head.startsWith('<![CDATA[')) return 5;
+    if (mdHtmlType6StartRe.test(head)) return 6;
+    if (!inPara && isHtmlType7Tag(p, end)) return 7;
+    return 0;
+  };
+  const htmlBlockEndsOnLine = (p, end, type) => {
+    if (type >= 6) return false;
+    const slice = str.slice(p, end);
+    if (type === 1) return mdHtmlType1EndRe.test(slice);
+    if (type === 2) return slice.includes('-->');
+    if (type === 3) return slice.includes('?>');
+    if (type === 4) return slice.includes('>');
+    if (type === 5) return slice.includes(']]>');
+    return false;
+  };
+  const canOpenListAt = (p, end, inPara, siblingFrame) => {
+    const head = str.slice(p, Math.min(end, p + 16));
+    const lm = head.match(/^((?:[-+*]|\d{1,9}[.)]))(?:[ \t]|$)/);
+    if (!lm) return null;
+    const delim = lm[1][lm[1].length - 1];
+    let c = p + lm[1].length;
+    while (c < end && (str[c] === ' ' || str[c] === '\t')) c++;
+    const hasContent = c < end;
+    const isBullet = delim === '-' || delim === '+' || delim === '*';
+    const isStartOne = /^0*1[.)]$/.test(lm[1]);
+    const isSameDelimSibling = siblingFrame?.kind === 'list' && siblingFrame.delim === delim;
+    if (inPara && !isSameDelimSibling && !(hasContent && (isBullet || isStartOne))) return null;
+    return { markerLen: lm[1].length, delim };
+  };
+  const isThematicBreakSimple = (p, end) => {
+    const ch = str[p];
+    if (ch !== '-' && ch !== '*' && ch !== '_') return false;
+    let count = 0;
+    for (let q = p; q < end; q++) {
+      if (str[q] === ch) count++;
+      else if (str[q] !== ' ' && str[q] !== '\t') return false;
+    }
+    return count >= 3;
+  };
+  const matchContainersOnLine = (fromI) => {
+    let lEnd = fromI;
+    while (lEnd < n && str[lEnd] !== '\n' && str[lEnd] !== '\r') lEnd++;
+    const lNextI = lEnd < n ? (str[lEnd] === '\r' && str[lEnd + 1] === '\n' ? lEnd + 2 : lEnd + 1) : n + 1;
+    let pos = fromI;
+    let col = 0;
+    let spaces = 0;
+    const eatWS = () => {
+      while (pos < lEnd && (str[pos] === ' ' || str[pos] === '\t')) {
+        const w = str[pos] === '\t' ? (4 - (col % 4)) : 1;
+        col += w;
+        spaces += w;
+        pos++;
+      }
+    };
+    eatWS();
+    let matched = 0;
+    let bqPtr = 0;
+    while (matched < stack.length) {
+      if (pos >= lEnd) {
+        const nextBq = bqPtr < bqIndices.length ? bqIndices[bqPtr] : stack.length;
+        matched = Math.min(nextBq, firstEmpty);
+        break;
+      }
+      const c = stack[matched];
+      if (c.kind === 'bq') {
+        if (spaces <= 3 && str[pos] === '>') {
+          pos++;
+          col++;
+          spaces = 0;
+          if (pos < lEnd && str[pos] === ' ') { pos++; col++; }
+          else if (pos < lEnd && str[pos] === '\t') {
+            const w = 4 - (col % 4);
+            col += w;
+            spaces = w - 1;
+            pos++;
+          }
+          eatWS();
+          matched++;
+          bqPtr++;
+        } else break;
+      } else if (spaces >= c.need) {
+        spaces -= c.need;
+        matched++;
+      } else break;
+    }
+    return { pos, col, spaces, matched, lineEnd: lEnd, nextI: lNextI };
+  };
+  const readContinuationLine = (fromI) => {
+    if (fromI > n) return null;
+    const ln = matchContainersOnLine(fromI);
+    if (ln.pos >= ln.lineEnd) return null;
+    if (ln.spaces <= 3) {
+      const siblingFrame = ln.matched < stack.length ? stack[ln.matched] : null;
+      if (
+        str[ln.pos] === '>'
+        || isThematicBreakSimple(ln.pos, ln.lineEnd)
+        || (ln.matched === stack.length && isSetextUnderline(ln.pos, ln.lineEnd))
+        || Boolean(canOpenListAt(ln.pos, ln.lineEnd, true, siblingFrame))
+        || isAtxHeading(ln.pos, ln.lineEnd)
+        || Boolean(matchFenceOpen(ln.pos, ln.lineEnd))
+        || Boolean(matchHtmlBlockStart(ln.pos, ln.lineEnd, true))
+      ) {
+        return null;
+      }
+    }
+    return ln;
+  };
+  const tryConsumeLinkRefDef = (startPos, startEnd, startNext) => {
+    let q = startPos + 1;
+    let cEnd = startEnd;
+    let cNext = startNext;
+    let chars = 0;
+    let hasNonWs = false;
+    let closed = false;
+    while (chars <= 999) {
+      if (q >= cEnd) {
+        const nl = readContinuationLine(cNext);
+        if (!nl) return null;
+        chars++;
+        q = nl.pos;
+        cEnd = nl.lineEnd;
+        cNext = nl.nextI;
+        continue;
+      }
+      const ch = str[q];
+      if (ch === '\\') {
+        hasNonWs = true;
+        q++;
+        chars++;
+        if (q < cEnd) {
+          q++;
+          chars++;
+        }
+        continue;
+      }
+      if (ch === '[') return null;
+      if (ch === ']') {
+        if (!hasNonWs || q + 1 >= cEnd || str[q + 1] !== ':') return null;
+        q += 2;
+        closed = true;
+        break;
+      }
+      if (ch !== ' ' && ch !== '\t') hasNonWs = true;
+      q++;
+      chars++;
+    }
+    if (!closed) return null;
+    while (q < cEnd && (str[q] === ' ' || str[q] === '\t')) q++;
+    if (q >= cEnd) {
+      const nl = readContinuationLine(cNext);
+      if (!nl) return null;
+      q = nl.pos;
+      cEnd = nl.lineEnd;
+      cNext = nl.nextI;
+    }
+    if (str[q] === '<') {
+      q++;
+      while (q < cEnd && str[q] !== '>') {
+        if (str[q] === '<') return null;
+        if (str[q] === '\\' && q + 1 < cEnd) q += 2;
+        else q++;
+      }
+      if (q >= cEnd || str[q] !== '>') return null;
+      q++;
+    } else {
+      const dStart = q;
+      let parenDepth = 0;
+      while (q < cEnd) {
+        const code = str.charCodeAt(q);
+        if (code <= 0x20 || code === 0x7f) break;
+        if (code === 0x5c) {
+          q += (q + 1 < cEnd) ? 2 : 1;
+          continue;
+        }
+        if (code === 0x28) {
+          parenDepth++;
+          if (parenDepth > 32) return null;
+          q++;
+          continue;
+        }
+        if (code === 0x29) {
+          if (parenDepth === 0) break;
+          parenDepth--;
+          q++;
+          continue;
+        }
+        q++;
+      }
+      if (q === dStart || parenDepth !== 0) return null;
+    }
+    let hadSep = false;
+    while (q < cEnd && (str[q] === ' ' || str[q] === '\t')) {
+      hadSep = true;
+      q++;
+    }
+    const parseTitleAt = (tPos, tEnd, tNext) => {
+      const openCh = str[tPos];
+      const closeCh = openCh === '"' ? '"' : openCh === "'" ? "'" : openCh === '(' ? ')' : '';
+      if (!closeCh || tPos < noTitleCloseUntil[openCh]) return null;
+      let p = tPos + 1;
+      let e = tEnd;
+      let nx = tNext;
+      while (true) {
+        if (p >= e) {
+          const nl = readContinuationLine(nx);
+          if (!nl) {
+            noTitleCloseUntil[openCh] = nx;
+            return null;
+          }
+          p = nl.pos;
+          e = nl.lineEnd;
+          nx = nl.nextI;
+          continue;
+        }
+        const ch = str[p];
+        if (ch === '\\') {
+          p += (p + 1 < e) ? 2 : 1;
+          continue;
+        }
+        if (openCh === '(' && ch === '(') return null;
+        if (ch === closeCh) {
+          p++;
+          while (p < e && (str[p] === ' ' || str[p] === '\t')) p++;
+          return p === e ? { nextI: nx } : null;
+        }
+        p++;
+      }
+    };
+    if (q === cEnd) {
+      const nl = readContinuationLine(cNext);
+      if (nl) {
+        const tRes = parseTitleAt(nl.pos, nl.lineEnd, nl.nextI);
+        if (tRes) return tRes;
+      }
+      return { nextI: cNext };
+    }
+    if (!hadSep) return null;
+    return parseTitleAt(q, cEnd, cNext);
+  };
+
+  while (i <= n) {
+    const lineStart = i;
+    const ln = matchContainersOnLine(lineStart);
+    let { pos, col, spaces, matched } = ln;
+    const { lineEnd, nextI } = ln;
+    const eatWS = () => {
+      while (pos < lineEnd && (str[pos] === ' ' || str[pos] === '\t')) {
+        const w = str[pos] === '\t' ? (4 - (col % 4)) : 1;
+        col += w;
+        spaces += w;
+        pos++;
+      }
+    };
+
+    if (fence) {
+      if (matched < fence.depth) {
+        fence = null;
+        trimStack(matched);
+        inParagraph = false;
+      } else {
+        if (pos < lineEnd && spaces <= 3 && str[pos] === fence.char) {
+          let q = pos;
+          while (q < lineEnd && str[q] === fence.char) q++;
+          if (q - pos >= fence.len) {
+            while (q < lineEnd && (str[q] === ' ' || str[q] === '\t')) q++;
+            if (q === lineEnd) fence = null;
+          }
+        }
+        inParagraph = false;
+        i = nextI;
+        continue;
+      }
+    }
+    if (htmlBlock) {
+      if (matched < htmlBlock.depth) {
+        htmlBlock = null;
+        trimStack(matched);
+        inParagraph = false;
+      } else if (pos >= lineEnd) {
+        if (htmlBlock.type >= 6) htmlBlock = null;
+        trimStack(matched);
+        inParagraph = false;
+        i = nextI;
+        continue;
+      } else {
+        if (htmlBlockEndsOnLine(pos, lineEnd, htmlBlock.type)) htmlBlock = null;
+        inParagraph = false;
+        i = nextI;
+        continue;
+      }
+    }
+
+    if (pos >= lineEnd) {
+      trimStack(matched);
+      inParagraph = false;
+      i = nextI;
       continue;
     }
-    let leadEnd = 0;
-    while (leadEnd < line.length && (line[leadEnd] === ' ' || line[leadEnd] === '\t')) leadEnd++;
-    const prevIndent = visualCols(line.slice(0, leadEnd));
-    if (!inLazyPara && prevIndent >= targetIndent) continue;
-    let col = prevIndent;
-    let idx = leadEnd;
-    const contentCols = [];
-    while (idx < line.length) {
-      const m = line.slice(idx).match(/^((?:[-+*]|\d{1,9}[.)]))(?:( {1,4})(?! )|(\t)|(?=$| {5}))/);
-      if (!m) break;
-      const afterMarkerCol = col + m[1].length;
-      const contentCol = m[2] ? afterMarkerCol + m[2].length : m[3] ? afterMarkerCol + (4 - (afterMarkerCol % 4)) : afterMarkerCol + 1;
-      contentCols.push(contentCol);
-      idx += m[1].length + (m[2]?.length ?? m[3]?.length ?? 0);
-      col = contentCol;
-      let extra = 0;
-      while (extra < 3 && line[idx + extra] === ' ') extra++;
-      if (!/^(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$)/.test(line.slice(idx + extra))) break;
-      idx += extra;
-      col += extra;
+
+    let tbComputed = false;
+    let tbChar = '';
+    let tbStart = -1;
+    let tbMaxPos = -1;
+    const isThematicBreak = (p) => {
+      const ch = str[p];
+      if (ch !== '-' && ch !== '*' && ch !== '_') return false;
+      if (!tbComputed) {
+        tbComputed = true;
+        let q = lineEnd - 1;
+        while (q >= lineStart && (str[q] === ' ' || str[q] === '\t')) q--;
+        if (q >= lineStart && (str[q] === '-' || str[q] === '*' || str[q] === '_')) {
+          tbChar = str[q];
+          let count = 0;
+          let r = q;
+          while (r >= lineStart) {
+            if (str[r] === tbChar) {
+              count++;
+              if (count === 3) tbMaxPos = r;
+            } else if (str[r] !== ' ' && str[r] !== '\t') break;
+            r--;
+          }
+          tbStart = r + 1;
+        }
+      }
+      return ch === tbChar && p >= tbStart && p <= tbMaxPos;
+    };
+
+    const stackLenBeforeTrim = stack.length;
+    let poppedSibling = null;
+    if (matched < stack.length) {
+      const siblingFrame = stack[matched];
+      const startsBlock = spaces <= 3 && (
+        str[pos] === '>'
+        || isThematicBreak(pos)
+        || Boolean(canOpenListAt(pos, lineEnd, inParagraph, siblingFrame))
+        || isAtxHeading(pos, lineEnd)
+        || Boolean(matchFenceOpen(pos, lineEnd))
+        || Boolean(matchHtmlBlockStart(pos, lineEnd, inParagraph))
+      );
+      if (inParagraph && !startsBlock) {
+        if (spaces <= 3) valid.add(pos);
+        firstEmpty = Infinity;
+        inParagraph = true;
+        i = nextI;
+        continue;
+      }
+      poppedSibling = siblingFrame;
+      trimStack(matched);
     }
-    if (!contentCols.length) {
-      inLazyPara = true;
-      continue;
+
+    firstEmpty = Infinity;
+    let openedContainer = false;
+    let firstNewList = Infinity;
+    let lineInPara = matched === stackLenBeforeTrim ? inParagraph : false;
+    while (spaces <= 3 && pos < lineEnd) {
+      if (str[pos] === '>') {
+        openedContainer = true;
+        lineInPara = false;
+        poppedSibling = null;
+        firstNewList = Infinity;
+        bqIndices.push(stack.length);
+        stack.push({ kind: 'bq' });
+        pos++;
+        col++;
+        spaces = 0;
+        if (pos < lineEnd && str[pos] === ' ') { pos++; col++; }
+        else if (pos < lineEnd && str[pos] === '\t') {
+          const w = 4 - (col % 4);
+          col += w;
+          spaces = w - 1;
+          pos++;
+        }
+        eatWS();
+        continue;
+      }
+      if (isThematicBreak(pos)) break;
+      const lm = canOpenListAt(pos, lineEnd, lineInPara, poppedSibling);
+      if (lm) {
+        openedContainer = true;
+        lineInPara = false;
+        poppedSibling = null;
+        if (firstNewList === Infinity) firstNewList = stack.length;
+        const { markerLen, delim } = lm;
+        const leadSpaces = spaces;
+        pos += markerLen;
+        col += markerLen;
+        spaces = 0;
+        eatWS();
+        const padding = (pos >= lineEnd || spaces >= 5) ? 1 : Math.max(1, spaces);
+        stack.push({ kind: 'list', need: leadSpaces + markerLen + padding, delim });
+        if (pos < lineEnd) spaces = Math.max(0, spaces - padding);
+        continue;
+      }
+      break;
     }
-    if (!contentCols.some(c => targetIndent >= c && targetIndent <= c + 3)) return false;
-    if (prevIndent <= 3) return true;
-    targetIndent = prevIndent;
-    inLazyPara = false;
+
+    if (spaces <= 3) valid.add(pos);
+
+    if (pos >= lineEnd) {
+      firstEmpty = firstNewList;
+      inParagraph = false;
+    } else if (spaces >= 4) {
+      if (openedContainer || matched < stackLenBeforeTrim) inParagraph = false;
+    } else {
+      const openedFence = matchFenceOpen(pos, lineEnd);
+      if (openedFence) {
+        fence = { ...openedFence, depth: stack.length };
+        inParagraph = false;
+      } else {
+        const htmlType = matchHtmlBlockStart(pos, lineEnd, lineInPara);
+        if (htmlType) {
+          if (!htmlBlockEndsOnLine(pos, lineEnd, htmlType)) {
+            htmlBlock = { type: htmlType, depth: stack.length };
+          }
+          inParagraph = false;
+        } else if (lineInPara && !openedContainer && isSetextUnderline(pos, lineEnd)) {
+          inParagraph = false;
+        } else if (isThematicBreak(pos) || isAtxHeading(pos, lineEnd)) {
+          inParagraph = false;
+        } else if (!lineInPara && str[pos] === '[') {
+          const refDef = tryConsumeLinkRefDef(pos, lineEnd, nextI);
+          if (refDef) {
+            inParagraph = false;
+            i = refDef.nextI;
+            continue;
+          }
+          inParagraph = true;
+        } else {
+          inParagraph = true;
+        }
+      }
+    }
+    i = nextI;
   }
-  return false;
+  return valid;
 }
-function isMdDestBeforeAt(str, pos) {
+function isMdDestBeforeAt(str, pos, mdCtx = null) {
   let i = pos - 1;
   if (i >= 0 && str[i] === '<') i--;
   let j = i;
@@ -431,7 +897,9 @@ function isMdDestBeforeAt(str, pos) {
   while (lineStart >= 0 && mdRefPrefixCharRe.test(str[lineStart])) lineStart--;
   if (lineStart >= 0 && str[lineStart] !== '\n' && str[lineStart] !== '\r') return false;
   const prefix = str.slice(lineStart + 1, open);
-  return mdRefLinePrefixRe.test(prefix) || isListContinuationIndentAt(str, lineStart + 1, prefix);
+  if (mdRefLinePrefixRe.test(prefix)) return true;
+  const validStarts = mdCtx ? (mdCtx.validStarts ??= buildMdNonCodeLineStarts(str)) : buildMdNonCodeLineStarts(str);
+  return validStarts.has(open);
 }
 function isNonSentenceDotAt(str, dotIdx) {
   if (str[dotIdx] !== '.' || str[dotIdx + 1] === '.') return false;
@@ -443,7 +911,7 @@ function isNonSentenceDotAt(str, dotIdx) {
   if (i >= str.length || str[i] === '\n' || str[i] === '\r') return false;
   if (!sawSpace) return true;
   let sawOpener = false;
-  while (i < str.length && /["'`(\[*_~\u2018\u201C\u00AB\u2039]/.test(str[i])) { sawOpener = true; i++; }
+  while (i < str.length && /["'`(\[*_~@#\u2018\u201C\u00AB\u2039]/.test(str[i])) { sawOpener = true; i++; }
   if (i >= str.length) return true;
   const first = String.fromCodePoint(str.codePointAt(i));
   if (sawOpener) return !/[\p{L}\p{N}]/u.test(first);
@@ -543,8 +1011,7 @@ const fullUrlTrailEmphRe = /^(?:\*{1,3}|~~|__?)(?![\p{L}\p{N}_*/~]|\.[\p{L}\p{N}
 const isNonPathRest = rest => /^_{1,2}(?![\p{L}\p{N}_\/-]|\.[\p{L}\p{N}_])/u.test(rest)
   || !/^(?:[\p{L}\p{N}_\/-]|\.[\p{L}\p{N}_])/u.test(rest);
 const prSegRe = /^(?:prs?[-\s#]?|#)?\d+$/i;
-const priorPrListRe = /(?<![\w/.-])(?:(?:prs?|pull[ \t]+requests?)[- \t#]*|#)\d+(?:[ \t,\/&+;–—-]+(?:(?:and|or)\b[ \t,]*)*(?:(?:prs?|pull[ \t]+requests?)[- \t#]*|#)?\d+)*[ \t]+$/i;
-const priorPrTrailRe = /(?<![\w/.-])(?:(?:prs?|pull[ \t]+requests?)[- \t#]*|#)\d+(?:[ \t,\/&+;–—-]+(?:(?:and|or)\b[ \t,]*)*(?:(?:prs?|pull[ \t]+requests?)[- \t#]*|#)?\d+)*\/$/i;
+const priorPrListSpanRe = /(?<![\w/.-])(?:(?:prs?|pull requests?)[- #]*|#)\d+(?:[ ,\/&+;–—-]+(?:(?:and|or)\b[ ,]*)*(?:(?:prs?|pull requests?)[- #]*|#)?\d+)*/gi;
 
 function isValidPullSuffixAt(str, endIdx, isFullUrl, isCommand = false) {
   const after = str.slice(endIdx, endIdx + 128);
@@ -576,8 +1043,8 @@ function isValidPullSuffixAt(str, endIdx, isFullUrl, isCommand = false) {
     && (isFullUrl || (isCommand ? !cmdDotSegRe.test(rest) : !isNonSentenceDotAt(str, restOffset)));
 }
 
-function isValidPullPrefixAt(str, idx, endIdx, hasLeadingSlash, getPathToken) {
-  if (!hasLeadingSlash) return isMdDestBeforeAt(str, idx);
+function isValidPullPrefixAt(str, idx, endIdx, hasLeadingSlash, getPathToken, mdCtx) {
+  if (!hasLeadingSlash) return isMdDestBeforeAt(str, idx, mdCtx);
   if (idx > 0 && str[idx - 1] === '\u0001') return true;
   if (/^\/(?:head|merge)\b/i.test(str.slice(endIdx, endIdx + 8))) return true;
   if (idx === 0 || !/[A-Za-z0-9_./-]/.test(str[idx - 1])) return true;
@@ -585,7 +1052,7 @@ function isValidPullPrefixAt(str, idx, endIdx, hasLeadingSlash, getPathToken) {
   if (!info) return false;
   const { start, token } = info;
   if (/^(?:\.|\.\.(?:\/\.\.)*)$/.test(token)) return true;
-  if (/^\.\.(?:\/\.\.)*(?:\/(?!\.\.?(?:\/|$))[A-Za-z0-9_.-]+){1,2}$/.test(token) && isMdDestBeforeAt(str, start)) return true;
+  if (/^\.\.(?:\/\.\.)*(?:\/(?!\.\.?(?:\/|$))[A-Za-z0-9_.-]+){1,2}$/.test(token) && isMdDestBeforeAt(str, start, mdCtx)) return true;
   if (/^\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(token)) return true;
   return false;
 }
@@ -599,20 +1066,30 @@ function textPrNumbers(text, { includeBareHash = false, isCommand = false } = {}
   const pullScan = maskCodeBrowserUrls(text)
     .replace(fullPrUrlPrefixRe, '\u0001');
   const getPathToken = createPathTokenTracker(pullScan);
+  const mdCtx = { validStarts: null };
   for (const m of pullScan.matchAll(/(?:\/|\b)pull\/(\d+)(?![A-Za-z0-9])/gi)) {
     const idx = m.index;
     const endIdx = idx + m[0].length;
     const hasLeadingSlash = m[0].startsWith('/');
     const isFullUrl = hasLeadingSlash && idx > 0 && pullScan[idx - 1] === '\u0001';
-    if (!isValidPullSuffixAt(pullScan, endIdx, isFullUrl, isCommand) || !isValidPullPrefixAt(pullScan, idx, endIdx, hasLeadingSlash, getPathToken)) continue;
+    if (!isValidPullSuffixAt(pullScan, endIdx, isFullUrl, isCommand) || !isValidPullPrefixAt(pullScan, idx, endIdx, hasLeadingSlash, getPathToken, mdCtx)) continue;
     const n = Number(m[1]);
     if (Number.isInteger(n) && n > 0) found.add(n);
   }
-  const freeText = text
+  const preSlashText = text
     .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>()[\]{}|]+/gi, '\0')
     .replace(/\bgithub\.com\/[^\s"'`<>()[\]{}|]+/gi, '\0')
     .replace(/(?<![\w/.-])[a-z0-9_.-]+\/[a-z0-9_.-]+#\d+\b/gi, '\0')
     .replace(/(?<=^|[\s"'`(])(?:--[Rr][Ee][Pp][Oo](?:=|[ \t]+)|-R(?:=|[ \t]*))['"]?[^/\s'");]+(?:\/[^/\s'");]+)+['"]?/g, '\0')
+    .replace(/[ \t]+/g, ' ');
+  const prListEnds = new Set();
+  for (const m of preSlashText.matchAll(priorPrListSpanRe)) {
+    const base = m.index;
+    for (const d of m[0].matchAll(/\d+/g)) {
+      prListEnds.add(base + d.index + d[0].length);
+    }
+  }
+  const freeText = preSlashText
     .replace(/(?<![A-Za-z0-9_#.-])[A-Za-z0-9_#.-]*\/[A-Za-z0-9_#./@-]*/g, (m, offset, str) => {
       if (m === '/') return m;
       const trail = m.match(/\.+$/)?.[0] ?? '';
@@ -622,19 +1099,9 @@ function textPrNumbers(text, { includeBareHash = false, isCommand = false } = {}
       const hasTrailEmpty = parts[parts.length - 1] === '';
       const nonEmpty = parts.slice(hasLeadEmpty ? 1 : 0, hasTrailEmpty ? parts.length - 1 : parts.length);
       if (!nonEmpty.length || nonEmpty.some(p => !p)) return '\0' + trail;
-      if (hasLeadEmpty) {
-        let b = offset;
-        while (b > 0 && (str[b - 1] === ' ' || str[b - 1] === '\t')) b--;
-        if (b === offset || !priorPrListRe.test(str.slice(Math.max(0, b - 256), b) + ' ')) return '\0' + trail;
-      }
-      if (hasTrailEmpty) {
-        if (trail || !nextPrItemAt(str, offset + m.length)) return '\0' + trail;
-        let b = offset;
-        while (b > 0 && (str[b - 1] === ' ' || str[b - 1] === '\t')) b--;
-        const beforeSlice = str.slice(Math.max(0, b - 256), b) + (b < offset ? ' ' : '');
-        if (!priorPrTrailRe.test(beforeSlice + core)) return '\0' + trail;
-      }
+      if (hasLeadEmpty && (offset === 0 || str[offset - 1] !== ' ' || !prListEnds.has(offset - 1))) return '\0' + trail;
       const endPos = offset + m.length;
+      if (hasTrailEmpty && (trail || !prListEnds.has(offset + core.length - 1) || !nextPrItemAt(str, endPos))) return '\0' + trail;
       const isPrList = nonEmpty.every((seg, i) => prSegRe.test(seg)
         || (i === nonEmpty.length - 1 && !hasTrailEmpty && !trail && (
           (/^prs?$/i.test(seg) && hasPrNumAfterAt(str, endPos))
@@ -674,13 +1141,14 @@ function handoffMentionedRepos(h) {
       }
     }
     const pullScan = scanText.replace(fullPrUrlPrefixRe, '\u0001');
+    const mdCtx = { validStarts: null };
     for (const m of pullScan.matchAll(/(?<![A-Za-z0-9_./-])\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)(?![A-Za-z0-9])/gi)) {
       if (isValidPullSuffixAt(pullScan, m.index + m[0].length, false, isCommand)) {
         repos.add(m[1].toLowerCase());
       }
     }
     for (const m of pullScan.matchAll(/(?<![A-Za-z0-9_./-])(?:\.\.\/)+(?!\.\.?\/)([A-Za-z0-9_.-]+)\/(?!\.\.?\/)([A-Za-z0-9_.-]+)\/pull\/(\d+)(?![A-Za-z0-9])/gi)) {
-      if (isMdDestBeforeAt(pullScan, m.index) && isValidPullSuffixAt(pullScan, m.index + m[0].length, false, isCommand)) {
+      if (isMdDestBeforeAt(pullScan, m.index, mdCtx) && isValidPullSuffixAt(pullScan, m.index + m[0].length, false, isCommand)) {
         repos.add(`${m[1]}/${m[2]}`.toLowerCase());
       }
     }
@@ -696,8 +1164,9 @@ function handoffRelativeRepoNames(h) {
   for (const [field, isCommand] of handoffFields(h)) {
     if (typeof field !== 'string' || !field) continue;
     const pullScan = maskCodeBrowserUrls(field).replace(fullPrUrlPrefixRe, '\u0001');
+    const mdCtx = { validStarts: null };
     for (const m of pullScan.matchAll(/(?<![A-Za-z0-9_./-])(?:\.\.\/)+(?!\.\.?\/)([A-Za-z0-9_.-]+)\/pull\/(\d+)(?![A-Za-z0-9])/gi)) {
-      if (isMdDestBeforeAt(pullScan, m.index) && isValidPullSuffixAt(pullScan, m.index + m[0].length, false, isCommand)) {
+      if (isMdDestBeforeAt(pullScan, m.index, mdCtx) && isValidPullSuffixAt(pullScan, m.index + m[0].length, false, isCommand)) {
         names.add(m[1].toLowerCase());
       }
     }
