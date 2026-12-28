@@ -3056,3 +3056,59 @@ test('merged guard: a merge retires deferred rounds before an offline restart', 
   assert.deepEqual((await step({ send, listPrs: async () => [] }))[0].mail, []);
   assert.equal(sends, 1);
 });
+
+test('review followup: default notification budget never limits worker reviews across providers', async t => {
+  for (const via of ['codex', 'claude', 'antigravity', 'grok']) {
+    const { dir, put, configure, request, step } = fixture(t);
+    configure([{ ...route, via, agents: [via], conversation: 'session', reviewPool: pool }]);
+    mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+    put('wake/reviews/audit.json', { day: new Date().toISOString().slice(0, 10), sent: 40, items: {} });
+    request('pr27-new', { toAgent: via });
+    const [row] = await step({}, { 'dry-run': true, 'review-only': true });
+    assert.equal(row.reviews[0].state, 'ready', via);
+  }
+});
+
+test('review followup: pooled offline delivery holds later rounds even with legacy receipt metadata', async t => {
+  const { dir, put, request, step } = fixture(t);
+  put('wake.json', { repo: 'example/repo', targets: [{ ...route, reviewPool: { ...pool, maxPerDay: 1 } }], options: { quietSec: 0 } });
+  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+  put('wake/reviews/audit.json', { day: new Date().toISOString().slice(0, 10), sent: 1, items: {} });
+  request('pr27-first');
+  const deps = { listPrs: async () => [] };
+  assert.deepEqual((await step(deps))[0].mail, ['pr27-first']);
+  request('pr27-next', { commitSha: other });
+  const held = async () => assert.ok(!(await step(deps, { 'dry-run': true }))[0].mail.includes('pr27-next'));
+  await held();
+  const memory = JSON.parse(readFileSync(join(dir, 'wake/audit.json')));
+  const item = Object.values(memory.items)[0];
+  delete item.pr;
+  delete item.prRepo;
+  item.resume = 'failed';
+  put('wake/audit.json', memory);
+  await held();
+});
+
+test('review followup: a failed resume holds later batches in the same pass', async t => {
+  const { put, request, step } = fixture(t);
+  put('wake.json', { repo: 'example/repo', targets: [route], options: { quietSec: 0 } });
+  for (let i = 0; i < 120; i++) request('pr27-round-' + i, { commitSha: (i+1).toString(16).padStart(40, '0'), goal: 'Review PR #27 ' + 'x'.repeat(650) });
+  let calls = 0;
+  const [row] = await step({ listPrs: async () => [], send: async () => { calls++; return { queued: true, resume: 'failed' }; } });
+  assert.equal(calls, 1);
+  assert.ok(row.mail.length < 120);
+});
+
+test('review followup: pinned report scope survives supersession without joining adjacent digits', async t => {
+  const { put, request, step } = fixture(t);
+  const title = 'PR #18 SHA-pinned re-review on aaaaaaaa (428/428 pass): ';
+  const id = 'pr18-rereview101-codex-aaaaaaaa';
+  const example = '(fixing github.com/pull/2/pull/18)';
+  const h = { id, mode: 'review', fromAgent: 'alice', toAgent: 'codex', commitSha: sha };
+  assert.equal(reviewHandoffPr({ ...h, goal: title + 'PR #1' + example + '8' }, 'example/repo'), null);
+  put('wake.json', { repo: 'example/repo', targets: [{ ...route, reviewPool: pool }], options: { quietSec: 0 } });
+  request(id, { goal: title + example, createdAt: new Date(Date.now() - 2000).toISOString() });
+  request('pr18-current', { commitSha: other });
+  const [row] = await step({ listPrs: async () => [{ number: 18, state: 'OPEN', headRefOid: other }] }, { 'dry-run': true });
+  assert.equal(row.reviews.find(r => r.sha === sha)?.state, 'superseded');
+});

@@ -765,7 +765,7 @@ export function selectReceiptBatch(target, dir, cli, due, maxChars = MAX_RECEIPT
 // identities nor the target conversation, so obsolete legacy fields are cleared while preserving daily
 // quota (`day`/`sent`) and any unflushed `pendingLimitAccepted` recovery markers. Set `target.since`
 // on the route to bound pre-cutover work if zero replay is desired during upgrade.
-async function receiptPass({ dir, path, target, receiptTarget = target, board, openPrHeads, prs = [], globalRecord = null, reviews = [], options, now, config, dry, send }) {
+async function receiptPass({ dir, path, target, receiptTarget = target, board, snapshot, openPrHeads, prs = [], globalRecord = null, reviews = [], options, now, config, dry, send }) {
   const isArchitect = Boolean(target.architect);
   const sessionId = receiptSessionId(receiptTarget);
   const successAction = (a) => isArchitect ? (a === 'resume_failed' ? 'resume_failed' : 'send') : a;
@@ -931,12 +931,34 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, o
   // A verified live HEAD can supersede an ordinary queue entry.
   const validRepo = typeof config?.repo === 'string' && /^[\w.-]+\/[\w.-]+$/.test(config.repo) ? config.repo.toLowerCase() : null;
   const queuedPrs = new Set();
+  const prKey = (to, pr) => JSON.stringify([to, pr]);
+  const held = m => {
+    if (!queuedPrs.size || m.kind !== 'handoff') return false;
+    const pr = reviewHandoffPr(handoffByAck.get(m.ack), validRepo);
+    return pr && queuedPrs.has(prKey(m.to, pr));
+  };
   if (validRepo) {
+    // Pool scheduling removes dispatched originals from the delivery list.
+    // Recover legacy scope only from the same live, session-bound handoff.
+    const originals = new Map();
+    for (const h of snapshot.handoffs) {
+      if (!target.agents.includes(h.toAgent) || !['review', 'blind-review'].includes(h.mode)) continue;
+      const ack = receiptAckId(receiptTarget, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent);
+      if (items[ack]?.queued) originals.set(ack, h);
+    }
+    const superseded = new Set(reviews.filter(r => r.state === 'superseded').flatMap(r => r.ids));
     for (const [ack, item] of Object.entries(items)) {
-      if (item.queued && !['confirmed', 'reviewed'].includes(item.state)
-          && item.prRepo?.toLowerCase() === validRepo && item.pr
-          && (item.resume === 'failed' || (!openPrHeads?.has(item.pr) && handoffByAck.has(ack)))
-          && receiptMatchesSession(ack, item, receiptTarget)) queuedPrs.add(JSON.stringify([item.to, item.pr]));
+      if (!item.queued || ['confirmed', 'reviewed'].includes(item.state)
+          || !receiptMatchesSession(ack, item, receiptTarget)
+          || (item.prRepo && item.prRepo.toLowerCase() !== validRepo)) continue;
+      const h = originals.get(ack);
+      const live = h && !isHandoffSnapshotStale(h, snapshot.handoffPaths);
+      const pr = item.prRepo && item.pr ? item.pr
+        : (live && item.pr === undefined ? reviewHandoffPr(h, validRepo) : null);
+      if (!pr) continue;
+      if (item.resume === 'failed' || (live && !superseded.has(item.id) && !openPrHeads?.has(pr))) {
+        queuedPrs.add(prKey(item.to, pr));
+      }
     }
   }
   const due = [];
@@ -950,12 +972,10 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, o
       id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt), session: sessionId,
     })) continue;
     if (!entry || (entry.state === 'failed' && now - entry.at >= options.retryMin * 60000)) {
-      if (validRepo && m.kind === 'handoff') {
-        const pr = reviewHandoffPr(handoffByAck.get(ack), validRepo);
-        if (pr && queuedPrs.has(JSON.stringify([m.to, pr]))) continue;
-      }
+      const candidate = { ...m, ack };
+      if (held(candidate)) continue;
       seenDueAcks.add(ack);
-      due.push({ ...m, ack });
+      due.push(candidate);
     }
   }
   // Architect PR-throttling state is stored in `memory.architectPr`, completely separate from legacy
@@ -1090,7 +1110,7 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, o
         }
         return false;
       }
-      if (isStaleHandoff(m)) return false;
+      if (isStaleHandoff(m) || held(m)) return false;
     }
     return true;
   };
@@ -1216,6 +1236,9 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, o
             item.state = action;
             // Retain limitFallbackId on queued/unconfirmed/unknown receipts until ACK (or review) so a newer
             // same-SHA sibling cannot bypass an outstanding unacknowledged delivery if the original ages out or disappears.
+          }
+          if (item.queued && item.pr && (item.resume === 'failed' || !openPrHeads?.has(item.pr))) {
+            queuedPrs.add(prKey(item.to, item.pr));
           }
           settledEntries[m.ack] = item;
         }
@@ -1527,7 +1550,7 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
         };
       } else if (receiptTarget) {
         const delivery = await receiptPass({
-          dir, path, target, receiptTarget, board, openPrHeads,
+          dir, path, target, receiptTarget, board, snapshot, openPrHeads,
           prs: target.architect ? prs : [],
           globalRecord: target.architect ? json(join(home, 'global.json'), null) : null,
           reviews,

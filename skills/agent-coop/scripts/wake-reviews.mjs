@@ -1189,10 +1189,10 @@ function scopedReviewRequest(h) {
   // Mask only incidental examples. Preserve any other PR or repository
   // references, including those following the report, as possible conflicts.
   const summary = report
-    .replace(/\bmerged origin\/main PR #\d+ cleanly\b/gi, '')
-    .replace(/\b(?:does not|never) (?:invent|infer|detect|match) PR #?\d+\b/gi, '')
-    .replace(/\(fixing github\.com\/pull\/\d+\/pull\/\d+\)/gi, '')
-    .replace(/\bpreserving PR\d+(?:\/PR\d+)+(?: and PR\d+(?:\/PR\d+)+)* multi-PR conflicts\b/gi, '');
+    .replace(/\bmerged origin\/main PR #\d+ cleanly\b/gi, ' ')
+    .replace(/\b(?:does not|never) (?:invent|infer|detect|match) PR #?\d+\b/gi, ' ')
+    .replace(/\(fixing github\.com\/pull\/\d+\/pull\/\d+\)/gi, ' ')
+    .replace(/\bpreserving PR\d+(?:\/PR\d+)+(?: and PR\d+(?:\/PR\d+)+)* multi-PR conflicts\b/gi, ' ');
   return { ...h, goal: title[0] + summary };
 }
 
@@ -1452,7 +1452,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
   const handoffExplicitRepo = h => {
     const prRepo = receiptByKey.get(handoffKey(h))?.prRepo;
     if (typeof prRepo === 'string' && prRepo) return prRepo.toLowerCase();
-    const mentioned = handoffMentionedRepos(h);
+    const mentioned = handoffMentionedRepos(scopedReviewRequest(h));
     return mentioned.size === 1 ? [...mentioned][0] : null;
   };
   const effectiveRepoFor = h => validRepo ?? handoffExplicitRepo(h);
@@ -1461,12 +1461,12 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     if (typeof targetRepo !== 'string' || !targetRepo) return false;
     if (isReceiptRepoMismatch(receiptByKey.get(handoffKey(h)), targetRepo)) return true;
     const lower = targetRepo.toLowerCase();
-    for (const r of handoffMentionedRepos(h)) {
+    for (const r of handoffMentionedRepos(scopedReviewRequest(h))) {
       if (r !== lower) return true;
     }
     const expectedName = lower.split('/')[1];
     if (expectedName) {
-      for (const name of handoffRelativeRepoNames(h)) {
+      for (const name of handoffRelativeRepoNames(scopedReviewRequest(h))) {
         if (name !== expectedName) return true;
       }
     }
@@ -1489,7 +1489,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     return true;
   };
   const scopedPrInfo = (h, groupHasExplicit = false) =>
-    isHandoffRepoMismatch(h) ? { kind: 'conflict' } : handoffPrInfo(h, groupHasExplicit, repo);
+    isHandoffRepoMismatch(h) ? { kind: 'conflict' } : handoffPrInfo(scopedReviewRequest(h), groupHasExplicit, repo);
   const timestamp = h => Date.parse(h.createdAt) || 0;
   const sortedHandoffs = [...board.handoffs].sort((a, b) => timestamp(a) - timestamp(b));
   const anchorCache = new Map();
@@ -3243,7 +3243,9 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     if (Object.keys(state.superseded).length === 0) delete state.superseded;
   }
   const previousItems = previous.items ?? {};
-  const maxPerDay = target.reviewPool.maxPerDay ?? options.maxPerDay;
+  // Only explicit quotas govern reviews. The default notification budget
+  // is independent of provider, worker count and review volume.
+  const maxPerDay = target.reviewPool.maxPerDay ?? config?.options?.maxPerDay ?? Infinity;
   const pickFallbackHandoff = (list) => {
     const candidates = waitingFor ? list.filter(h => waitingFor.includes(h.toAgent)) : list;
     if (!candidates.length) return null;
