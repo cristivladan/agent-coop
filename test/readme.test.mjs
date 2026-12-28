@@ -96,12 +96,21 @@ test("README Quick Start separates author and independent reviewer steps and pin
     );
   }
 
-  // Author block must chain git push fail-closed before requesting review via SHA-pinned handoff
+  // Author block must verify the active branch, chain prerequisites fail-closed with &&,
+  // and push the exact REVIEW_SHA commit to the destination ref before requesting review
   const authorHandoffBlock = codeBlocks.find(
     (b) => b.includes("handoff write") && b.includes("--mode review") && b.includes("--sha"),
   );
   assert.ok(authorHandoffBlock, "README must show author requesting review with 'handoff write --mode review --sha'");
-  assert.match(authorHandoffBlock, /git push\b[^\n]*&&\s*REVIEW_SHA=\$\(git rev-parse --verify HEAD\)\s*&&/);
+  assert.doesNotMatch(
+    authorHandoffBlock,
+    /git push(?:\s+-u)?\s+origin feat\/parser\b/,
+    "Author snippet must push the resolved REVIEW_SHA explicitly rather than a branch name that could differ from HEAD",
+  );
+  assert.match(
+    authorHandoffBlock,
+    /test "\$\(git branch --show-current\)" = "feat\/parser"\s*&&[\s\S]*init --team\s*&&[\s\S]*claim\b[\s\S]*&&[\s\S]*run\b[\s\S]*--slot heavy[\s\S]*&&[\s\S]*preflight\b[\s\S]*&&[\s\S]*REVIEW_SHA=\$\(git rev-parse --verify HEAD\)\s*&&[\s\S]*git push origin "\$REVIEW_SHA:refs\/heads\/feat\/parser"\s*&&[\s\S]*handoff write[\s\S]*--sha "\$REVIEW_SHA"[\s\S]*&&[\s\S]*release\b/,
+  );
 
   // Independent reviewer block must initialize $coop, read handoff, use a quoted verdict variable, and pin --sha
   const reviewerBlock = codeBlocks.find((b) => b.includes("review record"));

@@ -114,9 +114,11 @@ Requires **Node.js >= 20** and Git with `git merge-tree --write-tree`. Keep this
 
 ```bash
 npx skills add cristivladan/agent-coop
+# Or clone the repository once (keep it separate from your product repo):
+git clone https://github.com/cristivladan/agent-coop.git "$HOME/agent-coop"
 ```
 
-Or clone it once and copy [skills/agent-coop](skills/agent-coop) (keep `scripts/` and `references/` together):
+Or copy [skills/agent-coop](skills/agent-coop) (keep `scripts/` and `references/` together):
 
 | Client | Skill folder | Optional rules / snippets |
 | --- | --- | --- |
@@ -126,24 +128,22 @@ Or clone it once and copy [skills/agent-coop](skills/agent-coop) (keep `scripts/
 
 ### 3. Run your first coordinated workflow
 
-**Author session (in the author's own `git worktree`):**
+**Author session (in the author's own `git worktree` on branch `feat/parser`):**
 
 ```bash
-git clone https://github.com/cristivladan/agent-coop.git "$HOME/agent-coop"
 coop="$HOME/agent-coop/skills/agent-coop/scripts/coop.mjs"
 # PowerShell: $coop = "$HOME/agent-coop/skills/agent-coop/scripts/coop.mjs"
 
-# Once per repo (--team enables shared ownership, grouped Draft PRs & human arbitration):
-node "$coop" init --team
-
-# Reserve paths, run tests in the heavy slot, check merge conflicts, and release:
-node "$coop" claim --agent codex --branch feat/parser --feature parser --files "src/parser,test/parser"
-node "$coop" run --agent codex --slot heavy -- npm test
-node "$coop" preflight --target origin/main   # checks committed state in memory
-node "$coop" release --agent codex
-
-# After pushing your branch and opening a Draft PR, request independent review pinned to that exact SHA:
-git push -u origin feat/parser && REVIEW_SHA=$(git rev-parse --verify HEAD) && \
+# Run in your feat/parser worktree after committing your changes (fail-closed at every step):
+# verifies active branch, initializes --team, claims scope, runs heavy tests & preflight,
+# pushes that exact HEAD commit to feat/parser, requests SHA-pinned review, then releases claim:
+test "$(git branch --show-current)" = "feat/parser" && \
+  node "$coop" init --team && \
+  node "$coop" claim --agent codex --branch feat/parser --feature parser --files "src/parser,test/parser" && \
+  node "$coop" run --agent codex --slot heavy -- npm test && \
+  node "$coop" preflight --target origin/main && \
+  REVIEW_SHA=$(git rev-parse --verify HEAD) && \
+  git push origin "$REVIEW_SHA:refs/heads/feat/parser" && \
   node "$coop" handoff write \
     --id "pr42-review-claude-${REVIEW_SHA:0:8}" \
     --from codex \
@@ -151,7 +151,8 @@ git push -u origin feat/parser && REVIEW_SHA=$(git rev-parse --verify HEAD) && \
     --mode review \
     --sha "$REVIEW_SHA" \
     --goal "Review Draft PR #42 diff and parser tests" \
-    --files "src/parser,test/parser"
+    --files "src/parser,test/parser" && \
+  node "$coop" release --agent codex
 ```
 
 **Independent reviewer session (in the reviewer's own `git worktree` — never run by the author):**
