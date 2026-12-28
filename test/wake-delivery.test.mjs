@@ -7466,3 +7466,149 @@ test('regression: dry-run excludes recovered ACKs from unresolved fallback track
     }
   }
 });
+
+test('regression: queued settlement retains limitFallbackId until ACK so disappearing or expired original holds newer same-SHA sibling on healthy and damaged logs', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-keep-lfi', via: 'antigravity', conversation: 'conv-keep-lfi', agents: ['antigravity'], directOnly: true }, ns: ['antigravity', 'conv-keep-lfi'], reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-keep-lfi', via: 'codex', thread: 'thread-keep-lfi', agents: ['codex'], directOnly: true }, ns: 'thread-keep-lfi', reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    for (const reason of ['disappeared', 'expired']) {
+      const { dir, put } = fixture(t);
+      const now = Date.now();
+      const sha = reason === 'disappeared' ? '1'.repeat(40) : '2'.repeat(40);
+      const route = {
+        ...a.route,
+        reviewPool: { reviewer: a.reviewer, maxParallel: 2, base: 'origin/main', maxPerDay: 5, since: new Date(now - 10_000).toISOString() },
+      };
+      put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      const created1 = new Date(now - 2 * 3600_000).toISOString();
+      put('handoffs/orig-q.json', { id: 'orig-q', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: sha, createdAt: created1, goal: 'Original queued pre-pool review' });
+
+      let sends = 0;
+      const [p1] = (await wake.pass(dir, {}, { send: async () => { sends++; return { queued: true }; } })).report;
+      assert.equal(p1.action, 'queued');
+      assert.deepEqual(p1.mail, ['orig-q']);
+      assert.equal(sends, 1);
+
+      // Original either disappears from handoffs/ OR crosses maxAgeHours while its receipt remains queued!
+      if (reason === 'disappeared') {
+        rmSync(join(dir, 'handoffs/orig-q.json'));
+      } else {
+        // Reduce maxAgeHours to 1h so orig-q (-2h) crosses maxAgeHours while its queued receipt (at: now) is still fresh.
+        put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 1 } }));
+      }
+      put('handoffs/sib-q.json', { id: 'sib-q', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: sha, createdAt: new Date(Date.now() + 5000).toISOString(), goal: 'Newer same-SHA sibling before ACK' });
+
+      // Healthy reviews.jsonl: MUST hold sib-q (both dry-run and live) while orig-q receipt is still queued!
+      const [dryHealthy] = (await wake.pass(dir, { 'dry-run': true }, {})).report;
+      assert.equal(dryHealthy.action, 'queued', `${a.label}/${reason}: dry-run healthy must hold sib-q before ACK`);
+      assert.deepEqual(dryHealthy.mail, ['orig-q']);
+      let poolLaunches = 0;
+      const [liveHealthy] = (await wake.pass(dir, {}, {
+        send: async () => { sends++; return { queued: true }; },
+        session: async () => { poolLaunches++; return JSON.stringify({ sha, verdict: 'approve', summary: 'dup' }); },
+      })).report;
+      assert.equal(sends, 1, `${a.label}/${reason}: healthy pass must NOT send sib-q while orig-q is still queued`);
+      assert.equal(poolLaunches, 0);
+      assert.equal(liveHealthy.action, 'queued');
+
+      // Damaged reviews.jsonl: MUST ALSO hold sib-q while orig-q receipt is still queued!
+      put('reviews.jsonl', '{broken\n');
+      const [liveDamaged] = (await wake.pass(dir, {}, { send: async () => { sends++; return { queued: true }; } })).report;
+      assert.equal(sends, 1, `${a.label}/${reason}: damaged reviews.jsonl must NOT send sib-q while orig-q is still queued`);
+      assert.equal(liveDamaged.action, 'queued');
+      put('reviews.jsonl', '');
+
+      // Once orig-q receives a valid ACK, sib-q MUST be delivered on primary (dry-run and live agree) and limitFallbackId cleared!
+      const ack1 = 'wake-ack-' + createHash('sha256')
+        .update(JSON.stringify([a.ns, 'handoff', 'orig-q', created1, a.fromAgent, a.reviewer]))
+        .digest('hex').slice(0, 16);
+      put(`handoffs/${ack1}.json`, { id: ack1, fromAgent: a.reviewer, toAgent: a.fromAgent, mode: 'ack', createdAt: new Date(Date.now() + 1000).toISOString(), goal: 'Received orig-q' });
+
+      const [dryAfterAck] = (await wake.pass(dir, { 'dry-run': true }, {})).report;
+      assert.equal(dryAfterAck.action, 'send', `${a.label}/${reason}: dry-run after ACK must plan sib-q`);
+      assert.deepEqual(dryAfterAck.mail, ['sib-q']);
+      const [liveAfterAck] = (await wake.pass(dir, {}, {
+        send: async () => { sends++; return { queued: true }; },
+        session: async () => { poolLaunches++; return JSON.stringify({ sha, verdict: 'approve', summary: 'dup' }); },
+      })).report;
+      assert.equal(poolLaunches, 0);
+      assert.equal(sends, 2);
+      assert.equal(liveAfterAck.action, 'queued');
+      assert.deepEqual(liveAfterAck.mail, ['sib-q']);
+      const mem = JSON.parse(readFileSync(join(dir, 'wake/' + a.route.name + '.json'), 'utf8'));
+      assert.equal(mem.items?.[ack1]?.limitFallbackId, undefined, `${a.label}/${reason}: ACK flush must clear limitFallbackId on orig-q`);
+    }
+  }
+});
+
+test('regression: manual wait with damaged reviews.jsonl applies receipt ACK recovery and returns newer same-SHA follow-up instead of acknowledged original on Antigravity and Codex', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-wait-dmg', via: 'antigravity', conversation: 'conv-wait-dmg', agents: ['antigravity'], directOnly: true }, ns: ['antigravity', 'conv-wait-dmg'], reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-wait-dmg', via: 'codex', thread: 'thread-wait-dmg', agents: ['codex'], directOnly: true }, ns: 'thread-wait-dmg', reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    const { dir, put, cli } = fixture(t);
+    const now = Date.now();
+    const sha = 'f'.repeat(40);
+    const route = {
+      ...a.route,
+      reviewPool: { reviewer: a.reviewer, maxParallel: 2, base: 'origin/main', maxPerDay: 1 },
+    };
+    put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+    mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+    writeFileSync(join(dir, 'wake/reviews/' + a.route.name + '.json'), JSON.stringify({ day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} }));
+    const created1 = new Date(now - 30_000).toISOString();
+    put('handoffs/dmg-orig.json', { id: 'dmg-orig', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: sha, createdAt: created1, goal: 'Ambiguous original delivery' });
+
+    // Pass 1: ambiguous error -> state:'unknown' retaining limitFallbackId.
+    const [p1] = (await wake.pass(dir, {}, { send: async () => { throw new Error('ambiguous timeout'); } })).report;
+    assert.equal(p1.action, 'unknown');
+    const afterP1 = Date.now();
+    await new Promise(r => setTimeout(r, 25));
+
+    // Damage reviews.jsonl, add newer same-SHA follow-up dmg-followup, then write valid ACK for dmg-orig (with a later agent event, all <= Date.now()!).
+    put('reviews.jsonl', '{broken\n');
+    const ack1 = 'wake-ack-' + createHash('sha256')
+      .update(JSON.stringify([a.ns, 'handoff', 'dmg-orig', created1, a.fromAgent, a.reviewer]))
+      .digest('hex').slice(0, 16);
+    const followupTs = new Date(afterP1 + 5).toISOString();
+    const ackTs = new Date(Date.now()).toISOString();
+    put('handoffs/dmg-followup.json', { id: 'dmg-followup', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: sha, createdAt: followupTs, goal: 'Newer same-SHA follow-up' });
+    put(`handoffs/${ack1}.json`, { id: ack1, fromAgent: a.reviewer, toAgent: a.fromAgent, mode: 'ack', createdAt: ackTs, goal: 'Received dmg-orig' });
+    await new Promise(r => setTimeout(r, 10));
+
+    // Dry-run and manual wait (both before and after later agent events) MUST select dmg-followup and NOT dmg-orig!
+    const [dryDamaged] = (await wake.pass(dir, { 'dry-run': true }, {})).report;
+    assert.equal(dryDamaged.action, 'send');
+    assert.deepEqual(dryDamaged.mail, ['dmg-followup']);
+
+    const waitOutNoEvents = cli(script, 'wait', '--agent', a.reviewer, '--max-min', '0.001');
+    assert.match(waitOutNoEvents, /dmg-followup/, `${a.label}: manual wait with damaged reviews.jsonl must return dmg-followup without events`);
+    assert.doesNotMatch(waitOutNoEvents, /dmg-orig/, `${a.label}: manual wait with damaged reviews.jsonl must NOT return acknowledged dmg-orig`);
+
+    put('events.jsonl', JSON.stringify({ type: 'handoff_written', fromAgent: a.reviewer, ts: ackTs }) + '\n');
+    const waitOut = cli(script, 'wait', '--agent', a.reviewer, '--max-min', '0.001');
+    assert.match(waitOut, /dmg-followup/, `${a.label}: manual wait with damaged reviews.jsonl must return newer follow-up dmg-followup even after ACK event`);
+    assert.doesNotMatch(waitOut, /dmg-orig/, `${a.label}: manual wait with damaged reviews.jsonl must NOT return already-ACKed dmg-orig`);
+  }
+});

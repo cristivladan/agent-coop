@@ -561,7 +561,7 @@ function resolveLiveAck(dir, id, acks, handoffPaths) {
   return (current?.mode === 'ack' && current.id === id) ? current : null;
 }
 
-function splitForDelivery(dir, board, target, now, options, openPrHeads, repo, fallbackCoverage = null) {
+function splitForDelivery(dir, board, target, now, options, openPrHeads, repo, fallbackCoverage = null, waitingFor = null) {
   const sessionId = receiptSessionId(target);
   const persistedSuperseded = target.reviewPool ? savedSuperseded(dir, target) : undefined;
   // Revalidate handoffs addressed to this route against disk before review-pool scheduling or delivery,
@@ -610,6 +610,7 @@ function splitForDelivery(dir, board, target, now, options, openPrHeads, repo, f
     trackedItems: items,
     ackFor,
     fallbackCoverage,
+    waitingFor,
   });
 }
 
@@ -793,6 +794,7 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
       if (item.state !== 'reviewed' && board.resolved.has(deliveryKey(item))) {
         item.state = 'reviewed';
         delete item.reason;
+        delete item.limitFallbackId;
         dirty = true;
       } else if (['queued', 'resumed', 'sending'].includes(item.state) && now - item.at >= options.retryMin * 60000) {
         // A pool may already own the underlying handoff. Age every receipt
@@ -984,6 +986,7 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
         if (items[m.ack]) {
           items[m.ack].state = 'reviewed';
           delete items[m.ack].reason;
+          delete items[m.ack].limitFallbackId;
           dirty = true;
         }
         return false;
@@ -1106,9 +1109,8 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
           } else {
             delete item.reason;
             item.state = action;
-            // Settlement records pendingLimitAccepted atomically on confirmed delivery; keep limitFallbackId only on ambiguous 'unknown'
-            // exits so a subsequent valid ACK can still recover primary acceptance.
-            if (action !== 'unknown') delete item.limitFallbackId;
+            // Retain limitFallbackId on queued/unconfirmed/unknown receipts until ACK (or review) so a newer
+            // same-SHA sibling cannot bypass an outstanding unacknowledged delivery if the original ages out or disappears.
           }
           settledEntries[m.ack] = item;
         }
@@ -1697,8 +1699,28 @@ async function main(argv) {
       const { snapshot, openPrHeads } = await reviewSnapshot(dir, targets, config, options);
       let board = wakeSnapshot(dir, snapshot);
       const warnings = [];
-      if (config && !board.reviewError) {
+      if (config) {
+        if (board.reviewError) warnings.push(board.reviewError);
         for (const target of targets) {
+          if (board.reviewError) {
+            const waitReceiptTarget = receiptIdentityTarget(target);
+            if (!waitReceiptTarget) continue;
+            try {
+              const waitMemory = readWakeMemory(join(dir, 'wake', target.name + '.json'), null);
+              const recovered = recoverAckedLimitFallbacks(dir, waitMemory, waitReceiptTarget, board, now);
+              const { confirmedLimitMeta, recoveredAckIds } = buildConfirmedLimitInfo(waitMemory, recovered, now);
+              const fallbackCoverage = target.reviewPool
+                ? readSessionFallbackCoverage(dir, target, waitReceiptTarget, confirmedLimitMeta, waitMemory?.items ?? {}, now, recoveredAckIds)
+                : null;
+              if (fallbackCoverage?.ledgerInvalid) {
+                warnings.push('Review state unavailable for ' + target.name + ' (inspect wake/reviews)');
+              }
+              board = splitForDelivery(dir, board, { ...target, reviewPool: undefined }, now, options, openPrHeads, config.repo, fallbackCoverage, agents);
+            } catch {
+              warnings.push('Delivery state unavailable for ' + target.name);
+            }
+            continue;
+          }
           if (!target.reviewPool || !wakeHealth(dir, target.name, now).service.startsWith('Running')) {
             board = splitReviews(board, target, now, options, { onlyVerdicts: true });
             continue;
