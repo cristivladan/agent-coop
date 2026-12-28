@@ -11582,3 +11582,147 @@ test('regression: acknowledged pre-cutover PR18 alongside lone active conflictin
     }
   }
 });
+
+test('regression: multi-PR evaluation clears saved-only PR17 on authoritative HEAD revert while filtering stale PR18 so next offline PR17 text follow-up is not suppressed', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-rev17-fil18', via: 'antigravity', conversation: 'conv-rev17-fil18', agents: ['antigravity'], directOnly: true }, ns: ['antigravity', 'conv-rev17-fil18'], reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-rev17-fil18', via: 'codex', thread: 'thread-rev17-fil18', agents: ['codex'], directOnly: true }, ns: 'thread-rev17-fil18', reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    for (const damaged of [false, true]) {
+      const { dir, put } = fixture(t);
+      const now = Date.now();
+      const shaA = 'a'.repeat(40);
+      const shaB = 'b'.repeat(40);
+      const shaC = 'c'.repeat(40);
+      const jobA = createHash('sha256').update(JSON.stringify([a.fromAgent, a.reviewer, shaA]).toLowerCase()).digest('hex');
+      const route = {
+        ...a.route,
+        reviewPool: { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 },
+      };
+      put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+      const ledgerPath = join(dir, 'wake/reviews/' + a.route.name + '.json');
+      put('reviews.jsonl', damaged ? '{broken\n' : '');
+      // Saved-only PR17 (original PR17 handoff expired!) + active plain + active stale PR18!
+      const rec17 = { pr: 17, currentSha: shaB, at: now - 15_000, supersededByAt: now - 15_000, aliases: { [a.reviewer]: now - 15_000 } };
+      put('wake/reviews/' + a.route.name + '.json', {
+        day: new Date(now).toISOString().slice(0, 10),
+        sent: 1,
+        items: {},
+        superseded: { [jobA]: rec17 },
+      });
+      const createdPlain = new Date(now - 20_000).toISOString();
+      put('handoffs/plain-rev17.json', { id: 'plain-rev17', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaA, createdAt: createdPlain, goal: 'Please check commit' });
+      put('handoffs/pr18-stale-rev17.json', { id: 'pr18-stale-rev17', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaA, prNumber: 18, createdAt: new Date(now - 18_000).toISOString(), goal: 'Stale PR18 A' });
+      put('handoffs/pr18-head-rev17.json', { id: 'pr18-head-rev17', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaC, prNumber: 18, createdAt: new Date(now - 5000).toISOString(), goal: 'Live HEAD PR18 C' });
+
+      // Pass 1 (live): PR #17 REVERTED back to shaA while PR #18 advanced to shaC!
+      const queriedPrs = [];
+      await wake.pass(dir, {}, {
+        send: async () => ({ queued: true }),
+        listPrs: async (_, nums) => {
+          queriedPrs.push(...(nums ?? []));
+          return [
+            { number: 17, state: 'OPEN', headRefOid: shaA },
+            { number: 18, state: 'OPEN', headRefOid: shaC },
+          ];
+        },
+      });
+      assert.equal(queriedPrs.includes(17), true, `${a.label}/damaged=${damaged}: pass 1 must query saved-only PR17 for revert check`);
+      const ledger = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+      assert.equal(ledger.superseded?.[jobA]?.pr, 18, `${a.label}/damaged=${damaged}: PR18 supersession must persist`);
+      assert.equal(ledger.superseded?.[jobA]?.byPr?.['17'], undefined, `${a.label}/damaged=${damaged}: reverted saved-only PR17 must be cleared`);
+
+      // Pass 2 (offline): acknowledge plain-rev17 from Pass 1, then send a valid text-only PR #17 follow-up!
+      await new Promise(r => setTimeout(r, 15));
+      const ackPlain = 'wake-ack-' + createHash('sha256')
+        .update(JSON.stringify([a.ns, 'handoff', 'plain-rev17', createdPlain, a.fromAgent, a.reviewer]))
+        .digest('hex').slice(0, 16);
+      put(`handoffs/${ackPlain}.json`, { id: ackPlain, fromAgent: a.reviewer, toAgent: a.fromAgent, mode: 'ack', createdAt: new Date(Date.now()).toISOString(), goal: 'ACK plain-rev17' });
+      await new Promise(r => setTimeout(r, 15));
+      put('handoffs/followup-17-offline.json', { id: 'followup-17-offline', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaA, createdAt: new Date(Date.now()).toISOString(), goal: 'Please review PR #17' });
+
+      const [offlineRow] = (await wake.pass(dir, { 'dry-run': true }, { listPrs: async () => { throw new Error('offline'); } })).report;
+      assert.equal(offlineRow.mail.includes('followup-17-offline'), true, `${a.label}/damaged=${damaged}: valid text-only PR17 follow-up must NOT be suppressed offline after PR17 HEAD revert`);
+    }
+  }
+});
+
+test('regression: acknowledged pre-cutover request without a post-cutover sibling updates persisted supersession on HEAD advance and clears on HEAD revert', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-solo-pre', via: 'antigravity', conversation: 'conv-solo-pre', agents: ['antigravity'], directOnly: true }, ns: ['antigravity', 'conv-solo-pre'], reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-solo-pre', via: 'codex', thread: 'thread-solo-pre', agents: ['codex'], directOnly: true }, ns: 'thread-solo-pre', reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    for (const damaged of [false, true]) {
+      for (const op of ['advance', 'revert']) {
+        const { dir, put } = fixture(t);
+        const now = Date.now();
+        const shaA = 'a'.repeat(40);
+        const shaC = 'c'.repeat(40);
+        const jobA = createHash('sha256').update(JSON.stringify([a.fromAgent, a.reviewer, shaA]).toLowerCase()).digest('hex');
+        const route = {
+          ...a.route,
+          since: new Date(now - 25_000).toISOString(),
+          reviewPool: { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 },
+        };
+        put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+        mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+        const ledgerPath = join(dir, 'wake/reviews/' + a.route.name + '.json');
+        put('reviews.jsonl', damaged ? '{broken\n' : '');
+        const savedRec18 = { pr: 18, currentSha: shaC, at: now - 15_000, supersededByAt: now - 15_000, aliases: { [a.reviewer]: now - 15_000 } };
+        put('wake/reviews/' + a.route.name + '.json', {
+          day: new Date(now).toISOString().slice(0, 10),
+          sent: 1,
+          items: {},
+          ...(op === 'revert' ? { superseded: { [jobA]: savedRec18 } } : {}),
+        });
+
+        // ONLY a pre-cutover ACKed PR18 on shaA (ZERO post-cutover siblings on shaA)!
+        const createdPre = new Date(now - 35_000).toISOString();
+        const ackPre = 'wake-ack-' + createHash('sha256')
+          .update(JSON.stringify([a.ns, 'handoff', 'pr18-solo-pre', createdPre, a.fromAgent, a.reviewer]))
+          .digest('hex').slice(0, 16);
+        put('handoffs/pr18-solo-pre.json', { id: 'pr18-solo-pre', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaA, prNumber: 18, createdAt: createdPre, goal: 'Solo pre-cutover ACKed PR18 A' });
+        put(`handoffs/${ackPre}.json`, { id: ackPre, fromAgent: a.reviewer, toAgent: a.fromAgent, mode: 'ack', createdAt: new Date(now - 30_000).toISOString(), goal: 'ACK pr18-solo-pre' });
+        if (op === 'advance') {
+          put('handoffs/pr18-solo-head.json', { id: 'pr18-solo-head', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaC, prNumber: 18, createdAt: new Date(now - 5000).toISOString(), goal: 'New HEAD PR18 C' });
+        }
+
+        const listPrs = async () => [{ number: 18, state: 'OPEN', headRefOid: op === 'advance' ? shaC : shaA }];
+        await wake.pass(dir, {}, { send: async () => ({ queued: true }), listPrs });
+        const ledger = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+        if (op === 'advance') {
+          assert.equal(ledger.superseded?.[jobA]?.pr, 18, `${a.label}/damaged=${damaged}/${op}: solo pre-cutover ACKed PR18 must persist supersession on HEAD advance`);
+        } else {
+          assert.equal(ledger.superseded?.[jobA], undefined, `${a.label}/damaged=${damaged}/${op}: solo pre-cutover ACKed PR18 must clear persisted supersession on HEAD revert`);
+        }
+
+        // Next offline pass: verify follow-up delivery/suppression matches persisted state!
+        if (op === 'advance') rmSync(join(dir, 'handoffs/pr18-solo-head.json'));
+        put('handoffs/followup-solo-post.json', { id: 'followup-solo-post', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaA, createdAt: new Date(now - 1000).toISOString(), goal: 'Follow up on PR #18' });
+        const [offlineRow] = (await wake.pass(dir, { 'dry-run': true }, { listPrs: async () => { throw new Error('offline'); } })).report;
+        assert.equal(offlineRow.mail.includes('followup-solo-post'), op === 'revert', `${a.label}/damaged=${damaged}/${op}: offline follow-up must ${op === 'revert' ? 'be delivered after revert' : 'stay suppressed after advance'}`);
+      }
+    }
+  }
+});

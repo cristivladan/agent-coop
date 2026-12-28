@@ -355,9 +355,9 @@ export function pendingReviewPrs(board, targets, now, options, repo, loadSuperse
     const { author, decided } = reviewIdentity(h, target, board.reviewed);
     if (decided) continue;
     let pr = reviewPr(h, repo);
-    if (!pr && target.reviewPool) {
-      // A plain follow-up may outlive the PR-prefixed request. The saved
-      // number(s) still need an open-head lookup to detect a revert.
+    if (target.reviewPool) {
+      // Saved superseded PRs on this SHA still need an open-head lookup
+      // to detect a revert even when another PR or plain follow-up arrives.
       if (!saved.has(target)) saved.set(target, loadSuperseded(target));
       const id = createHash('sha256').update(key(author, reviewerFor(target), h.commitSha)).digest('hex');
       const savedMap = savedPrMap(saved.get(target)?.[id]);
@@ -607,7 +607,15 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
       const sentAt = confirmedDispatch?.(h, jid);
       if (Number.isFinite(sentAt)) {
         confirmedThrough.set(id, Math.max(confirmedThrough.get(id) ?? 0, sentAt));
+        if (hasPool && created > globalCutoff && !fallbackCoverage?.ledgerInvalid && !groups.has(id)) {
+          groups.set(id, { id, author, reviewer, sha, handoffs: [], allHandoffs: [] });
+        }
         return false;
+      }
+      if (hasPool && created > globalCutoff && !fallbackCoverage?.ledgerInvalid
+          && (persistedSuperseded?.[jid] || fallbackCoverage?.superseded?.[jid] || openPrHeads?.size)
+          && !groups.has(id)) {
+        groups.set(id, { id, author, reviewer, sha, handoffs: [], allHandoffs: [] });
       }
       if (waitingFor?.includes(h.toAgent) && isTrackedDispatched(h)
           && !fallbackCoverage?.ledgerInvalid && !fallbackCoverage?.heldJobs?.has(jid)
@@ -660,6 +668,11 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     const explicitByAlias = new Map();
     const liveSupersededAliases = new Map();
     if (hasPool) {
+      if (!onlyVerdicts && !fallbackCoverage?.ledgerInvalid && openPrHeads?.size && hasValidRawSaved) {
+        for (const savedPr of savedPrMap(rawSavedEntry).keys()) {
+          if (openPrHeads.get(savedPr) === job.sha) addFallbackClear(jid, savedPr, null);
+        }
+      }
       // Superseding requires at least one handoff with an explicit/ID PR number (so incidental mentions like
       // 'Fix regression from PR #1151' never trigger supersession alone). Plain follow-ups with no PR ref and
       // text-only refs matching that exact PR remain compatible; any conflicting/multi-PR ref disables supersession.
