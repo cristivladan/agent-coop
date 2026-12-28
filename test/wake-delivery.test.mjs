@@ -14517,7 +14517,7 @@ test('regression: blob-adjacent emphasized PR URLs, newline Markdown destination
 });
 
 test('regression: trailing-slash URLs before sentence periods (pull/19/.), Markdown reference definitions ([second]: ../../../other/repo/pull/19), and fullwidth-comma blob+PR links work across both adapters', async (t) => {
-  const { extractPrNumber } = await import('../skills/agent-coop/scripts/wake-reviews.mjs');
+  const { extractPrNumber, reviewHandoffPr } = await import('../skills/agent-coop/scripts/wake-reviews.mjs');
   const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
   process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
   t.after(() => {
@@ -14525,7 +14525,7 @@ test('regression: trailing-slash URLs before sentence periods (pull/19/.), Markd
     else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
   });
 
-  // 1) Trailing-slash sentence periods, Markdown reference definitions, and Unicode-punctuation-separated blob+PR URLs MUST conflict.
+  // 1) Trailing-slash sentence periods, Markdown reference definitions (including multiline labels & CR whitespace), and Unicode-punctuation-separated blob+PR URLs MUST conflict.
   for (const goal of [
     'Review PR18 and https://github.com/owner/repo/pull/19/.',
     'Review PR18 and /pull/19/files/.',
@@ -14533,16 +14533,40 @@ test('regression: trailing-slash URLs before sentence periods (pull/19/.), Markd
     'Review PR18\n[second]: pull/19',
     'Review PR18\n[second]: <pull/19>',
     'Review PR18\n[second]:\n  ../../repo/pull/19',
+    'Review PR18\n[foo\nbar]: ../../fork/pull/19',
+    'Review PR18\n[foo\r\nbar]:\r\n  <../../fork/pull/19>',
     'Review https://github.com/owner/repo/pull/18\n[other]: ../../../other/repo/pull/18',
     'Review https://github.com/owner/repo/pull/18\n[other]: ../../another-repo/pull/18',
     'Review PR18 and https://github.com/owner/repo/blob/main/a.js\uFF0Chttps://github.com/owner/repo/pull/19',
     'Review PR18 and https://github.com/owner/repo/blob/main/a.js\u3001https://github.com/owner/repo/pull/19',
+    'Review PR18 and https://github.com/owner/repo/blob/main/a.js\u3002https://github.com/owner/repo/pull/19',
+    'Review PR18 and https://github.com/owner/repo/blob/main/a.js\uFF08https://github.com/owner/repo/pull/19\uFF09',
   ]) {
     assert.equal(extractPrNumber({ id: 'pr18-refdef', goal }), null, `expected conflict for: ${goal}`);
   }
 
-  // 2) Dot-segment traversal paths (/pull/2/files/../other.js, /pull/2/files/./other.js, /pull/2/files/..) and Unicode-comma blob filenames still do NOT invent PR 2.
-  assert.equal(extractPrNumber({ id: 'pr18-dot-keep', goal: 'Review PR18 (see https://github.com/owner/repo/blob/main/notes\uFF0Cpr2.md)', verifyCmd: 'node --test /pull/2/files/../other.js /pull/3/files/./other.js /pull/4/files/..' }), 18);
+  // Foreign-repo inline CR links & multiline reference labels MUST return null under repo='owner/repo'.
+  const baseReview = { id: 'pr18-check', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: '5'.repeat(40) };
+  for (const goal of [
+    'Review [other](\r../../../other/repo/pull/18)',
+    '[foo\nbar]: ../../fork/pull/18',
+    '[foo\r\nbar]:\r\n  <../../fork/pull/18>',
+    'Review https://github.com/other/repo/pull/18/files/.',
+  ]) {
+    assert.equal(reviewHandoffPr({ ...baseReview, goal }, 'owner/repo'), null, `expected foreign-repo conflict for: ${goal}`);
+  }
+
+  // 2) Dot-segment traversal paths (/pull/2/files/../other.js, verifyCmd ls /pull/2/files/.), blob paths with fullwidth parens (notes（draft）/pull/19), @ segments (examples/@/pull/2.patch), and Unicode-comma blob filenames MUST preserve PR18.
+  for (const hSpec of [
+    { goal: 'Review PR18 (see https://github.com/owner/repo/blob/main/notes\uFF0Cpr2.md)', verifyCmd: 'node --test /pull/2/files/../other.js /pull/3/files/./other.js /pull/4/files/..' },
+    { goal: 'Review PR18 (see https://github.com/owner/repo/blob/main/notes\uFF08draft\uFF09/pull/19)', verifyCmd: '' },
+    { goal: 'Review PR18 (see https://github.com/owner/repo/blob/main/examples/@/pull/2.patch)', verifyCmd: '' },
+    { goal: 'Review PR18', verifyCmd: 'ls /pull/2/files/.' },
+    { goal: 'Review PR18', verifyCmd: 'ls "/pull/2/files/." "/pull/3/files/.."' },
+  ]) {
+    assert.equal(extractPrNumber({ id: 'pr18-dot-keep', ...hSpec }), 18, `expected PR18 preserved for: ${hSpec.goal} | ${hSpec.verifyCmd}`);
+    assert.equal(reviewHandoffPr({ ...baseReview, ...hSpec }, 'owner/repo'), 18, `expected reviewHandoffPr=18 for: ${hSpec.goal} | ${hSpec.verifyCmd}`);
+  }
 
   const adapters = [
     { label: 'antigravity', route: { name: 'ag-refdef', via: 'antigravity', conversation: 'conv-refdef', agents: ['antigravity'], directOnly: true }, reviewer: 'antigravity', fromAgent: 'codex' },
@@ -14550,11 +14574,13 @@ test('regression: trailing-slash URLs before sentence periods (pull/19/.), Markd
   ];
 
   for (const a of adapters) {
-    // 1) All 3 regression families (including foreign /pull/18/files/. and foreign reference definitions) MUST stay preserved when local PR18 merges.
+    // 1) All regression families (including CR inline foreign links, multiline foreign ref defs, foreign /pull/18/files/., and fullwidth-comma blob+PR URLs) MUST stay preserved when local PR18 merges.
     for (const [idx, goal] of [
       'Review PR18 and https://github.com/owner/repo/pull/19/.',
       'Review PR18 and /pull/19/files/.',
       'Review https://github.com/other/repo/pull/18/files/.',
+      'Review [other](\r../../../other/repo/pull/18)',
+      'Review [foo bar]\n\n[foo\nbar]: ../../fork/pull/18',
       'Review PR18\n[second]: ../../../other/repo/pull/19',
       'Review [other]\n\n[other]: ../../../other/repo/pull/18',
       'Review [other]\n\n[other]: ../../another-repo/pull/18',
@@ -14578,6 +14604,30 @@ test('regression: trailing-slash URLs before sentence periods (pull/19/.), Markd
         listPrs: async () => [{ number: 18, state: 'MERGED', headRefOid: shaA, mergedAt: new Date(now - 5_000).toISOString() }],
       })).report;
       assert.deepEqual(dryRow.mail, [id], `${a.label} (${goal}): conflict/foreign request must NOT settle when only local owner/repo PR18 merges`);
+    }
+
+    // 2) Fullwidth-paren blob paths, @ blob segments, and verifyCmd dot-directory paths MUST allow merged local PR18 to settle cleanly.
+    for (const [idx, hSpec] of [
+      { goal: 'Review PR18 (see https://github.com/owner/repo/blob/main/notes\uFF08draft\uFF09/pull/19)', verifyCmd: '' },
+      { goal: 'Review PR18 (see https://github.com/owner/repo/blob/main/examples/@/pull/2.patch)', verifyCmd: '' },
+      { goal: 'Review PR18', verifyCmd: 'ls /pull/2/files/.' },
+    ].entries()) {
+      const { dir, put } = fixture(t);
+      const now = Date.now();
+      const shaA = '5'.repeat(39) + 'b';
+      const poolCfg = { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 };
+      put('wake.json', JSON.stringify({ repo: 'owner/repo', targets: [{ ...a.route, reviewPool: poolCfg }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+      put('wake/reviews/' + a.route.name + '.json', { day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} });
+      put(`handoffs/pr18-rd-ok-${idx}.json`, {
+        id: `pr18-rd-ok-${idx}`, fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review',
+        commitSha: shaA, createdAt: new Date(now - 10_000).toISOString(),
+        goal: hSpec.goal, verifyCmd: hSpec.verifyCmd,
+      });
+      const [dryRow] = (await wake.pass(dir, { 'dry-run': true }, {
+        listPrs: async () => [{ number: 18, state: 'MERGED', headRefOid: shaA, mergedAt: new Date(now - 5_000).toISOString() }],
+      })).report;
+      assert.deepEqual(dryRow.mail, [], `${a.label} (${hSpec.goal} | ${hSpec.verifyCmd}): merged PR18 must settle cleanly`);
     }
   }
 });
