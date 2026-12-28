@@ -250,10 +250,70 @@ function reviewable(h) {
 
 const handoffKey = h => deliveryKey({ id: h.id, from: h.fromAgent, to: h.toAgent, created: Date.parse(h.createdAt) });
 
-const codeBrowserUrlRe = /(?:https?:\/\/[^/\s#?]+|\bgithub\.com)\/[^/\s#?]+\/[^/\s#?]+\/(?:blob|tree|raw|edit|blame)\/(?:[^\s"'`<>()[\]{}|\p{Pi}\p{Pf}\p{Ps}\p{Pe}\p{P}]|[/._-]|(?!\p{Pi}|\p{Pf}|\p{Ps}|\p{Pe})\p{P}(?![*_~]{0,3}(?:(?:\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?\/pull\/|(?:\.{1,2}\/)+(?:[A-Za-z0-9_.-]+\/){0,2}pull\/|https?:\/\/|github\.com\/)))+/giu;
+const codeBrowserUrlRe = /(?:https?:\/\/[^/\s#?]+|\bgithub\.com)\/[^/\s#?]+\/[^/\s#?]+\/(?:blob|tree|raw|edit|blame)\/(?:[^\s"'`\u2018\u2019\u201A\u201C\u201D\u201E\u00AB\u00BB\u2039\u203A<>()[\]{}|,;—–\u2015\u3001\u3002\uFF0C\uFF1B\uFF1A\uFF08\uFF09\u300C\u300D\u300E\u300F\u3010\u3011]|[,;—–\u2015\u3001\uFF0C\uFF1B](?![*_~]{0,3}(?:(?:\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?\/pull\/|(?:\.{1,2}\/)+(?:[A-Za-z0-9_.-]+\/){0,2}pull\/|https?:\/\/|github\.com\/))|[\u3002\uFF1A\uFF08\uFF09\u300C\u300D\u300E\u300F\u3010\u3011](?![*_~]{0,3}(?:https?:\/\/|github\.com\/)))+/gi;
 const fullPrUrlPrefixRe = /(?:https?:\/\/(?:patch-diff\.githubusercontent\.com\/raw|[^/\s#?]+)|\bgithub\.com)\/([^/\s#?]+\/[^/\s#?]+)(?=\/pull\/\d+(?![A-Za-z0-9]))/gi;
-const pathSegStartRe = /^(?:[\p{L}\p{N}_@~+$%=(\[{\/-]|\.[\p{L}\p{N}_]|\.{1,2}\/|\.\.(?=$|\s)|[:!][\p{L}\p{N}_])/u;
-const mdDestBeforeRe = /(?:\]\(|(?:^|\n)[ \t]*\[[^\]\n]+\]:)[ \t]*(?:\r?\n[ \t]*)?<?$/;
+const pathSegStartRe = /^(?:[\p{L}\p{N}_@~+$%=(\[{\/-]|\.[\p{L}\p{N}_]|\.{1,2}\/|\.\.(?!\.)|[:!][\p{L}\p{N}_])/u;
+const cmdDotSegRe = /^\.(?!\.)/;
+const mdRefLinePrefixRe = /^ {0,3}(?:>(?: {0,4}|\t {0,3})|(?:[-+*]|\d{1,9}[.)])(?: {1,4}|\t {0,3}))*$/;
+const mdRefPrefixCharRe = /[ \t>0-9.*+)-]/;
+const handoffFields = h => [
+  [h.goal, false],
+  [h.notes, false],
+  [h.verifyCmd, true],
+  [h.verify, true],
+];
+function isMdDestBeforeAt(str, pos) {
+  let i = pos - 1;
+  if (i >= 0 && str[i] === '<') i--;
+  let j = i;
+  while (j >= 0 && /\s/.test(str[j])) j--;
+  if (j >= 1 && str[j] === '(' && str[j - 1] === ']') return true;
+  let k = i;
+  while (k >= 0 && (str[k] === ' ' || str[k] === '\t' || str[k] === '>')) k--;
+  if (k >= 0 && (str[k] === '\n' || str[k] === '\r')) {
+    if (str[k] === '\n' && k > 0 && str[k - 1] === '\r') k -= 2;
+    else k--;
+    while (k >= 0 && (str[k] === ' ' || str[k] === '\t')) k--;
+  } else {
+    k = i;
+    while (k >= 0 && (str[k] === ' ' || str[k] === '\t')) k--;
+  }
+  if (k < 2 || str[k] !== ':' || str[k - 1] !== ']') return false;
+  const closeIdx = k - 1;
+  let closeSlashes = 0;
+  for (let s = closeIdx - 1; s >= 0 && str[s] === '\\'; s--) closeSlashes++;
+  if (closeSlashes % 2 === 1) return false;
+  const minOpen = Math.max(0, closeIdx - 1000);
+  let open = closeIdx - 1;
+  while (open >= minOpen) {
+    open = str.lastIndexOf('[', open);
+    if (open < minOpen) return false;
+    let slashes = 0;
+    for (let s = open - 1; s >= 0 && str[s] === '\\'; s--) slashes++;
+    if (slashes % 2 === 0) break;
+    open--;
+  }
+  if (open < minOpen || open === closeIdx - 1) return false;
+  const label = str.slice(open + 1, closeIdx);
+  if (/(?:^|[^\\])(?:\\\\)*\]/.test(label) || /\n[ \t>]*\n/.test(label.replace(/\r\n?/g, '\n')) || !/\S/.test(label)) return false;
+  let lineStart = open - 1;
+  while (lineStart >= 0 && mdRefPrefixCharRe.test(str[lineStart])) lineStart--;
+  if (lineStart >= 0 && str[lineStart] !== '\n' && str[lineStart] !== '\r') return false;
+  return mdRefLinePrefixRe.test(str.slice(lineStart + 1, open));
+}
+function isNonSentenceDotAt(str, dotIdx) {
+  if (str[dotIdx] !== '.' || str[dotIdx + 1] === '.') return false;
+  let i = dotIdx + 1;
+  while (i < str.length && /[)"'`\]}>*_~\u2019\u201D\u00BB\u203A]/.test(str[i])) i++;
+  if (i >= str.length) return false;
+  let sawSpace = false;
+  while (i < str.length && (str[i] === ' ' || str[i] === '\t')) { sawSpace = true; i++; }
+  if (i >= str.length || str[i] === '\n' || str[i] === '\r') return false;
+  if (!sawSpace) return true;
+  while (i < str.length && /["'`(\[\u2018\u201C\u00AB\u2039]/.test(str[i])) i++;
+  if (i >= str.length) return true;
+  return !/[\p{Lu}\p{Lt}\p{Lo}]/u.test(String.fromCodePoint(str.codePointAt(i)));
+}
 const fullUrlTrailEmphRe = /^(?:\*{1,3}|~~|__?)(?![\p{L}\p{N}_*/~]|\.[\p{L}\p{N}_])/u;
 const isNonPathRest = rest => /^_{1,2}(?![\p{L}\p{N}_\/-]|\.[\p{L}\p{N}_])/u.test(rest)
   || !/^(?:[\p{L}\p{N}_\/-]|\.[\p{L}\p{N}_])/u.test(rest);
@@ -264,7 +324,8 @@ const priorPrListRe = /(?<![\w/.-])(?:(?:prs?|pull[ \t]+requests?)[- \t#]*|#)\d+
 const priorPrTrailRe = /(?<![\w/.-])(?:(?:prs?|pull[ \t]+requests?)[- \t#]*|#)\d+(?:[ \t,\/&+;–—-]+(?:(?:and|or)\b[ \t,]*)*(?:(?:prs?|pull[ \t]+requests?)[- \t#]*|#)?\d+)*\/$/i;
 const nextPrItemRe = /^[ \t]+(?:(?:prs?|pull[ \t]+requests?)[- \t#]*|#)?\d+\b/i;
 
-function isValidPullSuffix(after, isFullUrl) {
+function isValidPullSuffixAt(str, endIdx, isFullUrl, isCommand = false) {
+  const after = str.slice(endIdx, endIdx + 160);
   if (after.startsWith('_')) return /^_{1,2}(?![\p{L}\p{N}_\/-]|\.[\p{L}\p{N}_])/u.test(after);
   const diffMatch = after.match(/^\.(?:diff|patch)(?![A-Za-z0-9])/i);
   if (diffMatch) return isNonPathRest(after.slice(diffMatch[0].length));
@@ -277,32 +338,38 @@ function isValidPullSuffix(after, isFullUrl) {
   }
   const tabMatch = after.match(/^\/(?:files|commits|checks|changes|conflicts)(?:\/[a-f0-9]{7,40}(?:\.\.[a-f0-9]{7,40})?)?(?:\/)?/i);
   if (tabMatch) {
+    const restOffset = endIdx + tabMatch[0].length;
     const rest = after.slice(tabMatch[0].length);
     if (tabMatch[0].endsWith('/')) {
       if (isFullUrl && fullUrlTrailEmphRe.test(rest)) return true;
-      return !isGlobAfterSlash(rest, isFullUrl) && !pathSegStartRe.test(rest);
+      return !isGlobAfterSlash(rest, isFullUrl) && !pathSegStartRe.test(rest)
+        && (isFullUrl || (isCommand ? !cmdDotSegRe.test(rest) : !isNonSentenceDotAt(str, restOffset)));
     }
     return isNonPathRest(rest);
   }
+  const restOffset = endIdx + 1;
   const rest = after.slice(1);
   if (isFullUrl && fullUrlTrailEmphRe.test(rest)) return true;
-  return !isGlobAfterSlash(rest, isFullUrl) && !pathSegStartRe.test(rest);
+  return !isGlobAfterSlash(rest, isFullUrl) && !pathSegStartRe.test(rest)
+    && (isFullUrl || (isCommand ? !cmdDotSegRe.test(rest) : !isNonSentenceDotAt(str, restOffset)));
 }
 
-function isValidPullPrefix(before, after, hasLeadingSlash) {
-  if (!hasLeadingSlash) return mdDestBeforeRe.test(before);
-  if (before.endsWith('\u0001')) return true;
-  if (/^\/(?:head|merge)\b/i.test(after)) return true;
-  if (!before || !/[A-Za-z0-9_./-]$/.test(before)) return true;
-  if (/(?<![A-Za-z0-9_./-])(?:\.|\.\.(?:\/\.\.)*)$/.test(before)) return true;
-  const relWalk = before.match(/(?<![A-Za-z0-9_./-])\.\.(?:\/\.\.)*(?:\/(?!\.\.?$)[A-Za-z0-9_.-]+){1,2}$/);
-  if (relWalk && mdDestBeforeRe.test(before.slice(0, before.length - relWalk[0].length))) return true;
-  if (/(?<![A-Za-z0-9_./-])\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(before)) return true;
+function isValidPullPrefixAt(str, idx, endIdx, hasLeadingSlash) {
+  if (!hasLeadingSlash) return isMdDestBeforeAt(str, idx);
+  if (idx > 0 && str[idx - 1] === '\u0001') return true;
+  if (/^\/(?:head|merge)\b/i.test(str.slice(endIdx, endIdx + 8))) return true;
+  if (idx === 0 || !/[A-Za-z0-9_./-]/.test(str[idx - 1])) return true;
+  let start = idx;
+  while (start > 0 && /[A-Za-z0-9_./-]/.test(str[start - 1])) start--;
+  const token = str.slice(start, idx);
+  if (/^(?:\.|\.\.(?:\/\.\.)*)$/.test(token)) return true;
+  if (/^\.\.(?:\/\.\.)*(?:\/(?!\.\.?(?:\/|$))[A-Za-z0-9_.-]+){1,2}$/.test(token) && isMdDestBeforeAt(str, start)) return true;
+  if (/^\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(token)) return true;
   return false;
 }
 
 /** Collect PR numbers mentioned in text (`PR #1151`, `PR#1151`, `PR-1151`, `PR #1151 and #1152`, `/pull/1151`). */
-function textPrNumbers(text, { includeBareHash = false } = {}) {
+function textPrNumbers(text, { includeBareHash = false, isCommand = false } = {}) {
   const found = new Set();
   // Strip code-browser URLs (`/blob|tree|raw|edit|blame/...`) and replace full PR URL repo prefixes
   // with a sentinel so `/pull/<N>` scanning catches arbitrary surrounding punctuation/HTML/Unicode
@@ -311,11 +378,11 @@ function textPrNumbers(text, { includeBareHash = false } = {}) {
     .replace(codeBrowserUrlRe, '\0')
     .replace(fullPrUrlPrefixRe, '\u0001');
   for (const m of pullScan.matchAll(/(?:\/|\b)pull\/(\d+)(?![A-Za-z0-9])/gi)) {
-    const before = pullScan.slice(0, m.index);
-    const after = pullScan.slice(m.index + m[0].length);
+    const idx = m.index;
+    const endIdx = idx + m[0].length;
     const hasLeadingSlash = m[0].startsWith('/');
-    const isFullUrl = hasLeadingSlash && before.endsWith('\u0001');
-    if (!isValidPullSuffix(after, isFullUrl) || !isValidPullPrefix(before, after, hasLeadingSlash)) continue;
+    const isFullUrl = hasLeadingSlash && idx > 0 && pullScan[idx - 1] === '\u0001';
+    if (!isValidPullSuffixAt(pullScan, endIdx, isFullUrl, isCommand) || !isValidPullPrefixAt(pullScan, idx, endIdx, hasLeadingSlash)) continue;
     const n = Number(m[1]);
     if (Number.isInteger(n) && n > 0) found.add(n);
   }
@@ -367,22 +434,22 @@ export function extractPrNumber(h) {
 
 function handoffMentionedRepos(h) {
   const repos = new Set();
-  for (const field of [h.goal, h.notes, h.verifyCmd, h.verify]) {
+  for (const [field, isCommand] of handoffFields(h)) {
     if (typeof field !== 'string' || !field) continue;
     const scanText = field.replace(codeBrowserUrlRe, '\0');
     for (const m of scanText.matchAll(/(?:https?:\/\/(?:patch-diff\.githubusercontent\.com\/raw|[^/\s#?]+)|\bgithub\.com)\/([^/\s#?]+\/[^/\s#?]+)\/pull\/(\d+)(?![A-Za-z0-9])/gi)) {
-      if (isValidPullSuffix(scanText.slice(m.index + m[0].length), true)) {
+      if (isValidPullSuffixAt(scanText, m.index + m[0].length, true, isCommand)) {
         repos.add(m[1].toLowerCase());
       }
     }
     const pullScan = scanText.replace(fullPrUrlPrefixRe, '\u0001');
     for (const m of pullScan.matchAll(/(?<![A-Za-z0-9_./-])\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)(?![A-Za-z0-9])/gi)) {
-      if (isValidPullSuffix(pullScan.slice(m.index + m[0].length), false)) {
+      if (isValidPullSuffixAt(pullScan, m.index + m[0].length, false, isCommand)) {
         repos.add(m[1].toLowerCase());
       }
     }
     for (const m of pullScan.matchAll(/(?<![A-Za-z0-9_./-])(?:\.\.\/)+(?!\.\.?\/)([A-Za-z0-9_.-]+)\/(?!\.\.?\/)([A-Za-z0-9_.-]+)\/pull\/(\d+)(?![A-Za-z0-9])/gi)) {
-      if (mdDestBeforeRe.test(pullScan.slice(0, m.index)) && isValidPullSuffix(pullScan.slice(m.index + m[0].length), false)) {
+      if (isMdDestBeforeAt(pullScan, m.index) && isValidPullSuffixAt(pullScan, m.index + m[0].length, false, isCommand)) {
         repos.add(`${m[1]}/${m[2]}`.toLowerCase());
       }
     }
@@ -395,11 +462,11 @@ function handoffMentionedRepos(h) {
 
 function handoffRelativeRepoNames(h) {
   const names = new Set();
-  for (const field of [h.goal, h.notes, h.verifyCmd, h.verify]) {
+  for (const [field, isCommand] of handoffFields(h)) {
     if (typeof field !== 'string' || !field) continue;
     const pullScan = field.replace(codeBrowserUrlRe, '\0').replace(fullPrUrlPrefixRe, '\u0001');
     for (const m of pullScan.matchAll(/(?<![A-Za-z0-9_./-])(?:\.\.\/)+(?!\.\.?\/)([A-Za-z0-9_.-]+)\/pull\/(\d+)(?![A-Za-z0-9])/gi)) {
-      if (mdDestBeforeRe.test(pullScan.slice(0, m.index)) && isValidPullSuffix(pullScan.slice(m.index + m[0].length), false)) {
+      if (isMdDestBeforeAt(pullScan, m.index) && isValidPullSuffixAt(pullScan, m.index + m[0].length, false, isCommand)) {
         names.add(m[1].toLowerCase());
       }
     }
@@ -449,9 +516,9 @@ function handoffPrInfo(h, groupHasExplicitPr = false, repo = null) {
   const idPr = explicitPr ?? idFromName;
   const includeBareHash = idPr !== null || groupHasExplicitPr;
   const textNums = new Set(sameRepoPrs);
-  for (const field of [h.goal, h.notes, h.verifyCmd, h.verify]) {
+  for (const [field, isCommand] of handoffFields(h)) {
     if (typeof field !== 'string' || !field) continue;
-    for (const n of textPrNumbers(field, { includeBareHash })) textNums.add(n);
+    for (const n of textPrNumbers(field, { includeBareHash, isCommand })) textNums.add(n);
   }
   if (idPr !== null) {
     for (const n of textNums) if (n !== idPr) return { kind: 'conflict' };
