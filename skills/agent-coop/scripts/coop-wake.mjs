@@ -1737,7 +1737,7 @@ async function main(argv) {
               }
             }
             const fallbackCoverage = target.reviewPool
-              ? readSessionFallbackCoverage(dir, target, memoryReadable ? waitReceiptTarget : null, confirmedLimitMeta, waitItems, now, recoveredAckIds)
+              ? readSessionFallbackCoverage(dir, target, waitReceiptTarget, confirmedLimitMeta, waitItems, now, recoveredAckIds)
               : null;
             if (fallbackCoverage?.ledgerInvalid) {
               warnings.push('Review state unavailable for ' + target.name + ' (inspect wake/reviews)');
@@ -1776,7 +1776,7 @@ async function main(argv) {
             // Still enforce provider self-review guard, heldJobs, and supersession from readable review ledger.
             warnings.push('Delivery state unavailable for ' + target.name);
             const fallbackCoverage = target.reviewPool
-              ? readSessionFallbackCoverage(dir, target, null, null, {}, now, null)
+              ? readSessionFallbackCoverage(dir, target, receiptIdentityTarget(target), null, {}, now, null)
               : null;
             if (fallbackCoverage?.ledgerInvalid) {
               warnings.push('Review state unavailable for ' + target.name + ' (inspect wake/reviews)');
