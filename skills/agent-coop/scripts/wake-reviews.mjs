@@ -305,7 +305,7 @@ const pathSegStartRe = /^(?:[\p{L}\p{N}_@~+$%=(\[{\/-]|\.[\p{L}\p{N}_]|\.{1,2}\/
 const cmdDotSegRe = /^\.(?!\.)/;
 const mdRefLinePrefixRe = /^ {0,3}(?:>(?: {0,4}|\t {0,3})|(?:[-+*]|\d{1,9}[.)])(?: {1,4}|\t {0,3}))*$/;
 const mdRefPrefixCharRe = /[ \t>0-9.*+)-]/;
-const mdBlockInterruptRe = /^(?:#{1,6}(?:[ \t]|$)|`{3,}|~{3,}|(?:-[ \t]*){3,}$|(?:\*[ \t]*){3,}$|(?:_[ \t]*){3,}$)/;
+const mdBlockInterruptRe = /^(?:#{1,6}(?:[ \t]|$)|`{3,}|~{3,})/;
 const handoffFields = h => [
   [h.goal, false],
   [h.notes, false],
@@ -379,12 +379,41 @@ function buildMdNonCodeLineStarts(str) {
       continue;
     }
 
+    let tbComputed = false;
+    let tbChar = '';
+    let tbStart = -1;
+    let tbMaxPos = -1;
+    const isThematicBreak = (p) => {
+      const ch = str[p];
+      if (ch !== '-' && ch !== '*' && ch !== '_') return false;
+      if (!tbComputed) {
+        tbComputed = true;
+        let q = lineEnd - 1;
+        while (q >= lineStart && (str[q] === ' ' || str[q] === '\t')) q--;
+        if (q >= lineStart && (str[q] === '-' || str[q] === '*' || str[q] === '_')) {
+          tbChar = str[q];
+          let count = 0;
+          let r = q;
+          while (r >= lineStart) {
+            if (str[r] === tbChar) {
+              count++;
+              if (count === 3) tbMaxPos = r;
+            } else if (str[r] !== ' ' && str[r] !== '\t') break;
+            r--;
+          }
+          tbStart = r + 1;
+        }
+      }
+      return ch === tbChar && p >= tbStart && p <= tbMaxPos;
+    };
+
     if (matched < stack.length) {
       const head = str.slice(pos, Math.min(lineEnd, pos + 16));
       const startsBlock = spaces <= 3 && (
         str[pos] === '>'
-        || /^(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$)/.test(head)
-        || mdBlockInterruptRe.test(str[pos] === '-' || str[pos] === '*' || str[pos] === '_' ? str.slice(pos, lineEnd) : head)
+        || isThematicBreak(pos)
+        || /^(?:[-+*]|1[.)])[ \t]+\S/.test(head)
+        || mdBlockInterruptRe.test(head)
       );
       if (inParagraph && !startsBlock) {
         if (spaces <= 3) valid.add(pos);
@@ -395,8 +424,10 @@ function buildMdNonCodeLineStarts(str) {
       trimStack(matched);
     }
 
+    let openedContainer = false;
     while (spaces <= 3 && pos < lineEnd) {
       if (str[pos] === '>') {
+        openedContainer = true;
         bqIndices.push(stack.length);
         stack.push({ kind: 'bq' });
         pos++;
@@ -412,9 +443,11 @@ function buildMdNonCodeLineStarts(str) {
         eatWS();
         continue;
       }
+      if (isThematicBreak(pos)) break;
       const head = str.slice(pos, Math.min(lineEnd, pos + 16));
       const lm = head.match(/^((?:[-+*]|\d{1,9}[.)]))(?:[ \t]|$)/);
       if (lm) {
+        openedContainer = true;
         const markerLen = lm[1].length;
         const leadSpaces = spaces;
         pos += markerLen;
@@ -431,11 +464,13 @@ function buildMdNonCodeLineStarts(str) {
 
     if (spaces <= 3) valid.add(pos);
 
-    if (pos >= lineEnd || spaces >= 4) {
+    if (pos >= lineEnd) {
       inParagraph = false;
+    } else if (spaces >= 4) {
+      if (openedContainer) inParagraph = false;
     } else {
       const head = str.slice(pos, Math.min(lineEnd, pos + 16));
-      inParagraph = !mdBlockInterruptRe.test(str[pos] === '-' || str[pos] === '*' || str[pos] === '_' ? str.slice(pos, lineEnd) : head);
+      inParagraph = !isThematicBreak(pos) && !mdBlockInterruptRe.test(head);
     }
     i = nextI;
   }

@@ -14573,6 +14573,7 @@ test('regression: trailing-slash URLs before sentence periods (pull/19/.), Markd
     '10. See [other]\n\n    [other]: ../../../other/repo/pull/18',
     '10. See [other]\nfor details.\n\n    [other]: ../../../other/repo/pull/18',
     '10. See [other]\n\n    More details\nfor reviewers.\n\n    [other]: ../../../other/repo/pull/18',
+    '10. See [other]\n        more details\nfor reviewers.\n\n    [other]: ../../../other/repo/pull/18',
     '100. See [other]\n    for details.\n\n     [other]: ../../../other/repo/pull/18',
     '10. See [other]\n\n    - [other]: ../../../other/repo/pull/18',
     `10. See [other] ${'x'.repeat(4100)}\n\n    [other]: ../../../other/repo/pull/18`,
@@ -14602,6 +14603,8 @@ test('regression: trailing-slash URLs before sentence periods (pull/19/.), Markd
     { goal: 'Review PR18; diff /pull/19/. local' },
     { goal: 'Review PR18', notes: 'Run cp -r /pull/2/files/. /tmp/dst' },
     { goal: 'Review PR18\n\n    [artifact]: pull/2' },
+    { goal: 'Review PR18\n\n- - -\n\n    [artifact]: pull/2' },
+    { goal: 'Review PR18\n\n* * *\n\n    [artifact]: pull/2' },
     { goal: 'Review PR18\n\n\t[artifact]: pull/2' },
     { goal: '10. See notes\n\nReview PR18\n\n    [artifact]: pull/2' },
     { goal: '10. Review PR18\n\n        [artifact]: pull/2' },
@@ -14644,6 +14647,7 @@ test('regression: trailing-slash URLs before sentence periods (pull/19/.), Markd
       '10. See [other]\n\n    [other]: ../../../other/repo/pull/18',
       '10. See [other]\nfor details.\n\n    [other]: ../../../other/repo/pull/18',
       '10. See [other]\n\n    More details\nfor reviewers.\n\n    [other]: ../../../other/repo/pull/18',
+      '10. See [other]\n        more details\nfor reviewers.\n\n    [other]: ../../../other/repo/pull/18',
       `10. See [other] ${'x'.repeat(4100)}\n\n    [other]: ../../../other/repo/pull/18`,
       '10. See [other]\n\n\t[other]: ../../../other/repo/pull/18',
       '- 10. See [other]\n\n      [other]: ../../../other/repo/pull/18',
@@ -14689,6 +14693,7 @@ test('regression: trailing-slash URLs before sentence periods (pull/19/.), Markd
       { goal: 'Review PR18', notes: 'Run cp -r /tmp/src /pull/2/files/. before testing', verifyCmd: '' },
       { goal: 'Review PR18; diff /pull/19/. local', verifyCmd: '' },
       { goal: 'Review PR18\n\n    [artifact]: pull/2', verifyCmd: '' },
+      { goal: 'Review PR18\n\n- - -\n\n    [artifact]: pull/2', verifyCmd: '' },
     ].entries()) {
       const { dir, put } = fixture(t);
       const now = Date.now();
