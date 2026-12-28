@@ -250,21 +250,21 @@ function reviewable(h) {
 
 const handoffKey = h => deliveryKey({ id: h.id, from: h.fromAgent, to: h.toAgent, created: Date.parse(h.createdAt) });
 
-const urlEndChar = '[\\s"\'`>\\)\\]},;?#|—–]';
+const urlEndChar = '[\\s"\'`\u2018\u2019\u201A\u201C\u201D\u201E\u00AB\u00BB\u2039\u203A<>\\)\\]},;?#|\\u2013\\u2014\\u2026]';
 const urlTerm = `(?=$|${urlEndChar}|[.:!]+(?=$|${urlEndChar}))`;
 const prUrlSuffix = `(?:\\.(?:diff|patch)|\\/(?:(?:files|commits|checks|changes|conflicts)(?:\\/[a-f0-9]{7,40}(?:\\.\\.[a-f0-9]{7,40})?)?\\/?)?)?${urlTerm}`;
-const urlBody = '(?:[^\\s"\'`<>()\\[\\]{}|,;]|[,;](?!(?:\\/[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+)?\\/pull\\/|(?:\\.{1,2}\\/)+pull\\/|[A-Za-z0-9_./-]+\\/pull\\/\\d+\\/(?:head|merge)|https?:\\/\\/|github\\.com\\/))+';
+const urlBody = '(?:[^\\s"\'`\u2018\u2019\u201A\u201C\u201D\u201E\u00AB\u00BB\u2039\u203A<>()\\[\\]{}|\\u2013\\u2014\\u2026,;]|[,;](?!(?:\\/[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+)?\\/pull\\/|(?:\\.{1,2}\\/)+pull\\/|[A-Za-z0-9_./-]+\\/pull\\/\\d+\\/(?:head|merge)|https?:\\/\\/|github\\.com\\/))+';
 const schemeUrlRe = new RegExp(`\\b[a-z][a-z0-9+.-]*:\\/\\/${urlBody}`, 'gi');
 const bareGhUrlRe = new RegExp(`\\bgithub\\.com\\/${urlBody}`, 'gi');
 const unwrapEmphasis = text => text
-  .replace(/(?<![A-Za-z0-9_*/])(\*{1,3})(?=[^\s*])([^\s*]+)\1(?![A-Za-z0-9_*])/g, ' $2 ')
-  .replace(/(?<![A-Za-z0-9_*/])(\*{1,3})(?=[^\s*.])([^*\n]+?[^\s*])\1(?![A-Za-z0-9_*])/g, ' $2 ')
-  .replace(/(?<![A-Za-z0-9_~])(~~)(?=[^\s~])([^~\n]+?[^\s~])\1(?![A-Za-z0-9_~])/g, ' $2 ')
-  .replace(/(?<![A-Za-z0-9_])(_{1,2})(?=(?:https?:\/\/|github\.com\/|\/|[.\[]))([^\s]+?)\1(?![A-Za-z0-9_])/g, ' $2 ');
+  .replace(/(?<![A-Za-z0-9_*/])(\*{1,3})(?=[^\s*])([^\s*]+)\1(?![A-Za-z0-9_*/]|\.[A-Za-z0-9_])/g, ' $2 ')
+  .replace(/(?<![A-Za-z0-9_*/])(\*{1,3})(?=[^\s*.])([^*\n]+?[^\s*])\1(?![A-Za-z0-9_*/]|\.[A-Za-z0-9_])/g, ' $2 ')
+  .replace(/(?<![A-Za-z0-9_~])(~~)(?=[^\s~])([^~\n]+?[^\s~])\1(?![A-Za-z0-9_~/]|\.[A-Za-z0-9_])/g, ' $2 ')
+  .replace(/(?<![A-Za-z0-9_])(_{1,2})(?=(?:https?:\/\/|github\.com\/|\/|[.\[]))([^\s]+?)\1(?![A-Za-z0-9_/]|\.[A-Za-z0-9_])/g, ' $2 ');
 const stripUrls = text => text.replace(schemeUrlRe, '\0').replace(bareGhUrlRe, '\0');
 const fullPrUrlRe = new RegExp(`(?:https?:\\/\\/(?:patch-diff\\.githubusercontent\\.com\\/raw|[^/\\s#?]+)|\\bgithub\\.com)\\/([^/\\s#?]+\\/[^/\\s#?]+)\\/pull\\/(\\d+)${prUrlSuffix}`, 'gi');
 const repoRelPullRe = new RegExp(`(?<![A-Za-z0-9_./-])\\/([A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+)\\/pull\\/(\\d+)${prUrlSuffix}`, 'gi');
-const standalonePullRe = new RegExp(`(?:(?<![A-Za-z0-9_./-])(?:(?:\\/[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+)?\\/|(?:\\.{1,2}\\/)+)|(?<=\\]\\()<?)pull\\/(\\d+)${prUrlSuffix}`, 'gi');
+const standalonePullRe = new RegExp(`(?:(?<![A-Za-z0-9_./-])(?:(?:\\/[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+)?\\/|(?:\\.{1,2}\\/)+)|(?<=\\]\\([ \\t]*)<?)pull\\/(\\d+)${prUrlSuffix}`, 'gi');
 const gitPullRefRe = new RegExp(`\\/pull\\/(\\d+)\\/(?:head|merge)(?=$|${urlEndChar}|[~^:]|\\.\\.|[.:!]+(?=$|${urlEndChar}))`, 'gi');
 const prSegRe = /^(?:prs?[-\s#]?|#)?\d+$/i;
 const priorPrListRe = /(?<![\w/.-])(?:(?:prs?|pull[ \t]+requests?)[- \t#]*|#)\d+(?:[ \t,\/&+;–—-]+(?:(?:and|or)\b[ \t,]*)*(?:(?:prs?|pull[ \t]+requests?)[- \t#]*|#)?\d+)*[ \t]+$/i;

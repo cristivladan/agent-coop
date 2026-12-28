@@ -14178,3 +14178,88 @@ test('regression: emphasized trailing-slash URLs (**.../pull/19/**, **/pull/19/f
     assert.deepEqual(dryRow.mail, [], `${a.label}: merged PR18 must settle cleanly despite glob paths`);
   }
 });
+
+test('regression: smart-quoted URLs, HTML-delimited links (<br>), em-dash-adjacent /pull/N, spaced Markdown destinations, and globstar **/pull/2/files/**/*.test.js work across both adapters', async (t) => {
+  const { extractPrNumber } = await import('../skills/agent-coop/scripts/wake-reviews.mjs');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  // 1) Smart quotes, HTML <br>/</a>, em/en-dash adjacent /pull/19, and spaced [second]( pull/19 ) MUST conflict with PR18.
+  for (const goal of [
+    'Review PR18 and \u201Chttps://github.com/owner/repo/pull/19\u201D',
+    'Review PR18 and \u2018https://github.com/owner/repo/pull/19\u2019',
+    'Review PR18 and \u00ABhttps://github.com/owner/repo/pull/19\u00BB',
+    'Review PR18 and https://github.com/owner/repo/pull/19<br>',
+    'Review PR18 and https://github.com/owner/repo/pull/19</a>',
+    'Review PR18 and https://github.com/owner/repo/pull/19/files<br>',
+    'Review PR18 and /pull/19<br>',
+    'Review PR18 and https://github.com/owner/repo/pull/18<br>/pull/19',
+    'Review PR18 and https://github.com/owner/repo/pull/18\u2014/pull/19',
+    'Review PR18 and https://github.com/owner/repo/pull/18\u2013/pull/19',
+    'Review PR18 and [second]( pull/19 )',
+    'Review PR18 and [second]( <pull/19> )',
+    'Review PR18 and [second]( pull/19/files )',
+  ]) {
+    assert.equal(extractPrNumber({ id: 'pr18-smart-html', goal }), null, `expected conflict for: ${goal}`);
+  }
+
+  // 2) Globstar paths **/pull/2/files/**/*.test.js and **/pull/2/files/**.test.js MUST NOT be unwrapped as Markdown emphasis.
+  assert.equal(extractPrNumber({ id: 'pr18-globstar', goal: 'Review PR18', verifyCmd: 'node --test **/pull/2/files/**/*.test.js **/pull/3/files/**.test.js' }), 18);
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-smart-html', via: 'antigravity', conversation: 'conv-smart-html', agents: ['antigravity'], directOnly: true }, reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-smart-html', via: 'codex', thread: 'thread-smart-html', agents: ['codex'], directOnly: true }, reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    // 1) Smart quotes, HTML <br>, em-dash /pull/19, and spaced [second]( pull/19 ) conflicts MUST stay preserved when only PR18 merges.
+    for (const [idx, goal] of [
+      'Review PR18 and \u201Chttps://github.com/owner/repo/pull/19\u201D',
+      'Review PR18 and https://github.com/owner/repo/pull/19<br>',
+      'Review PR18 and https://github.com/owner/repo/pull/18\u2014/pull/19',
+      'Review PR18 and [second]( pull/19 )',
+      'Review \u201Chttps://github.com/other/repo/pull/18\u201D',
+      'Review https://github.com/other/repo/pull/18<br>',
+    ].entries()) {
+      const { dir, put } = fixture(t);
+      const now = Date.now();
+      const shaA = '1'.repeat(39) + 'a';
+      const poolCfg = { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 };
+      put('wake.json', JSON.stringify({ repo: 'owner/repo', targets: [{ ...a.route, reviewPool: poolCfg }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+      put('wake/reviews/' + a.route.name + '.json', { day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} });
+      const id = `pr18-sh-${idx}`;
+      put(`handoffs/${id}.json`, {
+        id, fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review',
+        commitSha: shaA, createdAt: new Date(now - 10_000).toISOString(),
+        goal,
+      });
+      const [dryRow] = (await wake.pass(dir, { 'dry-run': true }, {
+        listPrs: async () => [{ number: 18, state: 'MERGED', headRefOid: shaA, mergedAt: new Date(now - 5_000).toISOString() }],
+      })).report;
+      assert.deepEqual(dryRow.mail, [id], `${a.label} (${goal}): conflict must stay preserved when only owner/repo PR18 merges`);
+    }
+
+    // 2) Globstar **/pull/2/files/**/*.test.js MUST allow merged PR18 to settle cleanly.
+    const { dir, put } = fixture(t);
+    const now = Date.now();
+    const shaA = '1'.repeat(39) + 'b';
+    const poolCfg = { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 };
+    put('wake.json', JSON.stringify({ repo: 'owner/repo', targets: [{ ...a.route, reviewPool: poolCfg }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+    mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+    put('wake/reviews/' + a.route.name + '.json', { day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} });
+    put('handoffs/pr18-globstar-ok.json', {
+      id: 'pr18-globstar-ok', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review',
+      commitSha: shaA, createdAt: new Date(now - 10_000).toISOString(),
+      goal: 'Review PR18', verifyCmd: 'node --test **/pull/2/files/**/*.test.js',
+    });
+    const [dryRow] = (await wake.pass(dir, { 'dry-run': true }, {
+      listPrs: async () => [{ number: 18, state: 'MERGED', headRefOid: shaA, mergedAt: new Date(now - 5_000).toISOString() }],
+    })).report;
+    assert.deepEqual(dryRow.mail, [], `${a.label}: merged PR18 must settle cleanly despite **/pull/2/files/**/*.test.js globstar`);
+  }
+});
