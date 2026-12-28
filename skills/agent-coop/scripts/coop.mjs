@@ -3246,9 +3246,17 @@ export {
   parseBool,
 };
 
-const isMain =
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+function isDirectInvocation(metaUrl, argvPath) {
+  if (!argvPath) return false;
+  const target = fileURLToPath(metaUrl);
+  try {
+    return fs.realpathSync.native(argvPath) === fs.realpathSync.native(target);
+  } catch {
+    return path.resolve(argvPath) === path.resolve(target);
+  }
+}
+
+const isMain = isDirectInvocation(import.meta.url, process.argv[1]);
 
 if (isMain) {
   main().catch((err) => {

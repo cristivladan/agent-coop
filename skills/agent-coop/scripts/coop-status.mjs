@@ -6,10 +6,10 @@
 //   coop-status.mjs report [--json]                                                              print the status once
 //   coop-status.mjs serve [--every 5] [--watch] [--port 4317] [--host 127.0.0.1]                 write STATUS.md/STATUS.html & optional live SSE
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, watch, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, watch, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { getNodeId, sanitizeNodeId } from './coop-sync.mjs';
 import { readBoard } from './coop-wake.mjs';
@@ -749,6 +749,16 @@ async function main([command, ...rest]) {
   throw new Error('Use progress, report or serve');
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+function isDirectInvocation(metaUrl, argvPath) {
+  if (!argvPath) return false;
+  const target = fileURLToPath(metaUrl);
+  try {
+    return realpathSync.native(argvPath) === realpathSync.native(target);
+  } catch {
+    return resolve(argvPath) === resolve(target);
+  }
+}
+
+if (isDirectInvocation(import.meta.url, process.argv[1])) {
   main(process.argv.slice(2)).catch((e) => { console.error(e.message); process.exitCode = 1; });
 }
