@@ -250,7 +250,7 @@ function reviewable(h) {
 
 const handoffKey = h => deliveryKey({ id: h.id, from: h.fromAgent, to: h.toAgent, created: Date.parse(h.createdAt) });
 
-const codeBrowserUrlRe = /(?:https?:\/\/[^/\s#?]+|\bgithub\.com)\/[^/\s#?]+\/[^/\s#?]+\/(?:blob|tree|raw|edit|blame)\/(?:[^\s"'`\u2018\u2019\u201A\u201C\u201D\u201E\u00AB\u00BB\u2039\u203A<>()[\]{}|\p{P}]|[/._-]|[,;—–\u2015\u3001\uFF0C\uFF1B](?![*_~]{0,3}(?:(?:\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?\/pull\/|(?:\.{1,2}\/)+(?:[A-Za-z0-9_.-]+\/){0,2}pull\/|https?:\/\/|github\.com\/))|(?!["'`\u2018\u2019\u201A\u201C\u201D\u201E\u00AB\u00BB\u2039\u203A<>()[\]{}|,;—–\u2015\u3001\uFF0C\uFF1B/._-])\p{P}(?![*_~]{0,3}(?:https?:\/\/|github\.com\/)))+/giu;
+const codeBrowserUrlRe = /(?:https?:\/\/[^/\s#?]+|\bgithub\.com)\/[^/\s#?]+\/[^/\s#?]+\/(?:blob|tree|raw|edit|blame)\/(?:[^\s"'`\u2018\u2019\u201A\u201C\u201D\u201E\u00AB\u00BB\u2039\u203A<>()[\]{}|\p{P}]|[/._-]|(?!["'`\u2018\u2019\u201A\u201C\u201D\u201E\u00AB\u00BB\u2039\u203A<>()[\]{}|])[\p{Ps}\p{Pe}@](?![*_~]{0,3}(?:https?:\/\/|github\.com\/))|(?!["'`\u2018\u2019\u201A\u201C\u201D\u201E\u00AB\u00BB\u2039\u203A<>()[\]{}|/._@\p{Ps}\p{Pe}-])\p{P}(?![*_~]{0,3}(?:(?:\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?\/pull\/|(?:\.{1,2}\/)+(?:[A-Za-z0-9_.-]+\/){0,2}pull\/|https?:\/\/|github\.com\/)))+/giu;
 const fullPrUrlPrefixRe = /(?:https?:\/\/(?:patch-diff\.githubusercontent\.com\/raw|[^/\s#?]+)|\bgithub\.com)\/([^/\s#?]+\/[^/\s#?]+)(?=\/pull\/\d+(?![A-Za-z0-9]))/gi;
 const pathSegStartRe = /^(?:[\p{L}\p{N}_@~+$%=(\[{\/-]|\.[\p{L}\p{N}_]|\.{1,2}\/|\.\.(?!\.)|[:!][\p{L}\p{N}_])/u;
 const cmdDotSegRe = /^\.(?!\.)/;
@@ -262,11 +262,19 @@ const handoffFields = h => [
   [h.verifyCmd, true],
   [h.verify, true],
 ];
+function visualCols(s, startCol = 0) {
+  let col = startCol;
+  for (let i = 0; i < s.length; i++) {
+    col = s[i] === '\t' ? col + (4 - (col % 4)) : col + 1;
+  }
+  return col;
+}
 function isListContinuationIndentAt(str, lineStartIdx, prefix) {
-  const mPrefix = prefix.match(/^((?: {0,3}>(?: {0,4}|\t {0,3}))*)( {4,})$/);
+  const mPrefix = prefix.match(/^((?: {0,3}>(?: {0,4}|\t {0,3}))*)([ \t]+)$/);
   if (!mPrefix) return false;
   const bqDepth = (mPrefix[1].match(/>/g) ?? []).length;
-  let targetIndent = mPrefix[2].length;
+  let targetIndent = visualCols(mPrefix[2]);
+  if (targetIndent < 4) return false;
   const minScan = Math.max(0, lineStartIdx - 4000);
   let end = lineStartIdx;
   while (end > minScan) {
@@ -286,14 +294,29 @@ function isListContinuationIndentAt(str, lineStartIdx, prefix) {
       if (!ok) return false;
     }
     if (/^[ \t]*$/.test(line)) continue;
-    let prevIndent = 0;
-    while (prevIndent < line.length && line[prevIndent] === ' ') prevIndent++;
+    let leadEnd = 0;
+    while (leadEnd < line.length && (line[leadEnd] === ' ' || line[leadEnd] === '\t')) leadEnd++;
+    const prevIndent = visualCols(line.slice(0, leadEnd));
     if (prevIndent >= targetIndent) continue;
-    const marker = line.match(/^( *(?:[-+*]|\d{1,9}[.)]))(?:( {1,4})(?! )|(\t)|(?=$| {5}))/);
-    if (!marker) return false;
-    const baseLen = marker[1].length;
-    const contentCol = marker[2] ? baseLen + marker[2].length : marker[3] ? baseLen + (4 - (baseLen % 4)) : baseLen + 1;
-    if (targetIndent < contentCol || targetIndent > contentCol + 3) return false;
+    let col = prevIndent;
+    let idx = leadEnd;
+    const contentCols = [];
+    while (idx < line.length) {
+      const m = line.slice(idx).match(/^((?:[-+*]|\d{1,9}[.)]))(?:( {1,4})(?! )|(\t)|(?=$| {5}))/);
+      if (!m) break;
+      const afterMarkerCol = col + m[1].length;
+      const contentCol = m[2] ? afterMarkerCol + m[2].length : m[3] ? afterMarkerCol + (4 - (afterMarkerCol % 4)) : afterMarkerCol + 1;
+      contentCols.push(contentCol);
+      idx += m[1].length + (m[2]?.length ?? m[3]?.length ?? 0);
+      col = contentCol;
+      let extra = 0;
+      while (extra < 3 && line[idx + extra] === ' ') extra++;
+      if (!/^(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$)/.test(line.slice(idx + extra))) break;
+      idx += extra;
+      col += extra;
+    }
+    if (!contentCols.length) return false;
+    if (!contentCols.some(c => targetIndent >= c && targetIndent <= c + 3)) return false;
     if (prevIndent <= 3) return true;
     targetIndent = prevIndent;
   }
@@ -350,7 +373,7 @@ function isNonSentenceDotAt(str, dotIdx) {
   while (i < str.length && (str[i] === ' ' || str[i] === '\t')) { sawSpace = true; i++; }
   if (i >= str.length || str[i] === '\n' || str[i] === '\r') return false;
   if (!sawSpace) return true;
-  while (i < str.length && /["'`(\[\u2018\u201C\u00AB\u2039]/.test(str[i])) i++;
+  while (i < str.length && /["'`(\[*_~\u2018\u201C\u00AB\u2039]/.test(str[i])) i++;
   if (i >= str.length) return true;
   return !/[\p{Lu}\p{Lt}\p{Lo}\p{N}]/u.test(String.fromCodePoint(str.codePointAt(i)));
 }
@@ -499,13 +522,19 @@ function textPrNumbers(text, { includeBareHash = false, isCommand = false } = {}
       const nonEmpty = parts.slice(hasLeadEmpty ? 1 : 0, hasTrailEmpty ? parts.length - 1 : parts.length);
       if (!nonEmpty.length || nonEmpty.some(p => !p)) return '\0' + trail;
       if (hasLeadEmpty) {
-        if (offset === 0 || (str[offset - 1] !== ' ' && str[offset - 1] !== '\t')) return '\0' + trail;
-        if (!priorPrListRe.test(str.slice(Math.max(0, offset - 256), offset))) return '\0' + trail;
+        let b = offset;
+        while (b > 0 && (str[b - 1] === ' ' || str[b - 1] === '\t')) b--;
+        if (b === offset || !priorPrListRe.test(str.slice(Math.max(0, b - 256), b) + ' ')) return '\0' + trail;
       }
-      const after = str.slice(offset + m.length, offset + m.length + 64);
+      let a = offset + m.length;
+      while (a < str.length && (str[a] === ' ' || str[a] === '\t')) a++;
+      const after = (a > offset + m.length ? ' ' : '') + str.slice(a, a + 48);
       if (hasTrailEmpty) {
-        if (trail || (after[0] !== ' ' && after[0] !== '\t') || !nextPrItemRe.test(after)) return '\0' + trail;
-        if (!priorPrTrailRe.test(str.slice(Math.max(0, offset - 256), offset) + core)) return '\0' + trail;
+        if (trail || a === offset + m.length || !nextPrItemRe.test(after)) return '\0' + trail;
+        let b = offset;
+        while (b > 0 && (str[b - 1] === ' ' || str[b - 1] === '\t')) b--;
+        const beforeSlice = str.slice(Math.max(0, b - 256), b) + (b < offset ? ' ' : '');
+        if (!priorPrTrailRe.test(beforeSlice + core)) return '\0' + trail;
       }
       const isPrList = nonEmpty.every((seg, i) => prSegRe.test(seg)
         || (i === nonEmpty.length - 1 && !hasTrailEmpty && !trail && (
