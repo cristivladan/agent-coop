@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, rmSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFile, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
+import { createBatch } from '../skills/agent-coop/scripts/batch.mjs';
+import { atomicWriteJson, withTxnLock } from '../skills/agent-coop/scripts/coop.mjs';
 
 const script = fileURLToPath(new URL('../skills/agent-coop/scripts/coop.mjs', import.meta.url));
 function fixture(t) {
@@ -29,7 +31,11 @@ function fixture(t) {
   };
   commit('base', 'initial');
   coop(['init', '--team']);
-  return { root, cwd, coop, git, commit };
+  function runGit(args) {
+    const r = spawnSync('git', args, { cwd, env, encoding: 'utf8', windowsHide: true });
+    return { status: r.status, stdout: r.stdout.trim(), stderr: r.stderr };
+  }
+  return { root, cwd, coop, git, commit, runGit };
 }
 
 test('team work is visible across worktrees and cannot be overwritten by a second session', t => {
@@ -45,6 +51,7 @@ test('team work is visible across worktrees and cannot be overwritten by a secon
   const status = JSON.parse(coop(['status', '--json'], 0, peer));
   assert.equal(status.claims[0].feature, 'tax');
   assert.equal(status.updates.length, 3);
+  assert.equal(status.escalationCount, 2);
   assert.match(status.updates[0].text, /NEEDS_HUMAN feature_overlap/);
   coop(['release', '--agent', 'a']);
   const mail = JSON.parse(coopMailbox(peer));
@@ -63,7 +70,11 @@ test('a counter cannot be settled by timeout, scope, explicit override or a late
   const { coop } = fixture(t);
   const topic = ['--topic', 'format', '--agent', 'a'];
   coop(['debate', 'open', ...topic, '--summary', 'file format', '--proposal', 'json', '--tier', 'contract']);
+  coop(['debate', 'resolve', ...topic, '--decision', 'json'], 2);
+  coop(['debate', 'timeout', ...topic, '--force'], 2);
   coop(['debate', 'reply', ...topic, '--agent', 'b', '--stance', 'counter', '--proposal', 'csv']);
+  coop(['debate', 'open', ...topic, '--summary', 'file format', '--proposal', 'json', '--new-evidence', 'try again'], 2);
+  for (const invalid of ['', 'true', 'false']) coop(['debate', 'resolve', ...topic, '--human-approved=' + invalid], 2);
   coop(['debate', 'resolve', ...topic, '--scope-owner', 'a', '--decision', 'json'], 2);
   coop(['debate', 'timeout', ...topic, '--force'], 2);
   coop(['debate', 'reply', ...topic, '--stance', 'agree'], 2);
@@ -77,12 +88,14 @@ test('upgrading a legacy claim keeps previous paths reserved', t => {
   const { coop } = fixture(t);
   const claim = ['claim', '--agent', 'a', '--branch', 'main'];
   coop(['init', '--no-team']);
-  coop([...claim, '--files', 'existing']);
+  coop(['claim', '--agent', 'a', '--files', 'existing']);
   coop(['init', '--team']);
-  coop([...claim, '--feature', 'tax', '--files', 'extra']);
+  coop([...claim, '--feature', 'tax', '--files', 'extra,Existing']);
   const status = JSON.parse(coop(['status', '--json']));
-  assert.deepEqual(status.claims[0].paths.sort(), ['existing', 'extra']);
+  assert.deepEqual(status.claims[0].paths.map(p => p.toLowerCase()).sort(), ['existing', 'extra']);
   assert.equal(status.updates.length, 1);
+  coop(['release', '--agent', 'a', '--files', 'EXTRA']);
+  assert.match(JSON.parse(coop(['status', '--json'])).updates[0].text, /remaining \[existing\]/i);
 });
 
 test('a council majority with dissent escalates instead of settling the decision', t => {
@@ -91,7 +104,9 @@ test('a council majority with dissent escalates instead of settling the decision
   council('open', 'a', '--summary', 'file format', '--proposal', 'json', '--peers', 'b,c');
   for (const agent of ['b', 'c']) council('critique', agent, '--stance', 'concern', '--body', 'consider size');
   for (const agent of ['a', 'b']) council('vote', agent, '--verdict', 'approve');
+  coop(['council', 'resolve', '--topic', 'format', '--agent', 'a', '--force'], 4);
   council('vote', 'c', '--verdict', 'dissent', '--note', 'csv is smaller');
+  coop(['council', 'resolve', '--topic', 'format', '--agent', 'a', '--decision', 'json'], 2);
   const result = JSON.parse(council('resolve', 'a', '--mode', 'majority-with-dissent', '--json'));
   assert.equal(result.status, 'NEEDS_HUMAN');
 });
@@ -104,6 +119,11 @@ test('one combined candidate, one run, changed refs and dirty worktrees block re
   commit('y', 'two');
   const create = ['batch', '--agent', 'runner', '--base', 'refs/heads/main', '--json', '--refs'];
   const batch = JSON.parse(coop([...create, 'refs/heads/first,refs/heads/second']));
+  const again = [...create, 'refs/heads/first,refs/heads/second'];
+  coop([...again, '--agent', 'other'], 2);
+  assert.equal(JSON.parse(coop(['status', '--json'])).escalationCount, 1);
+  // Simulate interruption between writing the manifest and anchoring the object.
+  git('update-ref', '-d', 'refs/coop/batches/' + batch.id);
   assert.equal(JSON.parse(coop([...create, 'refs/heads/second,refs/heads/first'])).head, batch.head);
   assert.equal(git('branch', '--show-current'), 'second');
   const dir = join(root, 'integration');
@@ -123,10 +143,18 @@ test('one combined candidate, one run, changed refs and dirty worktrees block re
   assert.equal(readFileSync(count, 'utf8'), 'x');
   coop([...args, '--context', 'env2', ...job], 0, dir);
   assert.equal(readFileSync(count, 'utf8'), 'xx');
-  const failed = ['--', process.execPath, '-e', "require('node:fs').appendFileSync(process.argv[1], 'f');process.exit(7)", count];
+  const failed = ['--', process.execPath, '-e', "const fs=require('node:fs'); if(fs.readFileSync(process.argv[1], 'utf8')==='xx'){fs.appendFileSync(process.argv[1],'f'); fs.writeFileSync('report','failed'); process.exit(7)}", count];
   coop([...args, ...failed], 7, dir);
+  assert.match(JSON.parse(coop(['status', '--json'])).updates[0].text, /failed/);
+  unlinkSync(join(dir, 'report'));
   coop([...args, ...failed], 2, dir);
+  coop([...args, '--retry', ...failed], 0, dir);
+  coop([...args, ...failed], 0, dir);
   assert.equal(readFileSync(count, 'utf8'), 'xxf');
+  const stale = ['--', process.execPath, '-e', "require('node:fs').writeFileSync('report', 'dirty')"];
+  coop([...args, ...stale], 2, dir);
+  assert.match(JSON.parse(coop(['status', '--json'])).updates[0].text, /invalid/);
+  unlinkSync(join(dir, 'report'));
   writeFileSync(join(dir, 'x'), 'changed');
   coop([...args, ...job], 2, dir);
   writeFileSync(join(dir, 'x'), 'one');
@@ -146,4 +174,24 @@ test('a conflicting batch escalates without modifying refs or working files', t 
   assert.equal(git('show-ref'), refs);
   assert.equal(git('status', '--porcelain'), '');
   assert.equal(JSON.parse(coop(['status', '--json'])).escalationCount, 1);
+});
+
+test('a concurrent ref move at publication leaves no stale anchor', t => {
+  const { cwd, git, commit, runGit } = fixture(t);
+  git('switch', '-c', 'left');
+  commit('x', 'one');
+  git('switch', '-c', 'right', 'main');
+  commit('y', 'two');
+  const tools = {
+    CliError: Error, announce: () => {}, withTxnLock, runGit,
+    atomicWriteJson(path, data) {
+      atomicWriteJson(path, data);
+      git('update-ref', 'refs/heads/left', 'main');
+    }
+  };
+  assert.throws(() => createBatch(tools, {
+    cwd, stateDir: join(cwd, '.git', 'agent-coop'), agent: 'runner', base: 'refs/heads/main',
+    refs: ['refs/heads/left', 'refs/heads/right']
+  }), /Cannot pin batch/);
+  assert.equal(git('for-each-ref', 'refs/coop/batches'), '');
 });

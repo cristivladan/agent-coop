@@ -1469,7 +1469,7 @@ function cmdClaim(flags) {
   const humanApproved =
     typeof rawHumanApproved === "string" &&
     rawHumanApproved.trim() &&
-    rawHumanApproved.trim().toLowerCase() !== "false"
+    !/^(?:true|false)$/i.test(rawHumanApproved.trim())
       ? rawHumanApproved.trim().slice(0, 240)
       : null;
   const force = parseBool(flags.force, false);
@@ -1488,14 +1488,25 @@ function cmdClaim(flags) {
         throw new CliError("Team claims require --feature and --branch. Read coop status first.", 64);
       }
       const owner = active.find(({ claim }) => claim.agent.toLowerCase() === agent.toLowerCase())?.claim;
-      if (owner && (owner.agent !== agent || owner.branch !== branch || (owner.feature && owner.feature !== feature) ||
+      if (owner && (owner.agent !== agent || (owner.branch && owner.branch !== branch) || (owner.feature && owner.feature !== feature) ||
           (owner.nodeId && owner.nodeId !== nodeId))) {
+        appendJsonLineAtomic(paths.escalationsLog, {
+          id: "esc-" + crypto.randomUUID(), ts: nowIso(), status: "NEEDS_HUMAN",
+          kind: "session_collision", agent, branch, feature, nodeId,
+          activeBranch: owner.branch, activeFeature: owner.feature, activeNode: owner.nodeId,
+        });
         announce(paths, agent, `NEEDS_HUMAN session ID collision for ${feature} on ${branch}. Active work: ${owner.feature} on ${owner.branch}.`);
         throw new CliError("NEEDS_HUMAN: active agent ID already in use. Keep the existing claim and use a unique session ID.", 2);
       }
       // Extending a claim cannot silently abandon previously claimed paths.
-      for (const p of owner?.paths || []) if (!normalizedPaths.includes(p)) normalizedPaths.push(p);
-      publishClaim = !owner || !owner.feature || owner.pr !== pr || normalizedPaths.some(p => !owner.paths.includes(p));
+      const byPath = new Map((owner?.paths || []).map(p => [canonicalKey(p, caseInsensitive), p]));
+      const priorSize = byPath.size;
+      for (const p of normalizedPaths) {
+        const key = canonicalKey(p, caseInsensitive);
+        if (!byPath.has(key)) byPath.set(key, p);
+      }
+      normalizedPaths.splice(0, normalizedPaths.length, ...byPath.values());
+      publishClaim = !owner?.feature || !owner.branch || owner.pr !== pr || priorSize !== byPath.size;
     }
     // Clean up expired claims opportunistically
     for (const item of expired) {
@@ -1859,7 +1870,10 @@ async function cmdRun(flags, passthrough) {
     process.exitCode = batchId ? await runBatch(batchTools, {
       cwd, stateDir, agent, id: batchId, context: getStringFlag(flags, "context"),
       command: passthrough, retry: parseBool(flags.retry, false), execute,
-      ownsSlot: () => heartbeatHeavySlot(stateDir, lease.slot, lease.leaseId),
+      ownsSlot: paths => {
+        const lock = readJsonSafe(slotLockPath(paths, lease.slot));
+        return lock?.leaseId === lease.leaseId && !isLockStale(lock);
+      },
     }) : await execute();
   } finally {
     cleanup();
@@ -2909,8 +2923,8 @@ function cmdDebate(subcmd, flags) {
       }
 
       const human = getStringFlag(flags, "human-approved", "").trim();
-      const manual = existing.status === "NEEDS_HUMAN" || (_cfg.team && existing.round > 1);
-      if (manual && (!human || human.toLowerCase() === "false")) {
+      const manual = existing.status === "NEEDS_HUMAN" || _cfg.team;
+      if (manual && (!human || /^(?:true|false)$/i.test(human))) {
         throw new CliError("NEEDS_HUMAN: record only an explicit human decision via --human-approved <decision>.", 2);
       }
       const evaluated = manual ? { status: "RESOLVED", mode: "human", winnerAgent: null,
@@ -2960,7 +2974,7 @@ function cmdDebate(subcmd, flags) {
       if (!existing) {
         throw new CliError(`Topic "${topicId}" does not exist.`, 4);
       }
-      if (existing.status === "NEEDS_HUMAN" || (_cfg.team && existing.status === "OPEN" && existing.round > 1)) {
+      if (existing.status === "NEEDS_HUMAN" || (_cfg.team && existing.status === "OPEN")) {
         throw new CliError("NEEDS_HUMAN: a timeout cannot settle a disagreement.", 2);
       }
       if (existing.status !== "OPEN") {

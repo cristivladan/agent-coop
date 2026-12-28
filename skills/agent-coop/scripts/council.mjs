@@ -2824,7 +2824,7 @@ function createCouncilHandler(ctx) {
           throw new CliError("NEEDS_HUMAN: a disputed council cannot record a replacement proposal.", 2);
         }
         const evaluated = evaluateCouncilVotes(existing, disputed ? "needs-human" : mode, CliError, {
-          allowIncompleteRoster: force,
+          allowIncompleteRoster: force && !_cfg.team,
         });
 
         if (

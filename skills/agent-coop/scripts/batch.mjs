@@ -1,6 +1,7 @@
 // Local Git objects and immutable manifests. Nothing checks out, pushes or
 // updates a user's branch. Fetch PR heads into named refs before planning.
 import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -45,25 +46,16 @@ export function createBatch(tools, { cwd, stateDir, agent, base, refs }) {
   const { CliError, withTxnLock, atomicWriteJson, appendJsonLineAtomic, announce } = tools;
   const { git, pin, current } = repository(tools, cwd);
   const target = pin(base);
-  const inputs = refs.map(pin).sort((a, b) => a.sha.localeCompare(b.sha));
+  const inputs = refs.map(pin).sort((a, b) => a.sha < b.sha ? -1 : a.sha > b.sha ? 1 : 0);
   if (inputs.length < 2 || new Set([target, ...inputs].map(p => p.sha)).size !== inputs.length + 1) {
     throw new CliError('Select at least two distinct heads and a distinct base.', 64);
   }
   const id = digest([target.sha, ...inputs.map(p => p.sha)]);
   const manifest = file(stateDir, id);
   const batch = { id, agent, base: target, inputs, head: target.sha };
-  function reuse(old) {
-    if (old.agent !== agent || JSON.stringify([old.base, old.inputs]) !== JSON.stringify([target, inputs])) {
-      throw new CliError('NEEDS_HUMAN: this set already has an owner and pinned refs. See batch ' + id, 2);
-    }
-    current(old);
-    if (pin(anchor(id)).sha !== old.head) throw new CliError('Invalid batch anchor.', 2);
-    return old;
-  }
-  const prior = read(manifest);
-  if (prior) return reuse(prior);
   // Build outside the short board lock. Only the transaction winner publishes.
-  for (const { sha, ref } of inputs) {
+  const prior = read(manifest);
+  for (const { sha, ref } of prior ? [] : inputs) {
     const result = tools.runGit(['merge-tree', '--write-tree', batch.head, sha], cwd);
     if (result.status !== 0) {
       withTxnLock(stateDir, paths => {
@@ -76,15 +68,36 @@ export function createBatch(tools, { cwd, stateDir, agent, base, refs }) {
     const tree = result.stdout.split(/\s/)[0];
     batch.head = git('commit-tree', tree, '-p', batch.head, '-p', sha, '-m', 'Integrate ' + ref + ' at ' + sha);
   }
-  current(batch);
   return withTxnLock(stateDir, (paths, cfg, fence) => {
     const old = read(manifest);
-    if (old) return reuse(old);
+    if (old && (old.agent !== agent || JSON.stringify([old.base, old.inputs]) !== JSON.stringify([target, inputs]))) {
+      appendJsonLineAtomic(paths.escalationsLog, { id, agent, ts: new Date().toISOString(),
+        status: 'NEEDS_HUMAN', kind: 'batch_owner_or_refs', owner: old.agent, base: target, inputs });
+      announce(paths, agent, 'NEEDS_HUMAN owner or refs differ for batch ' + id + ' owned by ' + old.agent);
+      throw new CliError('NEEDS_HUMAN: this set already has an owner and pinned refs. See batch ' + id, 2);
+    }
+    if (prior && !old) throw new CliError('Batch manifest disappeared during planning.', 2);
+    const candidate = old || batch;
+    if (candidate.id !== id || !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(candidate.head)) {
+      throw new CliError('Invalid batch manifest.', 2);
+    }
+    current(candidate);
+    const exists = tools.runGit(['show-ref', '--verify', '--quiet', anchor(id)], cwd).status === 0;
+    if (exists && (!old || pin(anchor(id)).sha !== candidate.head)) throw new CliError('Invalid batch anchor.', 2);
+    // Persist the intent first. A retry can finish an interrupted create.
+    // All refs passed check-ref-format. Verify the inputs and anchor in one
+    // Git transaction so a concurrent fetch cannot publish a stale candidate.
     fence();
-    git('update-ref', anchor(id), batch.head, '0'.repeat(batch.head.length));
-    atomicWriteJson(manifest, batch);
-    announce(paths, agent, 'Combined batch ' + id + ' HEAD ' + batch.head + ' from ' + inputs.map(p => p.ref).join(', '));
-    return batch;
+    if (!old) atomicWriteJson(manifest, candidate);
+    const checks = [target, ...inputs].map(p => 'verify ' + p.ref + ' ' + p.sha);
+    checks.push((exists ? 'verify ' : 'create ') + anchor(id) + ' ' + candidate.head);
+    const transaction = spawnSync('git', ['update-ref', '--stdin'], {
+      cwd, input: checks.join('\n') + '\n', encoding: 'utf8', windowsHide: true,
+    });
+    if (transaction.status !== 0) throw new CliError('Cannot pin batch. Check refs and retry. ' + transaction.stderr, 2);
+    fence();
+    if (!exists) announce(paths, agent, 'Combined batch ' + id + ' HEAD ' + candidate.head + ' from ' + inputs.map(p => p.ref).join(', '));
+    return candidate;
   });
 }
 
@@ -98,13 +111,15 @@ export async function runBatch(tools, { cwd, stateDir, agent, id, context, comma
   const { clean, pin } = repository(tools, cwd);
   const validate = () => {
     clean(batch);
-    if (pin(anchor(id)).sha !== batch.head || !ownsSlot()) throw new CliError('Batch anchor or heavy lease lost.', 2);
+    if (pin(anchor(id)).sha !== batch.head) throw new CliError('Batch anchor lost.', 2);
   };
   validate();
   const key = digest([id, batch.head, command, context, process.platform, process.arch, process.version]);
   const receipt = file(stateDir, 'run-' + key);
-  const record = (state, code) => withTxnLock(stateDir, (paths, cfg) => {
+  const record = (state, code) => withTxnLock(stateDir, (paths, cfg, fence) => {
     if (cfg.maxHeavySlots !== 1) throw new CliError('Batch runs require a single heavy slot.', 2);
+    fence();
+    if (!ownsSlot(paths)) throw new CliError('Heavy lease lost.', 2);
     const old = read(receipt);
     if (state === 'running' && old) {
       if (old.key !== key || old.head !== batch.head) throw new CliError('Invalid batch receipt.', 2);
@@ -119,8 +134,22 @@ export async function runBatch(tools, { cwd, stateDir, agent, id, context, comma
     process.stderr.write('[agent-coop] Reusing passed batch ' + key + '\n');
     return 0;
   }
-  const code = await execute();
-  validate();
-  record(code === 0 ? 'passed' : 'failed', code);
-  return code;
+  let code;
+  try { code = await execute(); }
+  catch (err) {
+    record('failed', err.exitCode || 1);
+    throw err;
+  }
+  // A failure remains a failure even if its diagnostics leave the tree dirty.
+  if (code !== 0) {
+    record('failed', code);
+    return code;
+  }
+  try { validate(); }
+  catch (err) {
+    record('invalid', 2);
+    throw err;
+  }
+  record('passed', 0);
+  return 0;
 }
