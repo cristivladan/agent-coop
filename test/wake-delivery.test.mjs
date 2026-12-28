@@ -14096,3 +14096,85 @@ test('regression: Markdown emphasis PR URLs, relative ../pull/N links, comma-adj
     }
   }
 });
+
+test('regression: emphasized trailing-slash URLs (**.../pull/19/**, **/pull/19/files/**), comma-adjacent emphasized /pull/19, and relative Markdown [second](pull/19) work while globs stay excluded', async (t) => {
+  const { extractPrNumber } = await import('../skills/agent-coop/scripts/wake-reviews.mjs');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  // 1) Emphasized trailing-slash PR URLs, comma-adjacent emphasized /pull/19, and [second](pull/19) MUST conflict with PR18.
+  for (const goal of [
+    'Review PR18 and **https://github.com/owner/repo/pull/19/**',
+    'Review PR18 and **/pull/19/files/**',
+    'Review PR18 and **https://github.com/owner/repo/pull/19/files/**',
+    'Review PR18 and **See https://github.com/owner/repo/pull/19/**',
+    'Review PR18 and ~~https://github.com/owner/repo/pull/19/~~',
+    'Review PR18 and _https://github.com/my_org/my_repo/pull/19/_',
+    'Review PR18 and https://github.com/owner/repo/pull/18,**/pull/19**',
+    'Review PR18 and [second](pull/19)',
+    'Review PR18 and [second](pull/19/files)',
+    'Review PR18 and [second](<pull/19>)',
+  ]) {
+    assert.equal(extractPrNumber({ id: 'pr18-emph-trail', goal }), null, `expected conflict for: ${goal}`);
+  }
+
+  // 2) Unemphasized globs (/pull/2/files/**, *.js + /pull/2/files/*) and non-PR Markdown file links ([file](pull/2/test.js)) MUST NOT invent PR 2.
+  assert.equal(extractPrNumber({ id: 'pr18-globs', goal: 'Review PR18', verifyCmd: 'node --test /pull/2/files/** /pull/3/files/** /pull/4/files/* *.js /pull/5/files/*' }), 18);
+  assert.equal(extractPrNumber({ id: 'pr18-mdfile', goal: 'Review PR18 and [file](pull/2/test.js) and [file](pull/2.js) and [file](pull/2/files/@scope/test.js)' }), 18);
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-emph-trail', via: 'antigravity', conversation: 'conv-emph-trail', agents: ['antigravity'], directOnly: true }, reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-emph-trail', via: 'codex', thread: 'thread-emph-trail', agents: ['codex'], directOnly: true }, reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    // 1) All emphasized trailing-slash, comma-adjacent emphasized, and [second](pull/19) conflicts MUST stay preserved when only PR18 merges.
+    for (const [idx, goal] of [
+      'Review PR18 and **https://github.com/owner/repo/pull/19/**',
+      'Review PR18 and **/pull/19/files/**',
+      'Review PR18 and https://github.com/owner/repo/pull/18,**/pull/19**',
+      'Review PR18 and [second](pull/19)',
+      'Review **https://github.com/other/repo/pull/18/**',
+    ].entries()) {
+      const { dir, put } = fixture(t);
+      const now = Date.now();
+      const shaA = 'e'.repeat(40);
+      const poolCfg = { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 };
+      put('wake.json', JSON.stringify({ repo: 'owner/repo', targets: [{ ...a.route, reviewPool: poolCfg }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+      put('wake/reviews/' + a.route.name + '.json', { day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} });
+      const id = `pr18-et-${idx}`;
+      put(`handoffs/${id}.json`, {
+        id, fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review',
+        commitSha: shaA, createdAt: new Date(now - 10_000).toISOString(),
+        goal,
+      });
+      const [dryRow] = (await wake.pass(dir, { 'dry-run': true }, {
+        listPrs: async () => [{ number: 18, state: 'MERGED', headRefOid: shaA, mergedAt: new Date(now - 5_000).toISOString() }],
+      })).report;
+      assert.deepEqual(dryRow.mail, [id], `${a.label} (${goal}): conflict must stay preserved when only owner/repo PR18 merges`);
+    }
+
+    // 2) Glob paths must still allow merged PR18 to settle cleanly.
+    const { dir, put } = fixture(t);
+    const now = Date.now();
+    const shaA = 'f'.repeat(40);
+    const poolCfg = { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 };
+    put('wake.json', JSON.stringify({ repo: 'owner/repo', targets: [{ ...a.route, reviewPool: poolCfg }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+    mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+    put('wake/reviews/' + a.route.name + '.json', { day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} });
+    put('handoffs/pr18-glob-ok.json', {
+      id: 'pr18-glob-ok', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review',
+      commitSha: shaA, createdAt: new Date(now - 10_000).toISOString(),
+      goal: 'Review PR18', verifyCmd: 'node --test /pull/2/files/** /pull/3/files/** *.js /pull/4/files/*',
+    });
+    const [dryRow] = (await wake.pass(dir, { 'dry-run': true }, {
+      listPrs: async () => [{ number: 18, state: 'MERGED', headRefOid: shaA, mergedAt: new Date(now - 5_000).toISOString() }],
+    })).report;
+    assert.deepEqual(dryRow.mail, [], `${a.label}: merged PR18 must settle cleanly despite glob paths`);
+  }
+});
