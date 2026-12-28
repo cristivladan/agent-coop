@@ -394,6 +394,7 @@ function pickGroupHandoff(groupHandoffs, previousItems, ackFor) {
 
 export function splitReviews(board, target, now, options, { consumed, confirmedDispatch, onlyVerdicts = false, openPrHeads, persistedSuperseded, repo = board.reviewRepo, trackedItems = null, ackFor = null, fallbackCoverage = null, waitingFor = null } = {}) {
   const pool = target.reviewPool;
+  const hasPool = Boolean(pool || fallbackCoverage);
   const cutoff = Math.max(parseSince(options.since), parseSince(target.since), now - options.maxAgeHours * 3600000);
   const groups = new Map(), resolved = new Set(), confirmedThrough = new Map(), fallbackLimitIds = new Map(), activeReviewJobIds = new Set();
   const fallbackSuperseded = new Map(), fallbackClearedSuperseded = new Set();
@@ -414,26 +415,38 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     // Check provider identity even if a relay would otherwise go straight
     // to the primary. A durable queue cannot retract an accepted wake-up.
     if (target.agents.some(a => typeof a === 'string' && [author.toLowerCase(), h.fromAgent.toLowerCase()].includes(a.toLowerCase()))
-        || (pool && [author, h.fromAgent].some(a => a.toLowerCase().startsWith((target.via === 'command' ? reviewer : target.via) + '-')))) {
-      if (pool && Date.parse(h.createdAt) > cutoff) selfReviews.add(sha.slice(0, 8));
+        || (hasPool && [author, h.fromAgent].some(a => a.toLowerCase().startsWith((target.via === 'command' ? reviewer : target.via) + '-')))) {
+      if (hasPool && Date.parse(h.createdAt) > cutoff) selfReviews.add(sha.slice(0, 8));
       return false;
     }
-    if (pool && mismatch) return true;
+    if (hasPool && mismatch) return true;
     // Manual wait still knows the route's identities when the service
-    // is offline. Leave pending requests with the caller in that case.
-    if (onlyVerdicts) return true;
+    // is offline. Leave non-superseded pending requests with the caller,
+    // while still honoring persisted/live supersession for review-pool routes.
+    if (onlyVerdicts) {
+      if (!pool || (!persistedSuperseded && !openPrHeads?.size)) return true;
+      const created = Date.parse(h.createdAt);
+      if (!(created > cutoff)) return true;
+      const id = key(author, reviewer, sha);
+      const request = groups.get(id) ?? { id, author, reviewer, sha, handoffs: [], allHandoffs: [] };
+      request.handoffs.push(h);
+      request.allHandoffs.push(h);
+      groups.set(id, request);
+      return false;
+    }
     const created = Date.parse(h.createdAt);
     if (!(created > cutoff)) return false;
     const id = key(author, reviewer, sha);
+    const request = groups.get(id) ?? { id, author, reviewer, sha, handoffs: [], allHandoffs: [] };
+    groups.set(id, request);
+    request.allHandoffs.push(h);
     const sentAt = confirmedDispatch?.(h);
     if (Number.isFinite(sentAt)) {
       confirmedThrough.set(id, Math.max(confirmedThrough.get(id) ?? 0, sentAt));
       return false;
     }
     if (consumed?.(h)) return false;
-    const request = groups.get(id) ?? { id, author, reviewer, sha, handoffs: [] };
     request.handoffs.push(h);
-    groups.set(id, request);
     return false;
   });
   // Synced aliases can arrive out of order. Collect all confirmations
@@ -442,23 +455,26 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
   for (const job of groups.values()) {
     const through = confirmedThrough.get(job.id) ?? 0;
     job.handoffs = job.handoffs.filter(h => Date.parse(h.createdAt) >= through);
-    if (!job.handoffs.length) continue;
-    job.created = Date.parse(job.handoffs[0].createdAt);
-    const jid = (pool || fallbackCoverage) ? createHash('sha256').update(job.id).digest('hex') : null;
-    if (jid) activeReviewJobIds.add(jid);
+    const hasActive = job.handoffs.length > 0;
+    const prHandoffs = job.allHandoffs;
+    const jid = hasPool ? createHash('sha256').update(job.id).digest('hex') : null;
+    if (hasActive) {
+      job.created = Date.parse(job.handoffs[0].createdAt);
+      if (jid && !onlyVerdicts) activeReviewJobIds.add(jid);
+    }
     const savedEntry = jid ? (persistedSuperseded?.[jid] ?? fallbackCoverage?.superseded?.[jid] ?? null) : null;
     const validSaved = Number.isInteger(savedEntry?.pr) && savedEntry.pr > 0
       && typeof savedEntry?.currentSha === 'string' && fullSha.test(savedEntry.currentSha);
-    if (pool || fallbackCoverage) {
+    if (hasPool) {
       // Superseding requires at least one handoff with an explicit/ID PR number (so incidental mentions like
       // 'Fix regression from PR #1151' never trigger supersession alone). Plain follow-ups with no PR ref and
       // text-only refs matching that exact PR remain compatible; any conflicting/multi-PR ref disables supersession.
       // Include validSaved so bare-hash refs (e.g. 'Review #204') after the original PR-prefixed handoff expired
       // are parsed and prevent reusing an unrelated PR's persisted supersession.
-      const groupHasExplicitPr = validSaved || job.handoffs.some(h =>
+      const groupHasExplicitPr = validSaved || prHandoffs.some(h =>
         (Number.isInteger(h?.prNumber) && h.prNumber > 0)
         || /^(?:pr|auto-review-[a-z-]+-?)(\d+)(?:\b|-)/i.test(String(h?.id ?? '')));
-      const infos = job.handoffs.map(h => handoffPrInfo(h, groupHasExplicitPr, repo));
+      const infos = prHandoffs.map(h => handoffPrInfo(h, groupHasExplicitPr, repo));
       const hasConflict = infos.some(i => i.kind === 'conflict');
       const idPrs = infos.filter(i => i.kind === 'pr').map(i => i.pr);
       const allPrs = new Set(infos.filter(i => i.kind === 'pr' || i.kind === 'text-pr').map(i => i.pr));
@@ -467,7 +483,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
         job.mentionedPrs = allPrs;
         if (idPrs.length > 0 && allPrs.size === 1 && pr) {
         job.pr = pr;
-        job.latestExplicitPrCreated = Math.max(0, ...job.handoffs
+        job.latestExplicitPrCreated = Math.max(0, ...prHandoffs
           .filter(h => {
             const hi = handoffPrInfo(h, false, repo);
             return hi.kind === 'pr' && hi.pr === pr;
@@ -479,10 +495,10 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
             // Only supersede when a strictly newer eligible review request for the same PR already targets currentSha.
             // Use the same explicit-PR timestamp basis as persisted supersession so plain follow-ups produce identical
             // decisions on the first pass and after persistence.
-            const latestJobCreated = Math.max(...job.handoffs.map(h => Date.parse(h.createdAt) || 0));
+            const latestJobCreated = Math.max(...prHandoffs.map(h => Date.parse(h.createdAt) || 0));
             const newerHeadTimes = board.handoffs
               .filter(h => {
-                if (!reviewable(h) || !job.handoffs.some(orig => orig.fromAgent.toLowerCase() === h.fromAgent.toLowerCase() && orig.toAgent === h.toAgent)) return false;
+                if (!reviewable(h) || !prHandoffs.some(orig => orig.fromAgent.toLowerCase() === h.fromAgent.toLowerCase() && orig.toAgent === h.toAgent)) return false;
                 if (h.commitSha.toLowerCase() !== currentSha) return false;
                 if (!(Date.parse(h.createdAt) > job.latestExplicitPrCreated)) return false;
                 const hi = handoffPrInfo(h, false, repo);
@@ -503,13 +519,31 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
         job.hasPrConflict = true;
       }
     }
-    job.latestCreated ??= Math.max(...job.handoffs.map(h => Date.parse(h.createdAt) || 0));
+    job.latestCreated ??= Math.max(...prHandoffs.map(h => Date.parse(h.createdAt) || 0));
     job.latestExplicitPrCreated ??= 0;
     const matchesSaved = !job.hasPrConflict && validSaved
       && (job.pr != null ? savedEntry.pr === job.pr : (!job.mentionedPrs?.size || (job.mentionedPrs.size === 1 && job.mentionedPrs.has(savedEntry.pr))));
     if (matchesSaved && openPrHeads?.get(savedEntry.pr) === job.sha) {
       // Authoritative PR lookup confirms a saved PR reverted back to this SHA even after the original PR-prefixed handoff expired.
       job.isCurrentHead = true;
+    }
+    if (onlyVerdicts) {
+      const newerThanSaved = Number.isFinite(savedEntry?.supersededByAt) && job.latestExplicitPrCreated >= savedEntry.supersededByAt;
+      const knownSuperseded = job.superseded ?? (matchesSaved && !newerThanSaved && !job.isCurrentHead ? savedEntry : null);
+      if (!knownSuperseded) handoffs.push(...job.handoffs);
+      continue;
+    }
+    if (!hasActive) {
+      // Confirmed/consumed groups still participate in supersession persistence and authoritative revert clearing.
+      if (hasPool && !fallbackCoverage?.ledgerInvalid) {
+        const newerThanSaved = Number.isFinite(savedEntry?.supersededByAt) && job.latestExplicitPrCreated >= savedEntry.supersededByAt;
+        if (job.superseded) {
+          fallbackSuperseded.set(jid, job.superseded);
+        } else if ((job.isCurrentHead || newerThanSaved) && matchesSaved) {
+          fallbackClearedSuperseded.add(jid);
+        }
+      }
+      continue;
     }
     if (!pool) {
       const pick = (list) => {
@@ -1248,6 +1282,16 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
       .catch(() => { row.state = 'unknown'; })
       .finally(() => tasks.delete(file + ':' + id));
     tasks.set(file + ':' + id, task);
+  }
+  if (!dry) {
+    for (const [id, info] of board.fallbackSuperseded ?? []) persistSuperseded(id, info);
+    for (const id of board.fallbackClearedSuperseded ?? []) {
+      if (state.superseded?.[id]) {
+        delete state.superseded[id];
+        changed = true;
+      }
+    }
+    if (state.superseded && Object.keys(state.superseded).length === 0) delete state.superseded;
   }
   if (limitShas.length) board.reviewLimit = { sent: state.sent, maxPerDay, shas: limitShas };
   if (changed && !dry) save(file, state);

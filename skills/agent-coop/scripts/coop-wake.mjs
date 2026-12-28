@@ -1393,7 +1393,7 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
         ? readSessionFallbackCoverage(dir, target, receiptTarget, confirmedLimitMeta, memory?.items ?? {}, now, recoveredAckIds)
         : null;
       const board = splitForDelivery(dir, snapshot, routing, now, options, openPrHeads, config.repo, fallbackCoverage);
-      if (!dry && (board.fallbackSuperseded?.size || board.fallbackClearedSuperseded?.size)) {
+      if (!dry && !routing.reviewPool && (board.fallbackSuperseded?.size || board.fallbackClearedSuperseded?.size)) {
         try {
           syncSupersededStates(dir, target.name, board.fallbackSuperseded, board.fallbackClearedSuperseded, now);
         } catch {
@@ -1735,7 +1735,12 @@ async function main(argv) {
             continue;
           }
           if (!target.reviewPool || !wakeHealth(dir, target.name, now).service.startsWith('Running')) {
-            board = splitReviews(board, target, now, options, { onlyVerdicts: true });
+            board = splitReviews(board, target, now, options, {
+              onlyVerdicts: true,
+              openPrHeads,
+              persistedSuperseded: target.reviewPool ? savedSuperseded(dir, target) : undefined,
+              repo: config.repo,
+            });
             continue;
           }
           try {
@@ -1743,7 +1748,12 @@ async function main(argv) {
           } catch {
             // Local delivery state may become unreadable after the health check.
             warnings.push('Delivery state unavailable for ' + target.name);
-            board = splitReviews(board, target, now, options, { onlyVerdicts: true });
+            board = splitReviews(board, target, now, options, {
+              onlyVerdicts: true,
+              openPrHeads,
+              persistedSuperseded: target.reviewPool ? savedSuperseded(dir, target) : undefined,
+              repo: config.repo,
+            });
             continue;
           }
           let confirmedLimitIds = null, confirmedLimitAt = now, confirmedLimitMeta = null, recoveredAckIds = null;

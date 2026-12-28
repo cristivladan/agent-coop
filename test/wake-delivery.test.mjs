@@ -7999,3 +7999,158 @@ test('regression: healthy pooled scheduling suppresses unacknowledged dispatched
     assert.doesNotMatch(waitOut, /pr18-old/, `${a.label}: manual wait must suppress superseded unacknowledged pr18-old`);
   }
 });
+
+test('regression: damaged reviews.jsonl enforces same-provider self-review guard on Antigravity and Codex', async (t) => {
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-dmg-self', via: 'antigravity', conversation: 'conv-dmg-self', agents: ['antigravity'], directOnly: true }, reviewer: 'antigravity', sameProviderFrom: 'antigravity-audit' },
+    { label: 'codex', route: { name: 'cx-dmg-self', via: 'codex', thread: 'thread-dmg-self', agents: ['codex'], directOnly: true }, reviewer: 'codex', sameProviderFrom: 'codex-audit' },
+  ];
+
+  for (const a of adapters) {
+    const { dir, put } = fixture(t);
+    const now = Date.now();
+    const sha = 'a'.repeat(40);
+    const route = {
+      ...a.route,
+      reviewPool: { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 5 },
+    };
+    put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+    put('reviews.jsonl', '{broken\n');
+    put('handoffs/pr18-self.json', { id: 'pr18-self', fromAgent: a.sameProviderFrom, toAgent: a.reviewer, mode: 'review', commitSha: sha, prNumber: 18, createdAt: new Date(now - 5000).toISOString(), goal: 'Same-provider self review' });
+
+    let sends = 0;
+    const [row] = (await wake.pass(dir, {}, {
+      send: async () => { sends++; return { queued: true }; },
+      listPrs: async () => [{ number: 18, state: 'OPEN', headRefOid: sha }],
+    })).report;
+    assert.equal(sends, 0, `${a.label}: damaged reviews.jsonl must block same-provider self-review from ${a.sameProviderFrom}`);
+    assert.deepEqual(row.mail, []);
+    assert.match(row.reviewAttention ?? '', /independent reviewer/i);
+  }
+});
+
+test('regression: healthy manual wait honors persisted supersession even when worker is stopped on Antigravity and Codex', async (t) => {
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-stop-sup', via: 'antigravity', conversation: 'conv-stop-sup', agents: ['antigravity'], directOnly: true }, reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-stop-sup', via: 'codex', thread: 'thread-stop-sup', agents: ['codex'], directOnly: true }, reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    const { dir, put, cli } = fixture(t);
+    const now = Date.now();
+    const oldSha = 'a'.repeat(40);
+    const newSha = 'b'.repeat(40);
+    const route = {
+      ...a.route,
+      reviewPool: { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 5 },
+    };
+    put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+    put('reviews.jsonl', '{broken\n');
+    put('handoffs/pr18-old.json', { id: 'pr18-old', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: oldSha, prNumber: 18, createdAt: new Date(now - 5000).toISOString(), goal: 'Old PR 18 review' });
+    put('handoffs/pr18-new.json', { id: 'pr18-new', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: newSha, prNumber: 18, createdAt: new Date(now - 1000).toISOString(), goal: 'New PR 18 review' });
+
+    await wake.pass(dir, {}, {
+      send: async () => ({ queued: true }),
+      listPrs: async () => [{ number: 18, state: 'OPEN', headRefOid: newSha }],
+    });
+
+    // Stop worker (remove heartbeat), disable live PR lookup (no repo), and repair reviews.jsonl!
+    rmSync(join(dir, 'wake/' + a.route.name + '.service.json'), { force: true });
+    put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+    const waitDamaged = cli(script, 'wait', '--agent', a.reviewer, '--max-min', '0.001');
+    assert.doesNotMatch(waitDamaged, /pr18-old/);
+    assert.match(waitDamaged, /pr18-new/);
+
+    put('reviews.jsonl', '');
+    const waitRepaired = cli(script, 'wait', '--agent', a.reviewer, '--max-min', '0.001');
+    assert.doesNotMatch(waitRepaired, /pr18-old/, `${a.label}: repairing reviews.jsonl while worker is stopped must still suppress persisted superseded pr18-old`);
+    assert.match(waitRepaired, /pr18-new/);
+  }
+});
+
+test('regression: acknowledged review still participates in supersession persistence and authoritative revert clearing on Antigravity and Codex', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-ack-sup', via: 'antigravity', conversation: 'conv-ack-sup', agents: ['antigravity'], directOnly: true }, ns: ['antigravity', 'conv-ack-sup'], reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-ack-sup', via: 'codex', thread: 'thread-ack-sup', agents: ['codex'], directOnly: true }, ns: 'thread-ack-sup', reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    const { dir, put } = fixture(t);
+    const now = Date.now();
+    const shaA = 'a'.repeat(40);
+    const shaB = 'b'.repeat(40);
+    const jobA = createHash('sha256').update(JSON.stringify([a.fromAgent, a.reviewer, shaA]).toLowerCase()).digest('hex');
+    const route = {
+      ...a.route,
+      reviewPool: { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 },
+    };
+    put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+    mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+    writeFileSync(join(dir, 'wake/reviews/' + a.route.name + '.json'), JSON.stringify({ day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} }));
+    const createdA1 = new Date(now - 20_000).toISOString();
+    put('handoffs/pr18-a1.json', { id: 'pr18-a1', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaA, prNumber: 18, createdAt: createdA1, goal: 'PR 18 SHA A' });
+
+    // Pass 1: deliver pr18-a1 and immediately ACK it before B becomes HEAD.
+    await wake.pass(dir, {}, {
+      send: async () => ({ queued: true }),
+      listPrs: async () => [{ number: 18, state: 'OPEN', headRefOid: shaA }],
+    });
+    const afterP1 = Date.now();
+    await new Promise(r => setTimeout(r, 20));
+    const ackA1 = 'wake-ack-' + createHash('sha256')
+      .update(JSON.stringify([a.ns, 'handoff', 'pr18-a1', createdA1, a.fromAgent, a.reviewer]))
+      .digest('hex').slice(0, 16);
+    put(`handoffs/${ackA1}.json`, { id: ackA1, fromAgent: a.reviewer, toAgent: a.fromAgent, mode: 'ack', createdAt: new Date(Date.now()).toISOString(), goal: 'Received pr18-a1' });
+
+    // Pass 2: B becomes HEAD with pr18-b created at tB -> MUST persist supersession of A even though pr18-a1 is already ACKed!
+    const tB = Date.now() + 200;
+    put('handoffs/pr18-b.json', { id: 'pr18-b', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaB, prNumber: 18, createdAt: new Date(tB).toISOString(), goal: 'PR 18 SHA B' });
+    await wake.pass(dir, {}, {
+      send: async () => ({ queued: true }),
+      listPrs: async () => [{ number: 18, state: 'OPEN', headRefOid: shaB }],
+    });
+    const ledgerAfterB = JSON.parse(readFileSync(join(dir, 'wake/reviews/' + a.route.name + '.json'), 'utf8'));
+    assert.equal(ledgerAfterB.superseded?.[jobA]?.currentSha, shaB, `${a.label}: acknowledged A must still persist supersession when B becomes HEAD`);
+
+    // Pass 3 (offline): late-synced A sibling created AFTER pr18-a1 dispatch but BEFORE pr18-b MUST be suppressed offline!
+    put('handoffs/pr18-a-late.json', { id: 'pr18-a-late', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaA, prNumber: 18, createdAt: new Date(afterP1 + 10).toISOString(), goal: 'Late-synced stale A before B' });
+    let offlineSends = 0;
+    const [pOffline] = (await wake.pass(dir, {}, {
+      send: async () => { offlineSends++; return { queued: true }; },
+      listPrs: async () => { throw new Error('offline'); },
+    })).report;
+    assert.equal(offlineSends, 0, `${a.label}: late-synced stale A created before B must NOT deliver offline`);
+    assert.equal((pOffline.reviews ?? []).find(r => r.sha === shaA)?.state, 'superseded');
+
+    // Pass 4 (authoritative revert A -> B -> A while only acknowledged pr18-a1 remains): MUST clear saved supersession of A!
+    rmSync(join(dir, 'handoffs/pr18-a-late.json'));
+    await wake.pass(dir, {}, {
+      send: async () => ({ queued: true }),
+      listPrs: async () => [{ number: 18, state: 'OPEN', headRefOid: shaA }],
+    });
+    const ledgerAfterRevert = JSON.parse(readFileSync(join(dir, 'wake/reviews/' + a.route.name + '.json'), 'utf8'));
+    assert.equal(ledgerAfterRevert.superseded?.[jobA], undefined, `${a.label}: authoritative revert back to A must clear saved supersession even when A only has acknowledged handoffs`);
+  }
+});
