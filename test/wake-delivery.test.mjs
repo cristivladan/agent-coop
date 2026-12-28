@@ -12197,3 +12197,181 @@ test('regression: OPEN PR response clears wake/closed cache even when listed in 
     }
   }
 });
+
+test('regression: retained 25h-old unresolved fallback receipt resolves against cached MERGED PR18 so newer same-SHA PR17 delivers on pass 1 (healthy and damaged logs, on-disk and deleted handoff)', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-age-merged', via: 'antigravity', conversation: 'conv-age-merged', agents: ['antigravity'], directOnly: true }, session: 'antigravity:conv-age-merged', reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-age-merged', via: 'codex', thread: 'thread-age-merged', agents: ['codex'], directOnly: true }, session: 'codex:thread-age-merged', reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    for (const damaged of [false, true]) {
+      for (const mode of ['on-disk-25h', 'deleted-25h', 'dispatched-nonpr-id-deleted-25h']) {
+        const { dir, put } = fixture(t);
+        const now = Date.now();
+        const shaA = 'a'.repeat(40);
+        const jobA = createHash('sha256').update(JSON.stringify([a.fromAgent, a.reviewer, shaA]).toLowerCase()).digest('hex');
+        const route = {
+          ...a.route,
+          reviewPool: { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 },
+        };
+        put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+        mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+        put('wake/reviews/' + a.route.name + '.json', { day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} });
+
+        const oldHandoffId = mode === 'dispatched-nonpr-id-deleted-25h' ? 'rev-alpha-old' : 'pr18-old-ret';
+        const oldGoal = mode === 'dispatched-nonpr-id-deleted-25h' ? 'Review https://github.com/owner/test-repo/pull/18' : 'Review PR #18';
+        let oldCreated = now - 60_000;
+        let oldCreatedIso = new Date(oldCreated).toISOString();
+        put('handoffs/' + oldHandoffId + '.json', {
+          id: oldHandoffId, fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review',
+          commitSha: shaA, ...(mode === 'dispatched-nonpr-id-deleted-25h' ? { prNumber: 18 } : {}), createdAt: oldCreatedIso, goal: oldGoal,
+        });
+
+        let ackOld;
+        if (mode === 'dispatched-nonpr-id-deleted-25h') {
+          // Dispatch via real receiptPass first (records optional `pr: 18` on receipt item), then cache MERGED, then age to 25h and delete file.
+          const [p0] = (await wake.pass(dir, {}, {
+            send: async () => ({ queued: true }),
+            listPrs: async () => [{ number: 18, state: 'OPEN', headRefOid: shaA }],
+          })).report;
+          assert.deepEqual(p0.mail, [oldHandoffId]);
+          // Review-only pass caches PR18 as MERGED while handoff is still within 24h.
+          await wake.pass(dir, { 'review-only': true }, {
+            listPrs: async () => [{ number: 18, state: 'MERGED', headRefOid: shaA, mergedAt: new Date(now - 30_000).toISOString() }],
+          });
+          // Age receipt and review-ledger acceptance to 25h old and delete the original handoff file.
+          const memPath = join(dir, 'wake', a.route.name + '.json');
+          const mem0 = JSON.parse(readFileSync(memPath, 'utf8'));
+          const oldEntryKey = Object.keys(mem0.items)[0];
+          ackOld = oldEntryKey;
+          assert.equal(mem0.items[oldEntryKey].pr, 18, `${a.label}: receiptPass must record pr: 18 for explicit local PR URL handoff`);
+          mem0.items[oldEntryKey].created = now - 25 * 3600_000;
+          mem0.items[oldEntryKey].at = now - 25 * 3600_000 + 1000;
+          mem0.items[oldEntryKey].state = 'unconfirmed';
+          put('wake/' + a.route.name + '.json', mem0);
+          const revLedgerPath = join(dir, 'wake/reviews', a.route.name + '.json');
+          const revLedger = JSON.parse(readFileSync(revLedgerPath, 'utf8'));
+          if (revLedger.limitFallbackAccepted?.[jobA]?.sessions?.[a.session]) {
+            revLedger.limitFallbackAccepted[jobA].sessions[a.session] = now - 25 * 3600_000 + 1000;
+          }
+          put('wake/reviews/' + a.route.name + '.json', revLedger);
+          rmSync(join(dir, 'handoffs', oldHandoffId + '.json'));
+        } else {
+          // Review-only pass caches PR18 as MERGED while handoff is still within 24h.
+          await wake.pass(dir, { 'review-only': true }, {
+            listPrs: async () => [{ number: 18, state: 'MERGED', headRefOid: shaA, mergedAt: new Date(now - 30_000).toISOString() }],
+          });
+          // Now age original handoff & retained unresolved receipt to 25 hours old (> maxAgeHours: 24).
+          oldCreated = now - 25 * 3600_000;
+          oldCreatedIso = new Date(oldCreated).toISOString();
+          if (mode === 'on-disk-25h') {
+            put('handoffs/' + oldHandoffId + '.json', {
+              id: oldHandoffId, fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review',
+              commitSha: shaA, createdAt: oldCreatedIso, goal: 'Review PR #18',
+            });
+          } else {
+            rmSync(join(dir, 'handoffs', oldHandoffId + '.json'));
+          }
+          const ns = a.route.via === 'codex' ? a.route.thread : a.session;
+          ackOld = 'wake-ack-' + createHash('sha256')
+            .update(JSON.stringify([ns, 'handoff', oldHandoffId, oldCreatedIso, a.fromAgent, a.reviewer]))
+            .digest('hex').slice(0, 16);
+          put('wake/' + a.route.name + '.json', {
+            day: new Date(now).toISOString().slice(0, 10),
+            sent: 1,
+            walGen: 1,
+            items: {
+              [ackOld]: { id: oldHandoffId, from: a.fromAgent, to: a.reviewer, created: oldCreated, at: oldCreated + 1000, tries: 1, state: 'unconfirmed', session: a.session, limitFallbackId: jobA },
+            },
+          });
+        }
+
+        put('reviews.jsonl', damaged ? '{broken\n' : '');
+        // Newer same-SHA PR17 handoff arrives (pool cap exhausted / damaged log -> falls back to primary).
+        put('handoffs/pr17-new-sib.json', {
+          id: 'pr17-new-sib', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review',
+          commitSha: shaA, createdAt: new Date(now - 5_000).toISOString(), goal: 'Review PR #17',
+        });
+
+        // Also seed an ordinary non-review handoff with a pr18- prefix to prove merge resolution never clears non-reviews!
+        if (mode === 'on-disk-25h' && !damaged) {
+          put('handoffs/pr18-deploy-task.json', {
+            id: 'pr18-deploy-task', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'implement',
+            createdAt: new Date(now - 4_000).toISOString(), goal: 'Post-merge follow-up task for PR #18',
+          });
+        }
+
+        // Pass 1 (with listPrs only returning PR17 OPEN — PR18 MUST resolve from wake/merged cache!):
+        let sends = 0;
+        const [p1] = (await wake.pass(dir, {}, {
+          send: async () => { sends++; return { queued: true }; },
+          listPrs: async () => [{ number: 17, state: 'OPEN', headRefOid: shaA }],
+        })).report;
+        assert.equal(sends, 1, `${a.label}/damaged=${damaged}/${mode}: Pass 1 must deliver PR17 immediately once 25h-old PR18 resolves against cached MERGED evidence`);
+        assert.ok(p1.mail.includes('pr17-new-sib'), `${a.label}/damaged=${damaged}/${mode}: Pass 1 must deliver pr17-new-sib`);
+        if (mode === 'on-disk-25h' && !damaged) {
+          assert.ok(p1.mail.includes('pr18-deploy-task'), `${a.label}: non-review handoff pr18-deploy-task must not be suppressed by PR18 merge`);
+        }
+        const memAfter = JSON.parse(readFileSync(join(dir, 'wake', a.route.name + '.json'), 'utf8'));
+        assert.equal(memAfter.items?.[ackOld], undefined, `${a.label}/damaged=${damaged}/${mode}: resolved 25h-old PR18 receipt must settle and prune cleanly`);
+      }
+    }
+  }
+
+  // Conflicting on-disk 25h-old multi-PR handoff ("Review PR #18 and PR #19") must NOT be resolved by PR18 merge alone.
+  {
+    const { dir, put } = fixture(t);
+    const now = Date.now();
+    const shaA = 'b'.repeat(40);
+    const jobA = createHash('sha256').update(JSON.stringify(['codex', 'antigravity', shaA]).toLowerCase()).digest('hex');
+    const route = {
+      name: 'ag-age-conflict', via: 'antigravity', conversation: 'conv-age-conflict',
+      agents: ['antigravity'], directOnly: true,
+      reviewPool: { reviewer: 'antigravity', maxParallel: 1, base: 'origin/main', maxPerDay: 1 },
+    };
+    put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+    mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+    put('wake/reviews/ag-age-conflict.json', { day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} });
+    // Pre-cache PR18 as MERGED via a clean PR18 review-only pass first.
+    put('handoffs/pr18-seed.json', { id: 'pr18-seed', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: shaA, createdAt: new Date(now - 30_000).toISOString(), goal: 'Review PR #18' });
+    await wake.pass(dir, { 'review-only': true }, { listPrs: async () => [{ number: 18, state: 'MERGED', headRefOid: shaA, mergedAt: new Date(now - 20_000).toISOString() }] });
+    rmSync(join(dir, 'handoffs/pr18-seed.json'));
+
+    const oldCreated = now - 25 * 3600_000;
+    const oldCreatedIso = new Date(oldCreated).toISOString();
+    put('handoffs/pr18-conflict-old.json', {
+      id: 'pr18-conflict-old', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review',
+      commitSha: shaA, createdAt: oldCreatedIso, goal: 'Review PR #18 and PR #19',
+    });
+    const ackOld = 'wake-ack-' + createHash('sha256')
+      .update(JSON.stringify(['antigravity:conv-age-conflict', 'handoff', 'pr18-conflict-old', oldCreatedIso, 'codex', 'antigravity']))
+      .digest('hex').slice(0, 16);
+    put('wake/ag-age-conflict.json', {
+      day: new Date(now).toISOString().slice(0, 10),
+      sent: 1,
+      walGen: 1,
+      items: {
+        [ackOld]: { id: 'pr18-conflict-old', from: 'codex', to: 'antigravity', created: oldCreated, at: oldCreated + 1000, tries: 1, state: 'unconfirmed', session: 'antigravity:conv-age-conflict', limitFallbackId: jobA },
+      },
+    });
+    put('handoffs/pr17-conflict-sib.json', {
+      id: 'pr17-conflict-sib', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review',
+      commitSha: shaA, createdAt: new Date(now - 5_000).toISOString(), goal: 'Review PR #17',
+    });
+    let sends = 0;
+    await wake.pass(dir, {}, {
+      send: async () => { sends++; return { queued: true }; },
+      listPrs: async () => [{ number: 17, state: 'OPEN', headRefOid: shaA }],
+    });
+    assert.equal(sends, 0, 'conflicting on-disk multi-PR handoff (PR #18 and PR #19) must not be falsely resolved by PR18 merge alone');
+  }
+});

@@ -341,21 +341,66 @@ function reviewPr(h, repo) {
   return info.kind === 'pr' && validPrNumber(info.pr) ? info.pr : null;
 }
 
+export function reviewHandoffPr(h, repo) {
+  return (h && reviewable(h)) ? reviewPr(h, repo) : null;
+}
+
+function receiptPr(item, repo) {
+  if (validPrNumber(item?.pr)) return item.pr;
+  if (typeof item?.limitFallbackId === 'string' && item.limitFallbackId && typeof item.id === 'string' && item.id) {
+    return reviewPr({ id: item.id, goal: '', verify: '' }, repo);
+  }
+  return null;
+}
+
 const parseSince = (v) => (typeof v === 'number' && Number.isFinite(v)) ? v : (typeof v === 'string' && Number.isFinite(Date.parse(v)) ? Date.parse(v) : 0);
 
-export function pendingReviewPrs(board, targets, now, options, repo, loadSuperseded) {
+export function pendingReviewPrs(board, targets, now, options, repo, loadSuperseded, loadReceipts) {
   const numbers = new Set();
   const saved = new Map();
+  const retainedKeysByTarget = new Map();
   const routes = new Map(targets.flatMap(t => t.agents.map(alias => [alias, t])));
+  const cutoff = Math.max(parseSince(options.since), now - options.maxAgeHours * 3600000);
+  if (typeof loadReceipts === 'function') {
+    const boardHandoffKeys = new Set(board.handoffs.filter(h => h.mode !== 'ack').map(handoffKey));
+    for (const target of targets) {
+      const receiptTarget = receiptIdentityTarget(target);
+      const sessionId = receiptSessionId(receiptTarget);
+      if (!sessionId) continue;
+      let items;
+      try { items = loadReceipts(target); } catch { continue; }
+      if (!items || typeof items !== 'object') continue;
+      for (const [ack, item] of Object.entries(items)) {
+        if (!item || isUndeliveredReceipt(item) || ['confirmed', 'reviewed'].includes(item.state)) continue;
+        if (!(item.session === sessionId || (!item.session && receiptMatchesSession(ack, item, receiptTarget)))) continue;
+        const itemAgeAt = Math.max(
+          Number.isFinite(item.created) ? item.created : -Infinity,
+          Number.isFinite(item.at) ? item.at : -Infinity,
+        );
+        const hasFallback = typeof item.limitFallbackId === 'string' && Boolean(item.limitFallbackId);
+        if (!hasFallback && itemAgeAt < cutoff) continue;
+        const dk = deliveryKey(item);
+        if (boardHandoffKeys.has(dk)) {
+          let keys = retainedKeysByTarget.get(target);
+          if (!keys) { keys = new Set(); retainedKeysByTarget.set(target, keys); }
+          keys.add(dk);
+        } else {
+          const pr = receiptPr(item, repo);
+          if (validPrNumber(pr)) numbers.add(pr);
+        }
+      }
+    }
+  }
   for (const h of board.handoffs) {
     const target = routes.get(h.toAgent);
     if (!target || !reviewable(h)) continue;
-    const cutoff = Math.max(parseSince(options.since), now - options.maxAgeHours * 3600000);
-    if (!(Date.parse(h.createdAt) > cutoff)) continue;
+    const inWindow = Date.parse(h.createdAt) > cutoff;
+    const retained = Boolean(retainedKeysByTarget.get(target)?.has(handoffKey(h)));
+    if (!inWindow && !retained) continue;
     const { author, decided } = reviewIdentity(h, target, board.reviewed);
     if (decided) continue;
     let pr = reviewPr(h, repo);
-    if (target.reviewPool) {
+    if (inWindow && target.reviewPool) {
       // Saved superseded PRs on this SHA still need an open-head lookup
       // to detect a revert even when another PR or plain follow-up arrives.
       if (!saved.has(target)) saved.set(target, loadSuperseded(target));
@@ -531,7 +576,9 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     }
     return false;
   };
+  const seenHandoffKeys = new Set();
   const handoffs = sortedHandoffs.filter(h => {
+    if (h.mode !== 'ack') seenHandoffKeys.add(handoffKey(h));
     if (!target.agents.includes(h.toAgent)) return true;
     if (!reviewable(h)) {
       if (waitingFor && !['ack', 'status'].includes(h.mode) && !target.agents.includes(h.fromAgent)) {
@@ -596,12 +643,12 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
         if (isPreCutoverSuperseded(h, author, id, jid, sha, created)) return false;
         if (isTrackedDispatched(h)) {
           if (waitingFor?.includes(h.toAgent)) awaitingReceipt.add(h);
-          preCutoverReview.set(h, { id, jid, dispatched: true });
+          preCutoverReview.set(h, { id, jid, sha, dispatched: true });
           return true;
         }
         const coveredAt = (jid && sessionAccepted) ? sessionAccepted.get(jid) : undefined;
         if (Number.isFinite(coveredAt) && created <= coveredAt) return false;
-        preCutoverReview.set(h, { id, jid, dispatched: false });
+        preCutoverReview.set(h, { id, jid, sha, dispatched: false });
         return true;
       }
       const needGroup = Boolean(confirmedDispatch || (pool && (persistedSuperseded || openPrHeads?.size)) || sessionAccepted?.size || unresolvedFallbacks?.size);
@@ -638,7 +685,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
           && !fallbackCoverage?.ledgerInvalid && !fallbackCoverage?.heldJobs?.has(jid)
           && !isPreCutoverSuperseded(h, author, id, jid, sha, created)) {
         awaitingReceipt.add(h);
-        preCutoverReview.set(h, { id, jid, dispatched: true });
+        preCutoverReview.set(h, { id, jid, sha, dispatched: true });
         return true;
       }
       return false;
@@ -655,6 +702,35 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     request.handoffs.push(h);
     return false;
   });
+  if (board.closedPrs?.size && trackedItems) {
+    const jobShaByJid = new Map();
+    if (hasPool) {
+      for (const job of groups.values()) {
+        jobShaByJid.set(createHash('sha256').update(job.id).digest('hex'), job.sha);
+      }
+      for (const meta of preCutoverReview.values()) {
+        if (meta.jid && meta.sha) jobShaByJid.set(meta.jid, meta.sha);
+      }
+    }
+    for (const item of Object.values(trackedItems)) {
+      if (!item || item.state === 'confirmed' || item.state === 'reviewed') continue;
+      if (!target.agents.includes(item.to)) continue;
+      const dk = deliveryKey(item);
+      if (resolved.has(dk) || seenHandoffKeys.has(dk)) continue;
+      const pr = receiptPr(item, repo);
+      const closed = validPrNumber(pr) ? board.closedPrs.get(pr) : null;
+      if (!closed) continue;
+      const closedAt = Date.parse(closed.mergedAt ?? closed.closedAt);
+      const itemCreated = Number.isFinite(item.created) ? item.created : NaN;
+      const priorRound = Number.isFinite(itemCreated) && Number.isFinite(closedAt) && itemCreated <= closedAt;
+      const jobSha = typeof item.limitFallbackId === 'string' ? jobShaByJid.get(item.limitFallbackId) : null;
+      const sameHead = Boolean(jobSha && closed.headRefOid && closed.headRefOid.toLowerCase() === jobSha);
+      if (priorRound || sameHead) {
+        resolved.add(dk);
+        if (closed.state === 'CLOSED') closedResolved.add(dk);
+      }
+    }
+  }
   if (preCutoverReview.size > 0 && (confirmedThrough.size > 0 || (onlyVerdicts && unresolvedFallbacks?.size))) {
     for (let i = handoffs.length - 1; i >= 0; i--) {
       const h = handoffs[i];

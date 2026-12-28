@@ -18,7 +18,7 @@ import { appendWakeJournal, claimWorker, commitWakeMemory, hasWakeJournal, isLeg
 import { syncState } from './coop-sync.mjs';
 import { atomicWriteJson as write } from './coop.mjs';
 import { canDeliver, codexActivity, deliver, unreachableReason } from './wake-adapters.mjs';
-import { deliveryKey, isHandoffReviewed, pendingReviewPrs, readSessionFallbackCoverage, recordLimitFallbackAccepted, reviewKeysWithOffset, scheduleReviews, splitReviews, syncSupersededStates, validReviewKey } from './wake-reviews.mjs';
+import { deliveryKey, isHandoffReviewed, pendingReviewPrs, readSessionFallbackCoverage, recordLimitFallbackAccepted, reviewHandoffPr, reviewKeysWithOffset, scheduleReviews, splitReviews, syncSupersededStates, validReviewKey } from './wake-reviews.mjs';
 
 export { canDeliver, deliver };
 
@@ -514,7 +514,13 @@ async function reviewSnapshot(dir, targets, config, options, { listPrs = listPul
     const file = n => join(home, hash([repo, n]) + '.json');
     const closedFile = n => join(closedHome, hash([repo, n]) + '.json');
     const valid = p => Number.isInteger(p?.number) && /^[a-f0-9]{40}$/i.test(p.headRefOid ?? '');
-    const pending = pendingReviewPrs(board, targets, Date.now(), options, repo, target => savedSuperseded(dir, target));
+    const pending = pendingReviewPrs(
+      board, targets, Date.now(), options, repo,
+      target => savedSuperseded(dir, target),
+      target => {
+        try { return readWakeMemory(join(dir, 'wake', target.name + '.json'), {}).items; } catch { return null; }
+      },
+    );
     const numbers = pending.filter(n => {
       const cached = json(file(n), null);
       if (!valid(cached) || cached.repo !== repo || cached.number !== n || cached.state !== 'MERGED') return true;
@@ -853,6 +859,7 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
         item.state = 'reviewed';
         delete item.reason;
         delete item.limitFallbackId;
+        delete item.pr;
         dirty = true;
       } else if (['queued', 'resumed', 'sending'].includes(item.state) && now - item.at >= options.retryMin * 60000) {
         // A pool may already own the underlying handoff. Age every receipt
@@ -1142,9 +1149,12 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
         const sendingEntries = {};
         for (const m of batch) {
           const fallbackId = m.kind === 'handoff' ? limitFallbackByHandoff.get(m.id) : undefined;
+          const handoff = m.kind === 'handoff' ? handoffByAck.get(m.ack) : null;
+          const pr = handoff ? reviewHandoffPr(handoff, config?.repo) : null;
           sendingEntries[m.ack] = { id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt),
             at: batchNow, tries: (items[m.ack]?.tries ?? 0) + 1, state: 'sending', session: sessionId,
-            ...(fallbackId ? { limitFallbackId: fallbackId } : {}) };
+            ...(fallbackId ? { limitFallbackId: fallbackId } : {}),
+            ...(pr ? { pr } : {}) };
         }
         const nextSent = memory.sent + 1;
         // Append O(batch) sending intent (including PR throttle when untested PRs ride with this batch) before mutating
