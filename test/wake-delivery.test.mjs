@@ -12849,3 +12849,193 @@ test('regression: deleted legacy fallback receipt without pr/prRepo fails closed
     }
   }
 });
+
+test('regression: switching both repository and session never settles old session receipt or erases its limitFallbackId/prRepo on new repo merge', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', r1: { name: 'ag-both-sw', via: 'antigravity', conversation: 'conv-sw-1', agents: ['antigravity'], directOnly: true }, r2: { name: 'ag-both-sw', via: 'antigravity', conversation: 'conv-sw-2', agents: ['antigravity'], directOnly: true }, reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', r1: { name: 'cx-both-sw', via: 'codex', thread: 'thread-sw-1', agents: ['codex'], directOnly: true }, r2: { name: 'cx-both-sw', via: 'codex', thread: 'thread-sw-2', agents: ['codex'], directOnly: true }, reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    for (const damaged of [false, true]) {
+      const { dir, put } = fixture(t);
+      const now = Date.now();
+      const shaA = '7'.repeat(40);
+      const shaB = '8'.repeat(40);
+      const jobA = createHash('sha256').update(JSON.stringify([a.fromAgent, a.reviewer, shaA]).toLowerCase()).digest('hex');
+      const poolCfg = { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 };
+      put('wake.json', JSON.stringify({ repo: 'owner/repo-a', targets: [{ ...a.r1, reviewPool: poolCfg }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+      put('wake/reviews/' + a.r1.name + '.json', { day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} });
+      put('handoffs/pr18-both-sw.json', {
+        id: 'pr18-both-sw', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review',
+        commitSha: shaA, createdAt: new Date(now - 20_000).toISOString(), goal: 'Review PR #18',
+      });
+      const [p0] = (await wake.pass(dir, {}, {
+        send: async () => ({ queued: true }),
+        listPrs: async () => [{ number: 18, state: 'OPEN', headRefOid: shaA }],
+      })).report;
+      assert.deepEqual(p0.mail, ['pr18-both-sw']);
+      const memPath = join(dir, 'wake', a.r1.name + '.json');
+      const memBefore = JSON.parse(readFileSync(memPath, 'utf8'));
+      const ack1 = Object.keys(memBefore.items)[0];
+      assert.equal(memBefore.items[ack1].pr, 18);
+      assert.equal(memBefore.items[ack1].prRepo, 'owner/repo-a');
+      assert.equal(memBefore.items[ack1].limitFallbackId, jobA);
+
+      // Switch BOTH repository (owner/repo-b) AND session (r2), then merge PR #18 in owner/repo-b while pr18-both-sw remains on disk!
+      put('wake.json', JSON.stringify({ repo: 'owner/repo-b', targets: [{ ...a.r2, reviewPool: poolCfg }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      put('reviews.jsonl', damaged ? '{broken\n' : '');
+      await wake.pass(dir, {}, {
+        send: async () => ({ queued: true }),
+        listPrs: async () => [{ number: 18, state: 'MERGED', headRefOid: shaB, mergedAt: new Date(now - 5_000).toISOString() }],
+      });
+
+      const memAfter = JSON.parse(readFileSync(memPath, 'utf8'));
+      assert.notEqual(memAfter.items?.[ack1]?.state, 'reviewed', `${a.label}/damaged=${damaged}: switching both repo and session must NOT mark old session receipt reviewed`);
+      assert.equal(memAfter.items?.[ack1]?.limitFallbackId, jobA, `${a.label}/damaged=${damaged}: old session receipt must retain limitFallbackId`);
+      assert.equal(memAfter.items?.[ack1]?.pr, 18, `${a.label}/damaged=${damaged}: old session receipt must retain pr`);
+      assert.equal(memAfter.items?.[ack1]?.prRepo, 'owner/repo-a', `${a.label}/damaged=${damaged}: old session receipt must retain prRepo`);
+    }
+  }
+});
+
+test('regression: open-PR supersession and persisted supersession evidence enforce repository scope across repo switches', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-sup-repo', via: 'antigravity', conversation: 'conv-sup-repo', agents: ['antigravity'], directOnly: true }, reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-sup-repo', via: 'codex', thread: 'thread-sup-repo', agents: ['codex'], directOnly: true }, reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    // Subcase A: Live open-PR supersession must NOT supersede an outstanding repo-A PR18 receipt when repo B advances PR18!
+    for (const damaged of [false, true]) {
+      const { dir, put } = fixture(t);
+      const now = Date.now();
+      const shaA = '9'.repeat(40);
+      const shaB = 'a'.repeat(40);
+      const jobA = createHash('sha256').update(JSON.stringify([a.fromAgent, a.reviewer, shaA]).toLowerCase()).digest('hex');
+      const poolCfg = { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 };
+      put('wake.json', JSON.stringify({ repo: 'owner/repo-a', targets: [{ ...a.route, reviewPool: poolCfg }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+      put('wake/reviews/' + a.route.name + '.json', { day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} });
+      put('handoffs/pr18-open-a.json', {
+        id: 'pr18-open-a', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review',
+        commitSha: shaA, createdAt: new Date(now - 20_000).toISOString(), goal: 'Review PR #18',
+      });
+      await wake.pass(dir, {}, {
+        send: async () => ({ queued: true }),
+        listPrs: async () => [{ number: 18, state: 'OPEN', headRefOid: shaA }],
+      });
+
+      // Switch to owner/repo-b and send a newer PR #18 request at shaB!
+      put('wake.json', JSON.stringify({ repo: 'owner/repo-b', targets: [{ ...a.route, reviewPool: poolCfg }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      put('reviews.jsonl', damaged ? '{broken\n' : '');
+      put('handoffs/pr18-open-b.json', {
+        id: 'pr18-open-b', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review',
+        commitSha: shaB, createdAt: new Date(now - 5_000).toISOString(), goal: 'Review PR #18',
+      });
+      const [p1] = (await wake.pass(dir, {}, {
+        send: async () => ({ queued: true }),
+        listPrs: async () => [{ number: 18, state: 'OPEN', headRefOid: shaB }],
+      })).report;
+      const revA = p1.reviews?.find(r => r.sha === shaA);
+      assert.notEqual(revA?.state, 'superseded', `${a.label}/damaged=${damaged}: repo B PR #18 must NOT live-supersede repo A PR #18 receipt`);
+      const ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews', a.route.name + '.json'), 'utf8'));
+      assert.equal(ledger.superseded?.[jobA], undefined, `${a.label}/damaged=${damaged}: repo B PR #18 must NOT persist supersession for repo A PR #18 receipt`);
+    }
+
+    // Subcase B: Persisted supersession from owner/repo-a must NOT supersede PR #18 in owner/repo-b (even offline),
+    // and repo-b PR #18 at shaA must NOT erase repo-a's persisted supersession!
+    {
+      const { dir, put } = fixture(t);
+      const now = Date.now();
+      const shaA = 'b'.repeat(40);
+      const shaB = 'c'.repeat(40);
+      const jobA = createHash('sha256').update(JSON.stringify([a.fromAgent, a.reviewer, shaA]).toLowerCase()).digest('hex');
+      const poolCfg = { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 };
+      put('wake.json', JSON.stringify({ repo: 'owner/repo-a', targets: [{ ...a.route, reviewPool: poolCfg }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+      put('wake/reviews/' + a.route.name + '.json', { day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} });
+      put('handoffs/pr18-sup-a1.json', { id: 'pr18-sup-a1', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaA, createdAt: new Date(now - 20_000).toISOString(), goal: 'Review PR #18' });
+      put('handoffs/pr18-sup-a2.json', { id: 'pr18-sup-a2', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaB, createdAt: new Date(now - 10_000).toISOString(), goal: 'Review PR #18' });
+      await wake.pass(dir, { 'review-only': true }, { listPrs: async () => [{ number: 18, state: 'OPEN', headRefOid: shaB }] });
+
+      const ledgerA = JSON.parse(readFileSync(join(dir, 'wake/reviews', a.route.name + '.json'), 'utf8'));
+      assert.equal(ledgerA.superseded?.[jobA]?.pr, 18);
+      assert.equal(ledgerA.superseded?.[jobA]?.repo, 'owner/repo-a', `${a.label}: persisted supersession must record originating repo`);
+
+      // Switch to owner/repo-b, replace handoffs with repo-b PR #18 at shaA, and test offline!
+      rmSync(join(dir, 'handoffs/pr18-sup-a1.json'));
+      rmSync(join(dir, 'handoffs/pr18-sup-a2.json'));
+      put('wake.json', JSON.stringify({ repo: 'owner/repo-b', targets: [{ ...a.route, reviewPool: poolCfg }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      put('handoffs/pr18-in-repo-b.json', { id: 'pr18-in-repo-b', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaA, createdAt: new Date(now - 5_000).toISOString(), goal: 'Review PR #18' });
+
+      const [offlineB] = (await wake.pass(dir, { 'dry-run': true }, { listPrs: async () => { throw new Error('offline'); } })).report;
+      assert.deepEqual(offlineB.mail, ['pr18-in-repo-b'], `${a.label}: repo-a persisted supersession must NOT suppress repo-b PR #18 offline`);
+
+      // Even online with repo-b PR #18 at shaA, repo-a's persisted supersession must NOT be erased!
+      await wake.pass(dir, { 'review-only': true }, { listPrs: async () => [{ number: 18, state: 'OPEN', headRefOid: shaA }] });
+      const ledgerAfterB = JSON.parse(readFileSync(join(dir, 'wake/reviews', a.route.name + '.json'), 'utf8'));
+      assert.equal(ledgerAfterB.superseded?.[jobA]?.repo, 'owner/repo-a', `${a.label}: repo-b lookup must NOT erase repo-a persisted supersession`);
+    }
+  }
+});
+
+test('regression: readWakeMemory normalizes legacy pr:null sentinel in snapshot and WAL while rejecting corrupt pr/prRepo combinations', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const { readWakeMemory } = await import('../skills/agent-coop/scripts/wake-state.mjs');
+  const { dir, put } = fixture(t);
+  const now = Date.now();
+  const ack1 = 'wake-ack-' + createHash('sha256').update('legacy-snap-null').digest('hex').slice(0, 16);
+  const ack2 = 'wake-ack-' + createHash('sha256').update('legacy-wal-null').digest('hex').slice(0, 16);
+  const memPath = join(dir, 'wake/ag-leg-null.json');
+  mkdirSync(join(dir, 'wake'), { recursive: true });
+  put('wake/ag-leg-null.json', {
+    day: new Date(now).toISOString().slice(0, 10),
+    sent: 1,
+    walGen: 1,
+    items: {
+      [ack1]: { id: 'pr18-snap', from: 'codex', to: 'antigravity', created: now - 10_000, at: now - 9_000, tries: 1, state: 'queued', session: 'antigravity:conv-1', pr: null },
+    },
+  });
+  writeFileSync(memPath + '.wal', JSON.stringify({
+    gen: 2,
+    day: new Date(now).toISOString().slice(0, 10),
+    sent: 2,
+    items: {
+      [ack2]: { id: 'pr18-wal', from: 'codex', to: 'antigravity', created: now - 5_000, at: now - 4_000, tries: 1, state: 'sending', session: 'antigravity:conv-1', pr: null },
+    },
+  }) + '\n');
+
+  const recovered = readWakeMemory(memPath);
+  assert.equal(Object.hasOwn(recovered.items[ack1], 'pr'), false, 'snapshot legacy pr:null must normalize to absent pr');
+  assert.equal(Object.hasOwn(recovered.items[ack2], 'pr'), false, 'WAL legacy pr:null must normalize to absent pr');
+
+  // Corrupt combination (pr: null WITH prRepo) must still fail validation fail-closed.
+  const badPath = join(dir, 'wake/ag-bad-null.json');
+  put('wake/ag-bad-null.json', {
+    day: new Date(now).toISOString().slice(0, 10),
+    sent: 1,
+    walGen: 1,
+    items: {
+      [ack1]: { id: 'pr18-bad', from: 'codex', to: 'antigravity', created: now - 10_000, at: now - 9_000, tries: 1, state: 'queued', session: 'antigravity:conv-1', pr: null, prRepo: 'owner/test-repo' },
+    },
+  });
+  assert.throws(() => readWakeMemory(badPath), /invalid memory/, 'corrupt pr:null paired with prRepo must fail validation');
+});

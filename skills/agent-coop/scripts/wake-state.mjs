@@ -69,6 +69,9 @@ export function isValidReceiptSession(s) {
 }
 
 function validateReceiptItem(ack, item, errName, { requireAt = false } = {}) {
+  if (isPlainObject(item) && item.pr === null && item.prRepo === undefined) {
+    delete item.pr;
+  }
   if (!RECEIPT_ACK_RE.test(ack) || !isPlainObject(item)
       || typeof item.id !== 'string' || !item.id
       || typeof item.state !== 'string' || !VALID_WAL_STATES.has(item.state)

@@ -418,7 +418,7 @@ export function pendingReviewPrs(board, targets, now, options, repo, loadSuperse
       // to detect a revert even when another PR or plain follow-up arrives.
       if (!saved.has(target)) saved.set(target, loadSuperseded(target));
       const id = createHash('sha256').update(key(author, reviewerFor(target), h.commitSha)).digest('hex');
-      const savedMap = savedPrMap(saved.get(target)?.[id]);
+      const savedMap = savedPrMap(saved.get(target)?.[id], { repo });
       for (const savedPr of savedMap.keys()) if (validPrNumber(savedPr)) numbers.add(savedPr);
     }
     if (validPrNumber(pr)) numbers.add(pr);
@@ -457,7 +457,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
   const globalCutoff = Math.max(parseSince(options.since), now - options.maxAgeHours * 3600000);
   const cutoff = Math.max(globalCutoff, parseSince(target.since));
   const routeReviewer = pool ? reviewerFor(target) : (fallbackCoverage?.poolReviewer ?? target.agents[0]);
-  const groups = new Map(), resolved = new Set(), closedResolved = new Set(), confirmedThrough = new Map(), fallbackLimitIds = new Map(), activeReviewJobIds = new Set();
+  const groups = new Map(), resolved = new Set(), closedResolved = new Set(), decidedResolved = new Set(), confirmedThrough = new Map(), fallbackLimitIds = new Map(), activeReviewJobIds = new Set();
   const fallbackSuperseded = new Map(), fallbackClearedSuperseded = new Map();
   const addFallbackSuperseded = (id, info) => {
     const list = fallbackSuperseded.get(id) ?? [];
@@ -486,6 +486,24 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
       && !isUndeliveredReceipt(trackedItems[ack])
       && !recoveredAcks?.has(ack));
   };
+  const validRepo = typeof repo === 'string' && /^[\w.-]+\/[\w.-]+$/.test(repo) ? repo.toLowerCase() : null;
+  const receiptTarget = receiptIdentityTarget(target);
+  const sessionId = receiptSessionId(receiptTarget);
+  const isActiveSessionReceipt = (ack, item) => Boolean(
+    sessionId
+      ? (item.session === sessionId || (!item.session && receiptMatchesSession(ack, item, receiptTarget)))
+      : target.agents.includes(item.to)
+  );
+  const receiptByKey = new Map();
+  if (trackedItems) {
+    for (const [ack, item] of Object.entries(trackedItems)) {
+      if (!item || isUndeliveredReceipt(item) || !isActiveSessionReceipt(ack, item)) continue;
+      if (typeof item.prRepo === 'string' && item.prRepo) receiptByKey.set(deliveryKey(item), item);
+    }
+  }
+  const isHandoffRepoMismatch = h => isReceiptRepoMismatch(receiptByKey.get(handoffKey(h)), repo);
+  const scopedPrInfo = (h, groupHasExplicit = false) =>
+    isHandoffRepoMismatch(h) ? { kind: 'conflict' } : handoffPrInfo(h, groupHasExplicit, repo);
   const timestamp = h => Date.parse(h.createdAt) || 0;
   const sortedHandoffs = [...board.handoffs].sort((a, b) => timestamp(a) - timestamp(b));
   const anchorCache = new Map();
@@ -504,7 +522,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
           || (hasPool && [ci.author, cand.fromAgent].some(a => a.toLowerCase().startsWith((target.via === 'command' ? routeReviewer : target.via) + '-')))) continue;
       if (key(ci.author, routeReviewer, cand.commitSha.toLowerCase()) !== id) continue;
       groupAll.push(cand);
-      const chi = handoffPrInfo(cand, false, repo);
+      const chi = scopedPrInfo(cand, false);
       if (chi.kind === 'pr') {
         const list = explicitByPr.get(chi.pr) ?? [];
         list.push(cand);
@@ -519,7 +537,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     const allPrsWithBare = new Set(allPrs);
     let hasConflictWithBare = hasConflict;
     for (const cand of groupAll) {
-      const chi = handoffPrInfo(cand, true, repo);
+      const chi = scopedPrInfo(cand, true);
       if (chi.kind === 'conflict') hasConflictWithBare = true;
       else if (chi.kind === 'text-pr') allPrsWithBare.add(chi.pr);
     }
@@ -539,26 +557,28 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     if (!(nCreated > globalCutoff) || !(nCreated > minCreated)) return false;
     const ni = reviewIdentity(newer, target, board.reviewed, fallbackCoverage?.authorAliases);
     if (ni.mismatch || ni.author.toLowerCase() !== expectedAuthor.toLowerCase()) return false;
-    const nhi = handoffPrInfo(newer, false, repo);
+    const nhi = scopedPrInfo(newer, false);
     return nhi.kind === 'pr' && nhi.pr === prNum;
   };
   const isPreCutoverSuperseded = (h, author, id, jid, sha, created) => {
     if (!hasPool || fallbackCoverage?.ledgerInvalid) return false;
     const saved = jid ? (persistedSuperseded?.[jid] ?? fallbackCoverage?.superseded?.[jid] ?? null) : null;
+    const savedMap = savedPrMap(saved, { repo });
+    const hasSaved = savedMap.size > 0;
     const anchors = getGroupAnchors(id);
-    const anchorAllPrs = saved ? anchors.allPrsWithBare : anchors.allPrs;
-    const anchorHasConflict = saved ? anchors.hasConflictWithBare : anchors.hasConflict;
-    const allKnownPrePrs = new Set([...anchorAllPrs, ...savedPrMap(saved).keys(), ...savedRevertedPrs(saved)]);
-    const hi = handoffPrInfo(h, Boolean(saved || anchors.explicitByPr.size > 0), repo);
+    const anchorAllPrs = hasSaved ? anchors.allPrsWithBare : anchors.allPrs;
+    const anchorHasConflict = hasSaved ? anchors.hasConflictWithBare : anchors.hasConflict;
+    const allKnownPrePrs = new Set([...anchorAllPrs, ...savedMap.keys(), ...savedRevertedPrs(saved, { repo })]);
+    const hi = scopedPrInfo(h, Boolean(hasSaved || anchors.explicitByPr.size > 0));
     if (hi.kind === 'conflict') return false;
     if (hi.kind === 'none' && (anchorHasConflict || allKnownPrePrs.size > 1)) return false;
-    if (saved) {
+    if (hasSaved) {
       const savedRec = hi.kind === 'pr'
-        ? savedEntryForPr(saved, hi.pr, null)
+        ? savedEntryForPr(saved, hi.pr, null, { repo })
         : hi.kind === 'text-pr'
-          ? savedEntryForPr(saved, null, new Set([hi.pr]))
-          : savedEntryForPr(saved, null, anchorAllPrs.size ? anchorAllPrs : null);
-      const supCutoff = (savedRec && openPrHeads?.get(savedRec.pr) !== sha) ? savedAliasCutoff(savedRec, h.toAgent) : null;
+          ? savedEntryForPr(saved, null, new Set([hi.pr]), { repo })
+          : savedEntryForPr(saved, null, anchorAllPrs.size ? anchorAllPrs : null, { repo });
+      const supCutoff = (savedRec && openPrHeads?.get(savedRec.pr) !== sha && !isReceiptRepoMismatch(receiptByKey.get(handoffKey(h)), savedRec.repo)) ? savedAliasCutoff(savedRec, h.toAgent) : null;
       if (Number.isFinite(supCutoff)) {
         const sameAliasExplicit = (anchors.explicitByPr.get(savedRec.pr) ?? []).filter(a => a.toAgent === h.toAgent);
         const explicitTs = Math.max(
@@ -589,20 +609,6 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     }
     return false;
   };
-  const receiptTarget = receiptIdentityTarget(target);
-  const sessionId = receiptSessionId(receiptTarget);
-  const isActiveSessionReceipt = (ack, item) => Boolean(
-    sessionId
-      ? (item.session === sessionId || (!item.session && receiptMatchesSession(ack, item, receiptTarget)))
-      : target.agents.includes(item.to)
-  );
-  const receiptByKey = new Map();
-  if (trackedItems) {
-    for (const [ack, item] of Object.entries(trackedItems)) {
-      if (!item || isUndeliveredReceipt(item) || !isActiveSessionReceipt(ack, item)) continue;
-      if (typeof item.prRepo === 'string' && item.prRepo) receiptByKey.set(deliveryKey(item), item);
-    }
-  }
   const handoffByKey = new Map();
   const handoffs = sortedHandoffs.filter(h => {
     if (h.mode !== 'ack') handoffByKey.set(handoffKey(h), h);
@@ -628,14 +634,13 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
       if (hasPool && !onlyVerdicts && !fallbackCoverage?.ledgerInvalid && openPrHeads?.size) {
         const jid = createHash('sha256').update(key(author, reviewer, sha)).digest('hex');
         const saved = persistedSuperseded?.[jid] ?? fallbackCoverage?.superseded?.[jid] ?? null;
-        if (isValidSavedSuperseded(saved)) {
-          for (const savedPr of savedPrMap(saved).keys()) {
-            if (openPrHeads.get(savedPr) === sha) addFallbackClear(jid, savedPr, null, true);
-          }
+        for (const savedPr of savedPrMap(saved, { repo }).keys()) {
+          if (openPrHeads.get(savedPr) === sha) addFallbackClear(jid, savedPr, null, true);
         }
       }
       const hk = handoffKey(h);
       resolved.add(hk);
+      if (decided) decidedResolved.add(hk);
       if (!decided && closed?.state === 'CLOSED') closedResolved.add(hk);
       return false;
     }
@@ -759,6 +764,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
         const sameHead = closed?.headRefOid?.toLowerCase() === sha;
         if (aliasDecided || priorRound || sameHead) {
           resolved.add(dk);
+          if (aliasDecided) decidedResolved.add(dk);
           if (!aliasDecided && closed?.state === 'CLOSED') closedResolved.add(dk);
         }
         continue;
@@ -805,12 +811,13 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
       if (jid && !onlyVerdicts) activeReviewJobIds.add(jid);
     }
     const rawSavedEntry = jid ? (persistedSuperseded?.[jid] ?? fallbackCoverage?.superseded?.[jid] ?? null) : null;
-    const hasValidRawSaved = isValidSavedSuperseded(rawSavedEntry);
+    const rawSavedMap = savedPrMap(rawSavedEntry, { repo });
+    const hasValidRawSaved = rawSavedMap.size > 0;
     const explicitByAlias = new Map();
     const liveSupersededAliases = new Map();
     if (hasPool) {
       if (!onlyVerdicts && !fallbackCoverage?.ledgerInvalid && openPrHeads?.size && hasValidRawSaved) {
-        for (const savedPr of savedPrMap(rawSavedEntry).keys()) {
+        for (const savedPr of rawSavedMap.keys()) {
           if (openPrHeads.get(savedPr) === job.sha) addFallbackClear(jid, savedPr, null, true);
         }
       }
@@ -819,18 +826,18 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
       // text-only refs matching that exact PR remain compatible; any conflicting/multi-PR ref disables supersession.
       // Include hasValidRawSaved so bare-hash refs (e.g. 'Review #204') after the original PR-prefixed handoff expired
       // are parsed and prevent reusing an unrelated PR's persisted supersession.
-      const hasExplicitPrMarker = list => list.some(h =>
+      const hasExplicitPrMarker = list => list.some(h => !isHandoffRepoMismatch(h) && (
         (Number.isInteger(h?.prNumber) && h.prNumber > 0)
-        || /^(?:pr|auto-review-[a-z-]+-?)(\d+)(?:\b|-)/i.test(String(h?.id ?? '')));
+        || /^(?:pr|auto-review-[a-z-]+-?)(\d+)(?:\b|-)/i.test(String(h?.id ?? ''))));
       const evalPrScope = (candPr, sourceHandoffs, persist = true) => {
         const candHandoffs = sourceHandoffs.filter(h => {
-          const hi = handoffPrInfo(h, true, repo);
+          const hi = scopedPrInfo(h, true);
           return (hi.kind === 'pr' || hi.kind === 'text-pr') && hi.pr === candPr;
         });
         if (!candHandoffs.length) return null;
         const candExplicit = new Map();
         for (const h of candHandoffs) {
-          const hi = handoffPrInfo(h, false, repo);
+          const hi = scopedPrInfo(h, false);
           if (hi.kind === 'pr' && hi.pr === candPr) {
             const t = Date.parse(h.createdAt) || 0;
             candExplicit.set(h.toAgent, Math.max(candExplicit.get(h.toAgent) ?? 0, t));
@@ -863,6 +870,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
               for (const [k, v] of candLive) aliasesObj[k] = v;
               liveInfo = {
                 pr: candPr,
+                ...(validRepo ? { repo: validRepo } : {}),
                 currentSha,
                 supersededByAt: Math.max(...candLive.values()),
                 aliases: aliasesObj,
@@ -873,7 +881,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
             candIsCurrentHead = true;
           }
         }
-        const candSaved = savedEntryForPr(rawSavedEntry, candPr);
+        const candSaved = savedEntryForPr(rawSavedEntry, candPr, null, { repo });
         if (candSaved && persist) {
           if (candIsCurrentHead && candLive.size === 0) {
             addFallbackClear(jid, candPr, null, true);
@@ -896,7 +904,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
         const ackAll = preOnly.length ? [...preOnly, ...job.allHandoffs] : job.allHandoffs;
         if (ackAll.length > 1) {
           const ackHasExplicit = hasValidRawSaved || hasExplicitPrMarker(ackAll);
-          const ackInfos = ackAll.map(h => handoffPrInfo(h, ackHasExplicit, repo));
+          const ackInfos = ackAll.map(h => scopedPrInfo(h, ackHasExplicit));
           const ackConflict = ackInfos.some(i => i.kind === 'conflict');
           const distinctExplicit = new Set(ackInfos.filter(i => i.kind === 'pr').map(i => i.pr));
           const ackAllPrs = new Set(ackInfos.filter(i => i.kind === 'pr' || i.kind === 'text-pr').map(i => i.pr));
@@ -917,18 +925,18 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
         const preOnly = anchors.groupAll.filter(h => !(Date.parse(h.createdAt) > cutoff));
         const groupAll = preOnly.length ? [...preOnly, ...job.allHandoffs] : job.allHandoffs;
         const activeHasExplicit = hasValidRawSaved || hasExplicitPrMarker(groupAll);
-        const activeInfos = job.handoffs.map(h => handoffPrInfo(h, activeHasExplicit, repo));
+        const activeInfos = job.handoffs.map(h => scopedPrInfo(h, activeHasExplicit));
         const activeConflict = activeInfos.some(i => i.kind === 'conflict');
         const activePrs = new Set(activeInfos.filter(i => i.kind === 'pr' || i.kind === 'text-pr').map(i => i.pr));
         const activeSet = new Set(job.handoffs);
         const canPersistAck = !onlyVerdicts && !fallbackCoverage?.ledgerInvalid;
         const activeExplicitPrs = new Set(activeInfos.filter(i => i.kind === 'pr').map(i => i.pr));
-        const knownExplicitPrs = new Set([...activeExplicitPrs, ...anchors.explicitByPr.keys(), ...savedPrMap(rawSavedEntry).keys()]);
+        const knownExplicitPrs = new Set([...activeExplicitPrs, ...anchors.explicitByPr.keys(), ...rawSavedMap.keys()]);
         const activeKnownPrs = new Set([...activePrs].filter(p => knownExplicitPrs.has(p)));
         const groupAllPrs = hasValidRawSaved ? anchors.allPrsWithBare : anchors.allPrs;
         const groupHasConflict = hasValidRawSaved ? anchors.hasConflictWithBare : anchors.hasConflict;
         const hasActivePlain = activeInfos.some(i => i.kind === 'none');
-        const otherGroupPrs = new Set([...groupAllPrs, ...savedPrMap(rawSavedEntry).keys(), ...savedRevertedPrs(rawSavedEntry)].filter(p => !activePrs.has(p)));
+        const otherGroupPrs = new Set([...groupAllPrs, ...rawSavedMap.keys(), ...savedRevertedPrs(rawSavedEntry, { repo })].filter(p => !activePrs.has(p)));
         const plainAmbiguous = hasActivePlain && (otherGroupPrs.size > 0 || groupHasConflict);
         if (!activeConflict && activePrs.size === 1 && !plainAmbiguous) {
           const [activePr] = activePrs;
@@ -936,7 +944,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
           const ackOnly = [];
           prHandoffs = groupAll.filter(h => {
             if (activeSet.has(h)) return true;
-            const hi = handoffPrInfo(h, true, repo);
+            const hi = scopedPrInfo(h, true);
             if ((hi.kind === 'pr' || hi.kind === 'text-pr') && hi.pr === activePr) return true;
             if (hi.kind === 'pr' && hi.pr !== activePr) {
               otherAckPrs.add(hi.pr);
@@ -955,7 +963,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
           const ackOnly = [];
           for (const h of groupAll) {
             if (activeSet.has(h)) continue;
-            const hi = handoffPrInfo(h, true, repo);
+            const hi = scopedPrInfo(h, true);
             if (hi.kind === 'pr' && !activeKnownPrs.has(hi.pr)) {
               otherAckPrs.add(hi.pr);
               ackOnly.push(h);
@@ -980,7 +988,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
             }
             const sc = scopeByPr.get(hi.pr);
             const liveSup = Boolean(sc?.candLive.has(h.toAgent));
-            const savedCutoff = (sc?.candSaved && !sc.candIsCurrentHead) ? savedAliasCutoff(sc.candSaved, h.toAgent) : null;
+            const savedCutoff = (sc?.candSaved && !sc.candIsCurrentHead && !isReceiptRepoMismatch(receiptByKey.get(handoffKey(h)), sc.candSaved.repo)) ? savedAliasCutoff(sc.candSaved, h.toAgent) : null;
             const savedSup = Number.isFinite(savedCutoff) && (sc.candExplicit.get(h.toAgent) ?? 0) < savedCutoff;
             if (liveSup || savedSup) {
               lastSupInfo = sc.liveInfo ?? sc.candSaved;
@@ -1002,10 +1010,10 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
           const ackOnly = groupAll.filter(h => !activeSet.has(h));
           const ackExplicitPrs = new Set();
           for (const h of ackOnly) {
-            const hi = handoffPrInfo(h, true, repo);
+            const hi = scopedPrInfo(h, true);
             if (hi.kind === 'pr') ackExplicitPrs.add(hi.pr);
           }
-          const allGroupPrs = new Set([...ackExplicitPrs, ...groupAllPrs, ...activePrs, ...savedPrMap(rawSavedEntry).keys(), ...savedRevertedPrs(rawSavedEntry)]);
+          const allGroupPrs = new Set([...ackExplicitPrs, ...groupAllPrs, ...activePrs, ...rawSavedMap.keys(), ...savedRevertedPrs(rawSavedEntry, { repo })]);
           const multiOrConflict = allGroupPrs.size > 1 || activeConflict || groupHasConflict;
           if (multiOrConflict) {
             if (canPersistAck && ackExplicitPrs.size > 0) {
@@ -1027,7 +1035,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
       }
       if (!job.multiPrEvaluated) {
       const groupHasExplicitPr = hasValidRawSaved || hasExplicitPrMarker(prHandoffs);
-      const infos = prHandoffs.map(h => handoffPrInfo(h, groupHasExplicitPr, repo));
+      const infos = prHandoffs.map(h => scopedPrInfo(h, groupHasExplicitPr));
       const hasConflict = infos.some(i => i.kind === 'conflict');
       const idPrs = infos.filter(i => i.kind === 'pr').map(i => i.pr);
       const allPrs = new Set(infos.filter(i => i.kind === 'pr' || i.kind === 'text-pr').map(i => i.pr));
@@ -1037,7 +1045,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
         if (idPrs.length > 0 && allPrs.size === 1 && pr) {
         job.pr = pr;
         for (const h of prHandoffs) {
-          const hi = handoffPrInfo(h, false, repo);
+          const hi = scopedPrInfo(h, false);
           if (hi.kind === 'pr' && hi.pr === pr) {
             const t = Date.parse(h.createdAt) || 0;
             explicitByAlias.set(h.toAgent, Math.max(explicitByAlias.get(h.toAgent) ?? 0, t));
@@ -1073,6 +1081,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
               for (const [k, v] of liveSupersededAliases) aliasesObj[k] = v;
               job.superseded = {
                 pr,
+                ...(validRepo ? { repo: validRepo } : {}),
                 currentSha,
                 supersededByAt: Math.max(...liveSupersededAliases.values()),
                 aliases: aliasesObj,
@@ -1093,7 +1102,10 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     job.explicitByAlias = explicitByAlias;
     job.latestCreated ??= Math.max(...prHandoffs.map(h => Date.parse(h.createdAt) || 0));
     job.latestExplicitPrCreated ??= 0;
-    const savedEntry = (job.hasPrConflict || job.multiPrEvaluated) ? null : savedEntryForPr(rawSavedEntry, job.pr, job.mentionedPrs);
+    const rawSavedMatch = (job.hasPrConflict || job.multiPrEvaluated) ? null : savedEntryForPr(rawSavedEntry, job.pr, job.mentionedPrs, { repo });
+    const savedRepoConflict = Boolean(rawSavedMatch?.repo && prHandoffs.some(h => isReceiptRepoMismatch(receiptByKey.get(handoffKey(h)), rawSavedMatch.repo)));
+    if (savedRepoConflict) job.hasPrConflict = true;
+    const savedEntry = savedRepoConflict ? null : rawSavedMatch;
     const matchesSaved = isValidSingleSuperseded(savedEntry);
     if (matchesSaved && openPrHeads?.get(savedEntry.pr) === job.sha) {
       // Authoritative PR lookup confirms a saved PR reverted back to this SHA even after the original PR-prefixed handoff expired.
@@ -1277,6 +1289,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     handoffs,
     resolved,
     closedResolved,
+    decidedResolved,
     selfReviews,
     ...(fallbackLimitIds.size ? { fallbackLimitIds } : {}),
     ...(fallbackSuperseded.size ? { fallbackSuperseded } : {}),
@@ -1449,10 +1462,16 @@ function validClearedAliases(entry) {
 function isValidSingleSuperseded(entry) {
   if (!(Number.isInteger(entry?.pr) && entry.pr > 0
     && typeof entry?.currentSha === 'string' && fullSha.test(entry.currentSha))) return false;
+  if (entry.repo !== undefined && (typeof entry.repo !== 'string' || !/^[\w.-]+\/[\w.-]+$/.test(entry.repo))) return false;
   if (entry.defaultSupersededByAt !== undefined && !Number.isFinite(entry.defaultSupersededByAt)) return false;
   if (validSavedAliases(entry) === false) return false;
   if (validClearedAliases(entry) === false) return false;
   return true;
+}
+function matchesSupersededRepo(entry, repo) {
+  if (typeof entry?.repo !== 'string' || !entry.repo) return true;
+  if (typeof repo !== 'string' || !repo) return true;
+  return entry.repo.toLowerCase() === repo.toLowerCase();
 }
 function validRevertedPrs(entry) {
   if (entry?.revertedPrs === undefined) return null;
@@ -1460,8 +1479,9 @@ function validRevertedPrs(entry) {
   if (entry.revertedPrs.some(n => !Number.isInteger(n) || n <= 0)) return false;
   return new Set(entry.revertedPrs);
 }
-function savedRevertedPrs(entry) {
+function savedRevertedPrs(entry, filterRepo = undefined) {
   if (!isValidSavedSuperseded(entry)) return new Set();
+  if (filterRepo !== undefined && savedPrMap(entry, filterRepo).size === 0) return new Set();
   return validRevertedPrs(entry) || new Set();
 }
 function isValidSavedSuperseded(entry) {
@@ -1484,23 +1504,31 @@ function stripByPr(entry) {
   delete copy.revertedPrs;
   return copy;
 }
-function savedPrMap(entry) {
+function savedPrMap(entry, filterRepo = undefined) {
   const map = new Map();
   if (!isValidSavedSuperseded(entry)) return map;
+  const include = v => (filterRepo === undefined ? true : matchesSupersededRepo(v, filterRepo.repo));
   if (isPlainObject(entry.byPr)) {
-    for (const v of Object.values(entry.byPr)) map.set(v.pr, stripByPr(v));
-    if (!map.has(entry.pr)) map.set(entry.pr, stripByPr(entry));
+    for (const v of Object.values(entry.byPr)) {
+      const clean = stripByPr(v);
+      if (include(clean)) map.set(clean.pr, clean);
+    }
+    if (!map.has(entry.pr)) {
+      const clean = stripByPr(entry);
+      if (include(clean)) map.set(clean.pr, clean);
+    }
   } else {
-    map.set(entry.pr, stripByPr(entry));
+    const clean = stripByPr(entry);
+    if (include(clean)) map.set(clean.pr, clean);
   }
   return map;
 }
-function savedEntryForPr(entry, pr, mentionedPrs = null) {
-  const map = savedPrMap(entry);
+function savedEntryForPr(entry, pr, mentionedPrs = null, filterRepo = undefined) {
+  const map = savedPrMap(entry, filterRepo);
   if (map.size === 0) return null;
   if (pr != null) return map.get(pr) ?? null;
   if (mentionedPrs?.size === 1) return map.get([...mentionedPrs][0]) ?? null;
-  if (!mentionedPrs?.size && map.size === 1 && savedRevertedPrs(entry).size === 0) return [...map.values()][0];
+  if (!mentionedPrs?.size && map.size === 1 && savedRevertedPrs(entry, filterRepo).size === 0) return [...map.values()][0];
   return null;
 }
 function packSupersededMap(map, primaryPr = null, revertedPrs = null) {
@@ -1529,7 +1557,12 @@ function savedAliasCutoff(entry, alias) {
 }
 function mergeSingleSuperseded(prev, info, now) {
   const nextByAt = Number.isFinite(info.supersededByAt) ? info.supersededByAt : now;
-  const samePr = Boolean(prev && prev.pr === info.pr && isValidSingleSuperseded(prev));
+  const normRepo = r => (typeof r === 'string' && /^[\w.-]+\/[\w.-]+$/.test(r)) ? r.toLowerCase() : undefined;
+  const infoRepo = normRepo(info.repo);
+  const prevRepo = normRepo(prev?.repo);
+  const samePr = Boolean(prev && prev.pr === info.pr && isValidSingleSuperseded(prev)
+    && (!infoRepo || !prevRepo || prevRepo === infoRepo));
+  const mergedRepo = infoRepo ?? (samePr ? prevRepo : undefined);
   const sameHead = Boolean(samePr && prev.currentSha === info.currentSha);
   // Preserve original legacy wildcard cutoff without advancing it for unrelated aliases.
   let defaultCutoff;
@@ -1568,7 +1601,7 @@ function mergeSingleSuperseded(prev, info, now) {
     if (!a || !b) return false;
     return a.length === b.length && a.every((v, i) => v === b[i]);
   };
-  if (sameHead && Number.isFinite(prev.at) && prev.supersededByAt === mergedByAt
+  if (sameHead && prevRepo === mergedRepo && Number.isFinite(prev.at) && prev.supersededByAt === mergedByAt
       && prev.defaultSupersededByAt === defaultCutoff
       && aliasesEqual(prev.aliases, nextAliases)
       && arrEqual(prev.clearedAliases, nextCleared)) {
@@ -1576,6 +1609,7 @@ function mergeSingleSuperseded(prev, info, now) {
   }
   return {
     pr: info.pr,
+    ...(mergedRepo ? { repo: mergedRepo } : {}),
     currentSha: info.currentSha,
     at: now,
     supersededByAt: mergedByAt,
@@ -1645,10 +1679,11 @@ function clearSingleSupersededRecord(cur, aliasesToClear) {
   if (nextCleared.size) next.clearedAliases = [...nextCleared];
   return { record: next, changed };
 }
-function clearSavedSuperseded(state, id, clearSpec, revertedOut = null) {
+function clearSavedSuperseded(state, id, clearSpec, revertedOut = null, filterRepo = undefined) {
   const cur = state.superseded?.[id];
   if (!cur) return false;
   if (clearSpec == null) {
+    if (filterRepo !== undefined && savedPrMap(cur, filterRepo).size === 0) return false;
     if (revertedOut) for (const pr of savedRevertedPrs(cur)) revertedOut.add(pr);
     delete state.superseded[id];
     return true;
@@ -1666,7 +1701,9 @@ function clearSavedSuperseded(state, id, clearSpec, revertedOut = null) {
   for (const op of ops) {
     const targetPrs = op.pr != null ? (map.has(op.pr) ? [op.pr] : []) : [...map.keys()];
     for (const pr of targetPrs) {
-      const { record, changed } = clearSingleSupersededRecord(map.get(pr), op.aliases);
+      const entry = map.get(pr);
+      if (filterRepo !== undefined && !matchesSupersededRepo(entry, filterRepo.repo)) continue;
+      const { record, changed } = clearSingleSupersededRecord(entry, op.aliases);
       if (changed) {
         anyChanged = true;
         if (record) map.set(pr, record);
@@ -1997,11 +2034,12 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
       changed = true;
     }
   };
+  const jobRepo = config?.repo ?? board.reviewRepo ?? null;
   for (const job of board.requests) {
     const id = jobId(job);
     const entry = state.items[id];
     const row = { ids: job.handoffs.map(h => h.id), sha: job.sha };
-    const savedSuperseded = (job.hasPrConflict || job.multiPrEvaluated) ? null : savedEntryForPr(state.superseded?.[id], job.pr, job.mentionedPrs);
+    const savedSuperseded = (job.hasPrConflict || job.multiPrEvaluated) ? null : savedEntryForPr(state.superseded?.[id], job.pr, job.mentionedPrs, { repo: jobRepo });
     const matchesSavedPr = isValidSingleSuperseded(savedSuperseded);
     const activeAliases = [...new Set(job.handoffs.map(h => h.toAgent))];
     const aliasExplicit = (alias) => job.explicitByAlias?.get(alias) ?? (job.explicitByAlias ? 0 : (job.latestExplicitPrCreated ?? 0));
@@ -2024,7 +2062,7 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
       // or a fresh explicit re-review request arrives after the superseding request for that alias.
       if (!dry) {
         const rev = revertedById.get(id) ?? new Set();
-        if (clearSavedSuperseded(state, id, { pr: savedSuperseded.pr, aliases: job.isCurrentHead ? null : clearedAliases, ...(job.isCurrentHead ? { reverted: true } : {}) }, rev)) {
+        if (clearSavedSuperseded(state, id, { pr: savedSuperseded.pr, aliases: job.isCurrentHead ? null : clearedAliases, ...(job.isCurrentHead ? { reverted: true } : {}) }, rev, { repo: jobRepo })) {
           if (state.superseded && Object.keys(state.superseded).length === 0) delete state.superseded;
           changed = true;
         }
@@ -2259,7 +2297,7 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     // Apply clears before persisting new live supersessions so a re-superseded alias is never wiped.
     for (const [id, aliases] of board.fallbackClearedSuperseded ?? []) {
       const rev = revertedById.get(id) ?? new Set();
-      if (clearSavedSuperseded(state, id, aliases, rev)) changed = true;
+      if (clearSavedSuperseded(state, id, aliases, rev, { repo: jobRepo })) changed = true;
       if (rev.size) revertedById.set(id, rev);
     }
     for (const [id, info] of board.fallbackSuperseded ?? []) persistSuperseded(id, info);
@@ -2332,7 +2370,7 @@ export function recordLimitFallbackAccepted(dir, targetName, entries, fallbackAt
 }
 
 /** Persist or clear alias-scoped superseded SHAs in the review ledger during damaged-log fallback processing. */
-export function syncSupersededStates(dir, targetName, supersededMap, clearedMap, now = Date.now()) {
+export function syncSupersededStates(dir, targetName, supersededMap, clearedMap, now = Date.now(), repo = null) {
   if (!supersededMap?.size && !clearedMap?.size) return;
   const home = join(dir, 'wake', 'reviews');
   const file = join(home, targetName + '.json');
@@ -2341,7 +2379,7 @@ export function syncSupersededStates(dir, targetName, supersededMap, clearedMap,
   const revertedById = new Map();
   for (const [id, aliases] of clearedMap ?? []) {
     const rev = new Set();
-    if (clearSavedSuperseded(state, id, aliases, rev)) changed = true;
+    if (clearSavedSuperseded(state, id, aliases, rev, { repo })) changed = true;
     if (rev.size) revertedById.set(id, rev);
   }
   for (const [id, info] of supersededMap ?? []) {

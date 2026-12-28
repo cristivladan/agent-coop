@@ -850,7 +850,13 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
   for (const [id, item] of Object.entries(items)) {
     if (item.state !== 'confirmed' && !confirm(id, item)) {
       const dk = deliveryKey(item);
-      if (item.state !== 'reviewed' && board.resolved.has(dk)) {
+      const isCurrentItem = currentSessionAcks.has(id) || receiptMatchesSession(id, item, receiptTarget);
+      const itemRepoMismatch = Boolean(
+        typeof item.prRepo === 'string' && item.prRepo
+        && typeof config?.repo === 'string' && config.repo
+        && item.prRepo.toLowerCase() !== config.repo.toLowerCase()
+      );
+      if (item.state !== 'reviewed' && isCurrentItem && (!itemRepoMismatch || board.decidedResolved?.has(dk)) && board.resolved.has(dk)) {
         if (board.closedResolved?.has(dk) && (item.state === 'failed' || (item.state === 'stuck' && !item.queued))) {
           delete items[id];
           dirty = true;
@@ -1476,7 +1482,7 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
       const board = splitForDelivery(dir, snapshot, routing, now, options, openPrHeads, config.repo, fallbackCoverage);
       if (!dry && !routing.reviewPool && (board.fallbackSuperseded?.size || board.fallbackClearedSuperseded?.size)) {
         try {
-          syncSupersededStates(dir, target.name, board.fallbackSuperseded, board.fallbackClearedSuperseded, now);
+          syncSupersededStates(dir, target.name, board.fallbackSuperseded, board.fallbackClearedSuperseded, now, config.repo);
         } catch {
           board.reviewError ??= 'Review state update failed for ' + target.name;
         }
