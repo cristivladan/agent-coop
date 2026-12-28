@@ -1647,7 +1647,7 @@ test('regression: WAL sending intents are fsynced before send() and compacted sn
   writeFileSync(walPath, JSON.stringify({
     day: new Date(now).toISOString().slice(0, 10),
     sent: 1,
-    items: { 'wake-ack-keep': { id: 'fsync-keep', from: 'codex', to: 'antigravity', created: now - 2000, at: now - 1000, tries: 1, state: 'queued', queued: true, session: 'antigravity:conv-fsync-order' } },
+    items: { 'wake-ack-0000000000000001': { id: 'fsync-keep', from: 'codex', to: 'antigravity', created: now - 2000, at: now - 1000, tries: 1, state: 'queued', queued: true, session: 'antigravity:conv-fsync-order' } },
   }) + '\n');
   let unlinkedWalOnFsyncFailure = false;
   fs.openSync = (file, flags, mode) => {
@@ -2404,7 +2404,7 @@ test('regression: surviving WAL after snapshot rename cannot overwrite newer con
   assert.ok(finalMem.walGen >= 2, 'compaction must advance monotonic walGen checkpoint');
 
   // A genuinely newer WAL generation (gen > walGen) written before compaction must still be replayed.
-  const ack3 = 'wake-ack-future-gen';
+  const ack3 = 'wake-ack-0000000000000003';
   appendWakeJournal(memPath, {
     gen: finalMem.walGen + 1,
     day,
@@ -3376,7 +3376,7 @@ test('regression: wakeHealth does not leak previous session unconfirmed heartbea
     day: new Date(now).toISOString().slice(0, 10),
     sent: 1,
     items: {
-      'wake-ack-old': { id: 'old-item', from: 'codex', to: 'antigravity', created: now - 600_000, at: now - 600_000, tries: 1, state: 'unconfirmed', session: 'antigravity:conv-1' },
+      'wake-ack-0000000000000002': { id: 'old-item', from: 'codex', to: 'antigravity', created: now - 600_000, at: now - 600_000, tries: 1, state: 'unconfirmed', session: 'antigravity:conv-1' },
     },
   }));
 
@@ -6124,6 +6124,227 @@ test('regression: WAL sending item with whitespace-only or empty adapter session
       () => wake.pass(dir, { 'dry-run': true }, {}),
       /invalid record/,
       `WAL item with malformed session ${JSON.stringify(badSession)} must fail validation fail-closed`,
+    );
+  }
+});
+
+test('regression: prePool legacy numeric acceptance upgrades with session coverage on receipt delivery so removing ACKed original does not requeue covered sibling on Antigravity or Codex', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const cases = [
+    {
+      label: 'antigravity-prepool-legacy',
+      route: { name: 'ag-pp-leg', via: 'antigravity', conversation: 'conv-pp-leg-1', agents: ['antigravity'], directOnly: true },
+      sessionId: 'antigravity:conv-pp-leg-1',
+      ns: ['antigravity', 'conv-pp-leg-1'],
+      reviewer: 'antigravity',
+      fromAgent: 'codex',
+    },
+    {
+      label: 'codex-prepool-legacy',
+      route: { name: 'cx-pp-leg', via: 'codex', thread: 'thread-pp-leg-1', agents: ['codex'], directOnly: true },
+      sessionId: 'codex:thread-pp-leg-1',
+      ns: 'thread-pp-leg-1',
+      reviewer: 'codex',
+      fromAgent: 'antigravity',
+    },
+  ];
+
+  for (const c of cases) {
+    const { dir, put } = fixture(t);
+    const now = Date.now();
+    const sha = '4'.repeat(40);
+    const jobId = createHash('sha256').update(JSON.stringify([c.fromAgent, c.reviewer, sha]).toLowerCase()).digest('hex');
+    const legacyAt = now - 60_000;
+    const route = {
+      ...c.route,
+      // reviewPool.since is AFTER created1/created2 -> enters job.prePool!
+      reviewPool: { reviewer: c.reviewer, maxParallel: 2, base: 'origin/main', maxPerDay: 5, since: new Date(now - 5000).toISOString() },
+    };
+    put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+    mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+    const ledgerPath = join(dir, `wake/reviews/${c.route.name}.json`);
+    writeFileSync(ledgerPath, JSON.stringify({
+      day: new Date(now).toISOString().slice(0, 10),
+      sent: 1,
+      items: {},
+      limitFallbackAccepted: { [jobId]: legacyAt },
+    }));
+    const created1 = new Date(now - 30_000).toISOString();
+    const created2 = new Date(now - 20_000).toISOString();
+    put('handoffs/rev-pp-1.json', { id: 'rev-pp-1', fromAgent: c.fromAgent, toAgent: c.reviewer, mode: 'review', commitSha: sha, createdAt: created1, goal: 'PrePool legacy original' });
+    put('handoffs/rev-pp-2.json', { id: 'rev-pp-2', fromAgent: c.fromAgent, toAgent: c.reviewer, mode: 'review', commitSha: sha, createdAt: created2, goal: 'PrePool covered sibling' });
+
+    let primarySends = 0;
+    const [p1] = (await wake.pass(dir, {}, { send: async () => { primarySends++; return { queued: true }; } })).report;
+    assert.equal(p1.action, 'queued');
+    assert.deepEqual(p1.mail, ['rev-pp-1']);
+    assert.equal(primarySends, 1);
+
+    const ack1 = 'wake-ack-' + createHash('sha256')
+      .update(JSON.stringify([c.ns, 'handoff', 'rev-pp-1', created1, c.fromAgent, c.reviewer]))
+      .digest('hex').slice(0, 16);
+    put(`handoffs/${ack1}.json`, { id: ack1, fromAgent: c.reviewer, toAgent: c.fromAgent, mode: 'ack', createdAt: new Date(Date.now() + 1000).toISOString(), goal: 'Received rev-pp-1' });
+    rmSync(join(dir, 'handoffs/rev-pp-1.json'));
+
+    const [p2] = (await wake.pass(dir, {}, { send: async () => { primarySends++; return { queued: true }; } })).report;
+    assert.equal(primarySends, 1, `${c.label}: prePool legacy delivery must gain session coverage so removing ACKed original does not requeue covered sibling`);
+    assert.equal(p2.action, 'none');
+  }
+});
+
+test('regression: failed initial pendingLimitAccepted flush followed by receipt delivery preserves legacy unscoped at across session switch on Antigravity and Codex', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const cases = [
+    {
+      label: 'antigravity-legacy-flush-fail',
+      route: { name: 'ag-leg-eio', via: 'antigravity', conversation: 'conv-leg-eio-1', agents: ['antigravity'], directOnly: true },
+      switched: { conversation: 'conv-leg-eio-2' },
+      sessionId: 'antigravity:conv-leg-eio-1',
+      reviewer: 'antigravity',
+      fromAgent: 'codex',
+    },
+    {
+      label: 'codex-legacy-flush-fail',
+      route: { name: 'cx-leg-eio', via: 'codex', thread: 'thread-leg-eio-1', agents: ['codex'], directOnly: true },
+      switched: { thread: 'thread-leg-eio-2' },
+      sessionId: 'codex:thread-leg-eio-1',
+      reviewer: 'codex',
+      fromAgent: 'antigravity',
+    },
+  ];
+
+  for (const c of cases) {
+    const { dir, put } = fixture(t);
+    const now = Date.now();
+    const sha = '5'.repeat(40);
+    const jobId = createHash('sha256').update(JSON.stringify([c.fromAgent, c.reviewer, sha]).toLowerCase()).digest('hex');
+    const legacyAt = now - 60_000;
+    const baseRoute = {
+      ...c.route,
+      reviewPool: { reviewer: c.reviewer, maxParallel: 2, base: 'origin/main', maxPerDay: 5 },
+    };
+    put('wake.json', JSON.stringify({ targets: [baseRoute], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+    mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+    const ledgerPath = join(dir, `wake/reviews/${c.route.name}.json`);
+    writeFileSync(ledgerPath, JSON.stringify({ day: new Date(now).toISOString().slice(0, 10), sent: 0, items: {} }));
+    writeFileSync(join(dir, `wake/${c.route.name}.json`), JSON.stringify({
+      work: 'legacywork123456',
+      tries: 1,
+      at: legacyAt,
+      day: new Date(now).toISOString().slice(0, 10),
+      sent: 1,
+      pendingLimitAccepted: [jobId],
+    }));
+    put('handoffs/rev-leio-1.json', { id: 'rev-leio-1', fromAgent: c.fromAgent, toAgent: c.reviewer, mode: 'review', commitSha: sha, createdAt: new Date(now - 30_000).toISOString(), goal: 'Legacy pending fallback' });
+
+    // Fail ONLY the initial top-of-pass review-ledger write; allow post-receiptPass flush to succeed.
+    const origWriteFileSync = fs.writeFileSync;
+    let ledgerWrites = 0;
+    fs.writeFileSync = (file, ...rest) => {
+      if (typeof file === 'string' && file.startsWith(ledgerPath + '.tmp.')) {
+        ledgerWrites++;
+        if (ledgerWrites === 1) {
+          const err = new Error('transient top-of-pass EIO');
+          err.code = 'EIO';
+          throw err;
+        }
+      }
+      return origWriteFileSync(file, ...rest);
+    };
+    syncBuiltinESMExports();
+    try {
+      const [p1] = (await wake.pass(dir, {}, { send: async () => ({ queued: true }) })).report;
+      assert.equal(p1.action, 'queued');
+    } finally {
+      fs.writeFileSync = origWriteFileSync;
+      syncBuiltinESMExports();
+    }
+
+    const ledger = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+    assert.equal(ledger.limitFallbackAccepted?.[jobId]?.at, legacyAt, `${c.label}: legacy unscoped at must survive top-of-pass flush failure followed by receipt delivery`);
+    assert.ok(Number.isFinite(ledger.limitFallbackAccepted?.[jobId]?.sessions?.[c.sessionId]));
+
+    // Switching conversation/thread must STILL keep this legacy SHA on primary (NOT pool-ready!).
+    put('wake.json', JSON.stringify({ targets: [{ ...baseRoute, ...c.switched }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+    const [drySwitched] = (await wake.pass(dir, { 'dry-run': true }, {})).report;
+    assert.equal((drySwitched.reviews ?? []).find(r => r.sha === sha)?.state, 'primary', `${c.label}: switching session after legacy fallback upgrade must not make SHA pool-ready`);
+  }
+});
+
+test('regression: WAL validation rejects malformed ACK keys and whitespace-padded or internal-whitespace session IDs fail-closed on Antigravity and Codex', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const now = Date.now();
+  const sha = '6'.repeat(40);
+  const jobId = createHash('sha256').update(JSON.stringify(['codex', 'antigravity', sha]).toLowerCase()).digest('hex');
+  const validAck = 'wake-ack-' + 'a'.repeat(16);
+
+  const badEntries = [
+    { label: 'non-canonical-ack-key', ack: 'bad-ack', session: 'antigravity:test' },
+    { label: 'short-ack-key', ack: 'wake-ack-1234', session: 'antigravity:test' },
+    { label: 'trailing-space-ag-session', ack: validAck, session: 'antigravity:test ' },
+    { label: 'internal-space-ag-session', ack: validAck, session: 'antigravity:te st' },
+    { label: 'trailing-space-codex-session', ack: validAck, session: 'codex:test ' },
+    { label: 'internal-space-codex-session', ack: validAck, session: 'codex:te st' },
+  ];
+
+  for (const b of badEntries) {
+    const { dir, put } = fixture(t);
+    const route = {
+      name: 'ag-wal-strict',
+      via: 'antigravity',
+      conversation: 'test',
+      agents: ['antigravity'],
+      directOnly: true,
+      reviewPool: { reviewer: 'antigravity', maxParallel: 2, base: 'origin/main', maxPerDay: 5 },
+    };
+    put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+    mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+    writeFileSync(join(dir, 'wake/reviews/ag-wal-strict.json'), JSON.stringify({ day: new Date(now).toISOString().slice(0, 10), sent: 0, items: {} }));
+    put('handoffs/rev-strict-2.json', { id: 'rev-strict-2', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: sha, createdAt: new Date(now - 20_000).toISOString(), goal: 'Sibling' });
+    writeFileSync(join(dir, 'wake/ag-wal-strict.json.wal'), JSON.stringify({
+      gen: 1,
+      day: new Date(now).toISOString().slice(0, 10),
+      sent: 1,
+      items: {
+        [b.ack]: {
+          id: 'rev-strict-1',
+          from: 'codex',
+          to: 'antigravity',
+          created: now - 30_000,
+          at: now - 5000,
+          tries: 1,
+          state: 'sending',
+          session: b.session,
+          limitFallbackId: jobId,
+        },
+      },
+    }) + '\n');
+
+    await assert.rejects(
+      () => wake.pass(dir, { 'dry-run': true }, {}),
+      /invalid record/,
+      `${b.label}: WAL entry must fail validation fail-closed`,
     );
   }
 });

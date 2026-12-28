@@ -663,6 +663,18 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
     delete memory.at;
     dirty = true;
   }
+  if (memory.pendingLimitAccepted?.length) {
+    const legacyAt = Number.isFinite(memory.pendingLimitAcceptedAt) && memory.pendingLimitAcceptedAt > 0
+      ? memory.pendingLimitAcceptedAt
+      : now;
+    for (const lid of memory.pendingLimitAccepted) {
+      if (!memory.pendingLimitAcceptedMeta?.[lid]) {
+        memory.pendingLimitAcceptedMeta ??= {};
+        memory.pendingLimitAcceptedMeta[lid] = { at: legacyAt };
+        dirty = true;
+      }
+    }
+  }
   const items = memory.items ??= {};
   if (memory.day !== day) Object.assign(memory, { day, sent: 0 });
   // Compact any recovered WAL (including a torn trailing fragment from an earlier crash) before appending new records.
@@ -1053,7 +1065,10 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
                   const cur = memory.pendingLimitAcceptedMeta[lid] ??= {};
                   cur.sessions ??= {};
                   cur.sessions[sessionId] = Math.max(cur.sessions[sessionId] ?? 0, batchNow);
-                  batchAcceptedMeta[lid] = { sessions: { [sessionId]: cur.sessions[sessionId] } };
+                  batchAcceptedMeta[lid] = {
+                    ...(Number.isFinite(cur.at) ? { at: cur.at } : {}),
+                    sessions: { [sessionId]: cur.sessions[sessionId] },
+                  };
                 }
               }
             }

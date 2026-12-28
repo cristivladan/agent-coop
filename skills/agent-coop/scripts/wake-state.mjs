@@ -61,15 +61,15 @@ function durableAtomicWriteJson(filePath, data) {
   }
 }
 
+const RECEIPT_ACK_RE = /^wake-ack-[0-9a-f]{16}$/;
+const RECEIPT_TOKEN_RE = /^\S+$/;
+
 export function isValidReceiptSession(s) {
-  if (typeof s !== 'string') return false;
-  if (s.startsWith('codex:')) return s.slice(6).trim().length > 0;
-  if (s.startsWith('antigravity:')) return s.slice(12).trim().length > 0;
-  return false;
+  return typeof s === 'string' && /^(?:codex|antigravity):\S+$/.test(s);
 }
 
 function validateReceiptItem(ack, item, errName, { requireAt = false } = {}) {
-  if (!ack || !isPlainObject(item)
+  if (!RECEIPT_ACK_RE.test(ack) || !isPlainObject(item)
       || typeof item.id !== 'string' || !item.id
       || typeof item.state !== 'string' || !VALID_WAL_STATES.has(item.state)
       || (requireAt || item.state !== 'confirmed'
@@ -82,6 +82,9 @@ function validateReceiptItem(ack, item, errName, { requireAt = false } = {}) {
       || (item.from !== undefined && typeof item.from !== 'string')
       || (item.to !== undefined && typeof item.to !== 'string')
       || (item.session !== undefined && !isValidReceiptSession(item.session))
+      || (item.queued !== undefined && typeof item.queued !== 'boolean')
+      || (item.reason !== undefined && typeof item.reason !== 'string')
+      || (item.resume !== undefined && typeof item.resume !== 'string' && typeof item.resume !== 'boolean')
       || (item.limitFallbackId !== undefined && (typeof item.limitFallbackId !== 'string' || !/^[0-9a-f]{64}$/.test(item.limitFallbackId)))) {
     throw new Error(errName);
   }
@@ -366,10 +369,10 @@ export const hasWakeJournal = (path) => existsSync(path + '.wal');
 /** Underlying receipt-capable route identity (preserving Codex thread / Antigravity conversation even when temporarily in `architect: true` mode). */
 export function receiptIdentityTarget(target) {
   if (!target) return null;
-  if (target.via === 'codex' && typeof target.thread === 'string' && target.thread.trim()) {
+  if (target.via === 'codex' && typeof target.thread === 'string' && RECEIPT_TOKEN_RE.test(target.thread)) {
     return target.architect ? { ...target, architect: false } : target;
   }
-  if (target.via === 'antigravity' && typeof target.conversation === 'string' && target.conversation.trim()) {
+  if (target.via === 'antigravity' && typeof target.conversation === 'string' && RECEIPT_TOKEN_RE.test(target.conversation)) {
     return target.architect ? { ...target, architect: false } : target;
   }
   return null;
@@ -378,10 +381,10 @@ export function receiptIdentityTarget(target) {
 /** Durable adapter-scoped session ID for receipt routes (`codex:<thread>` or `antigravity:<conversation>`). */
 export function receiptSessionId(target) {
   if (!target || target.architect) return null;
-  if (target.via === 'codex' && typeof target.thread === 'string' && target.thread.trim()) {
+  if (target.via === 'codex' && typeof target.thread === 'string' && RECEIPT_TOKEN_RE.test(target.thread)) {
     return 'codex:' + target.thread;
   }
-  if (target.via === 'antigravity' && typeof target.conversation === 'string' && target.conversation.trim()) {
+  if (target.via === 'antigravity' && typeof target.conversation === 'string' && RECEIPT_TOKEN_RE.test(target.conversation)) {
     return 'antigravity:' + target.conversation;
   }
   return null;
@@ -390,8 +393,8 @@ export function receiptSessionId(target) {
 /** Hash namespace: raw thread string for Codex (preserving existing keys), array tuple for Antigravity (disjoint from any string). */
 export function receiptNamespace(target) {
   if (!target || target.architect) return null;
-  if (target.via === 'codex' && typeof target.thread === 'string' && target.thread.trim()) return target.thread;
-  if (target.via === 'antigravity' && typeof target.conversation === 'string' && target.conversation.trim()) {
+  if (target.via === 'codex' && typeof target.thread === 'string' && RECEIPT_TOKEN_RE.test(target.thread)) return target.thread;
+  if (target.via === 'antigravity' && typeof target.conversation === 'string' && RECEIPT_TOKEN_RE.test(target.conversation)) {
     return ['antigravity', target.conversation];
   }
   return null;
@@ -442,8 +445,8 @@ export function loadWakeConfig(dir, flags = {}) {
         || names.has(t.name.toLowerCase()) || !Array.isArray(t.agents) || !t.agents.length
         || (t.paused !== undefined && typeof t.paused !== 'boolean')
         || (t.since !== undefined && !Number.isFinite(Date.parse(t.since)))
-        || (t.via === 'codex' && (typeof t.thread !== 'string' || !t.thread.trim()))
-        || (t.via === 'antigravity' && t.conversation !== undefined && (typeof t.conversation !== 'string' || !t.conversation.trim()))) {
+        || (t.via === 'codex' && (typeof t.thread !== 'string' || !RECEIPT_TOKEN_RE.test(t.thread)))
+        || (t.via === 'antigravity' && t.conversation !== undefined && (typeof t.conversation !== 'string' || !RECEIPT_TOKEN_RE.test(t.conversation)))) {
       throw new Error('wake.json: invalid or duplicate route');
     }
     names.add(t.name.toLowerCase());

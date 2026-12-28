@@ -902,6 +902,9 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
           board.handoffs.push(pickGroupHandoff(uncovered, previousItems, handoffAckId));
           jobs.push({ ...row, ids: uncovered.map(h => h.id), state: 'primary', fallback: 'primary', limitFallbackId: id });
         }
+      } else if (acceptedAt !== null && sessionId) {
+        board.handoffs.push(pickGroupHandoff(job.handoffs, previousItems, handoffAckId));
+        jobs.push({ ...row, state: 'primary', fallback: 'primary', limitFallbackId: id });
       } else {
         board.handoffs.push(pickGroupHandoff(job.handoffs, previousItems, handoffAckId));
       }
