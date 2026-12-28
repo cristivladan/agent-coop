@@ -1388,6 +1388,7 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
     for (const target of targets) {
       const path = join(home, target.name + '.json');
       const now = Date.now();
+      let reported = null;
       try {
       const receiptTarget = receiptIdentityTarget(target);
       const memory = readWakeMemory(path, null);
@@ -1625,7 +1626,7 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
       if (board.reviewError) row.reviewError = board.reviewError;
       const attention = [reviewAttention(board, reviews, Boolean(flags['review-only'])), supersededNotice(reviews)].filter(Boolean).join(' / ');
       if (attention) row.reviewAttention = attention;
-      const reported = { target: target.name, ...row, ...(dry ? wakeHealth(dir, target.name, now, target) : {}) };
+      reported = { target: target.name, ...row, ...(dry ? wakeHealth(dir, target.name, now, target) : {}) };
       report.push(reported);
       if (!dry) {
         // Append the audit log before updating the heartbeat file so a heartbeat EIO never leaves
@@ -1654,22 +1655,26 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
       } catch (err) {
         failedTargets++;
         firstRouteError ??= err;
-        report.push({
-          target: target.name,
-          action: 'blocked',
-          why: 'Delivery state unavailable for ' + target.name,
-          mail: [],
-          prs: [],
-          ...(dry ? wakeHealth(dir, target.name, now, target) : {}),
-        });
-        if (!dry) {
-          try {
-            write(join(home, target.name + '.service.json'), {
-              at: Date.now(), pid: process.pid, intervalSec,
-              action: 'blocked · check worker state',
-              session: receiptSessionId(target),
-            });
-          } catch { /* Heartbeat unavailable; do not abort sibling targets. */ }
+        if (reported) {
+          reported.heartbeatError = err.code ?? err.message ?? 'write error';
+        } else {
+          report.push({
+            target: target.name,
+            action: 'blocked',
+            why: 'Delivery state unavailable for ' + target.name,
+            mail: [],
+            prs: [],
+            ...(dry ? wakeHealth(dir, target.name, now, target) : {}),
+          });
+          if (!dry) {
+            try {
+              write(join(home, target.name + '.service.json'), {
+                at: Date.now(), pid: process.pid, intervalSec,
+                action: 'blocked · check worker state',
+                session: receiptSessionId(target),
+              });
+            } catch { /* Heartbeat unavailable; do not abort sibling targets. */ }
+          }
         }
       }
     }
@@ -1838,22 +1843,33 @@ async function main(argv) {
           const health = wakeHealth(dir, target.name, now);
           if (health.service !== 'Invalid worker state' && !health.service.startsWith('Running')) {
             if (waitReceiptTarget) {
-              let confirmedDispatch, trackedItems = null;
-              const sessionAccepted = readSessionAcceptedMap(dir, target, waitReceiptTarget, null);
+              let confirmedDispatch, trackedItems = null, confirmedLimitMeta = null, recoveredAckIds = null;
+              let ackFor = (h) => receiptAckId(waitReceiptTarget, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent);
               try {
-                const items = readWakeMemory(join(dir, 'wake', target.name + '.json'), {}).items ?? {};
+                const waitMemory = readWakeMemory(join(dir, 'wake', target.name + '.json'), null);
+                const items = waitMemory?.items ?? {};
                 trackedItems = items;
-                confirmedDispatch = buildConfirmedDispatch(dir, board, waitReceiptTarget, items, sessionAccepted);
+                const recovered = recoverAckedLimitFallbacks(dir, waitMemory, waitReceiptTarget, board, now);
+                ({ confirmedLimitMeta, recoveredAckIds } = buildConfirmedLimitInfo(waitMemory, recovered, now));
               } catch {
                 warnings.push('Delivery state unavailable for ' + target.name);
-                confirmedDispatch = liveBoardConfirmedDispatch(dir, board, waitReceiptTarget, sessionAccepted);
               }
+              const cov = target.reviewPool
+                ? readSessionFallbackCoverage(dir, target, waitReceiptTarget, confirmedLimitMeta, trackedItems ?? {}, now, recoveredAckIds)
+                : null;
+              const sessionAccepted = cov?.sessionAccepted ?? null;
+              confirmedDispatch = trackedItems
+                ? buildConfirmedDispatch(dir, board, waitReceiptTarget, trackedItems, sessionAccepted)
+                : liveBoardConfirmedDispatch(dir, board, waitReceiptTarget, sessionAccepted);
               board = splitReviews(board, target, now, options, {
                 onlyVerdicts: true,
                 confirmedDispatch,
                 trackedItems,
+                ackFor,
                 waitingFor: agents,
                 sessionScoped: true,
+                sessionAccepted,
+                recoveredAckIds,
                 openPrHeads,
                 persistedSuperseded: savedSuperseded(dir, target),
                 repo: config.repo,
