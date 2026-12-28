@@ -210,61 +210,73 @@ test("Bash snippet guard and live shell regression reject failing git status wit
     [],
   );
 
-  // Behavioral shell regression on the exact clean-worktree gate extracted from README.md
+  // Bind README.md to exact hardcoded shell gate constants (never execute arbitrary Markdown text in sh -c)
+  const normalizeEol = (text) => text.replace(/\r\n/g, "\n");
   const readme = readFileSync(readmePath, "utf8");
-  const gateMatch = readme.match(/STATUS=\$\(git status --porcelain\)\s*&&\s*\\\r?\n\s*test -z "\$STATUS"/);
-  assert.ok(gateMatch, "README must contain the fail-closed STATUS=$(git status --porcelain) && test -z \"$STATUS\" gate");
-  const gateSnippet = gateMatch[0].replace(/\\\r?\n\s*/g, " ");
+  const normalizedReadme = normalizeEol(readme);
+  const crlfNormalizedReadme = normalizeEol(normalizedReadme.replace(/\n/g, "\r\n"));
+  assert.equal(crlfNormalizedReadme, normalizedReadme, "CRLF normalization must match LF README");
+
+  const EXPECTED_STATUS_GATE = [
+    "STATUS=$(git status --porcelain) && \\",
+    '  test -z "$STATUS"',
+  ].join("\n");
+  const EXPECTED_PR_GATE = [
+    'PR_INFO=$(gh pr view "$PR_NUM" --json state,headRefOid --jq \'"\\(.state):\\(.headRefOid)"\') && \\',
+    '  PR_HEAD_SHA="${PR_INFO#OPEN:}" && \\',
+    '  test "$PR_INFO" = "OPEN:$PR_HEAD_SHA" && \\',
+    '  test "${#PR_HEAD_SHA}" -eq 40 && \\',
+    '  case "$PR_HEAD_SHA" in *[!0-9a-fA-F]*) false ;; *) true ;; esac && \\',
+    '  node "$coop" review check --author codex --sha "$PR_HEAD_SHA" --json',
+  ].join("\n");
+
+  for (const doc of [normalizedReadme, crlfNormalizedReadme]) {
+    assert.ok(doc.includes(EXPECTED_STATUS_GATE), "README.md must contain the exact fail-closed STATUS gate");
+    assert.ok(doc.includes(EXPECTED_PR_GATE), "README.md must contain the exact fail-closed 40-char hex PR gate");
+  }
 
   const sh = findPosixSh();
   assert.ok(sh, "POSIX sh must be available (via /bin/sh or Git for Windows)");
+  const shOpts = {
+    encoding: "utf8",
+    env: process.platform === "win32" && process.env.SYSTEMROOT
+      ? { PATH: "", SYSTEMROOT: process.env.SYSTEMROOT }
+      : { PATH: "" },
+  };
 
   // Failing git status with empty stdout MUST fail closed (non-zero) instead of passing test -z
-  const failingStatus = spawnSync(sh, ["-c", `git() { return 128; }; ${gateSnippet}`], { encoding: "utf8" });
+  const failingStatus = spawnSync(sh, ["-c", `git() { return 128; }; ${EXPECTED_STATUS_GATE}`], shOpts);
   assert.equal(failingStatus.status, 128, "Failing git status with empty stdout must stop the chain");
 
   // Clean worktree passes; dirty worktree fails
-  const cleanStatus = spawnSync(sh, ["-c", `git() { return 0; }; ${gateSnippet}`], { encoding: "utf8" });
+  const cleanStatus = spawnSync(sh, ["-c", `git() { return 0; }; ${EXPECTED_STATUS_GATE}`], shOpts);
   assert.equal(cleanStatus.status, 0);
-  const dirtyStatus = spawnSync(sh, ["-c", `git() { printf ' M README.md\\n'; return 0; }; ${gateSnippet}`], {
-    encoding: "utf8",
-  });
+  const dirtyStatus = spawnSync(
+    sh,
+    ["-c", `git() { printf ' M README.md\\n'; return 0; }; ${EXPECTED_STATUS_GATE}`],
+    shOpts,
+  );
   assert.notEqual(dirtyStatus.status, 0);
 
-  // Behavioral shell regression on the actual Author gate check block extracted from README.md
-  const extractCheckBlock = (markdown) => {
-    const blocks = [...markdown.matchAll(/```(?:bash|sh)\r?\n([\s\S]*?)```/g)].map((m) => m[1]);
-    return blocks.find((b) => b.includes("review check"))?.replace(/\r\n/g, "\n");
-  };
-  const extractedCheckBlock = extractCheckBlock(readme);
-  assert.ok(extractedCheckBlock, "README must contain the Author gate check block");
-
-  // Also verify extraction normalizes CRLF checkouts identically to LF
-  const crlfCheckBlock = extractCheckBlock(readme.replace(/\r?\n/g, "\r\n"));
-  assert.equal(crlfCheckBlock, extractedCheckBlock, "CRLF README normalization must match LF block");
-  assert.ok(!crlfCheckBlock.includes("\r"), "Normalized gate block must contain no carriage returns");
-
-  const runExtractedGate = (block, ghBody) =>
+  const runPrGate = (ghBody) =>
     spawnSync(
       sh,
       [
         "-c",
-        `gh() { ${ghBody}; }; node() { printf 'REVIEW_CHECK_CALLED:%s\\n' "$*"; return 0; }; ${block}`,
+        `coop="coop.mjs"; PR_NUM="23"; gh() { ${ghBody}; }; node() { printf 'REVIEW_CHECK_CALLED:%s\\n' "$*"; return 0; }; ${EXPECTED_PR_GATE}`,
       ],
-      { encoding: "utf8" },
+      shOpts,
     );
 
   const validSha = "0123456789abcdef0123456789abcdef01234567";
 
-  // Valid OPEN:<40-hex-sha> with exit 0 invokes review check with the exact SHA (both LF and CRLF-derived blocks)
-  for (const block of [extractedCheckBlock, crlfCheckBlock]) {
-    const openRun = runExtractedGate(block, `printf 'OPEN:${validSha}\\n'; return 0`);
-    assert.equal(openRun.status, 0);
-    assert.match(openRun.stdout, new RegExp(`REVIEW_CHECK_CALLED:[^\\n]*--sha ${validSha}\\b`));
-  }
+  // Valid OPEN:<40-hex-sha> with exit 0 invokes review check with the exact SHA
+  const openRun = runPrGate(`printf 'OPEN:${validSha}\\n'; return 0`);
+  assert.equal(openRun.status, 0);
+  assert.match(openRun.stdout, new RegExp(`REVIEW_CHECK_CALLED:[^\\n]*--sha ${validSha}\\b`));
 
   // Failing gh (nonzero exit) MUST skip review check even when gh emits valid-looking OPEN:<40-hex-sha> stdout
-  const failingGh = runExtractedGate(extractedCheckBlock, `printf 'OPEN:${validSha}\\n'; return 1`);
+  const failingGh = runPrGate(`printf 'OPEN:${validSha}\\n'; return 1`);
   assert.equal(failingGh.status, 1, "Nonzero gh exit must stop the chain even with valid OPEN:<sha> stdout");
   assert.doesNotMatch(failingGh.stdout, /REVIEW_CHECK_CALLED/, "review check must be skipped when gh fails");
 
@@ -280,8 +292,8 @@ test("Bash snippet guard and live shell regression reject failing git status wit
     "",
   ];
   for (const bad of invalidOutputs) {
-    const res = runExtractedGate(extractedCheckBlock, `printf '%s\\n' '${bad}'; return 0`);
-    assert.notEqual(res.status, 0, `Extracted PR gate must reject "${bad}"`);
+    const res = runPrGate(`printf '%s\\n' '${bad}'; return 0`);
+    assert.notEqual(res.status, 0, `PR gate must reject "${bad}"`);
     assert.doesNotMatch(res.stdout, /REVIEW_CHECK_CALLED/, `review check must be skipped for "${bad}"`);
   }
 });
