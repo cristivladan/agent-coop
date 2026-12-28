@@ -342,10 +342,12 @@ function reviewPr(h, repo) {
 }
 
 export function reviewHandoffPr(h, repo) {
-  return (h && reviewable(h)) ? reviewPr(h, repo) : null;
+  if (!h || !reviewable(h)) return undefined;
+  return reviewPr(h, repo);
 }
 
 function receiptPr(item, repo) {
+  if (item?.pr === null) return null;
   if (validPrNumber(item?.pr)) return item.pr;
   if (typeof item?.limitFallbackId === 'string' && item.limitFallbackId && typeof item.id === 'string' && item.id) {
     return reviewPr({ id: item.id, goal: '', verify: '' }, repo);
@@ -358,11 +360,10 @@ const parseSince = (v) => (typeof v === 'number' && Number.isFinite(v)) ? v : (t
 export function pendingReviewPrs(board, targets, now, options, repo, loadSuperseded, loadReceipts) {
   const numbers = new Set();
   const saved = new Map();
-  const retainedKeysByTarget = new Map();
   const routes = new Map(targets.flatMap(t => t.agents.map(alias => [alias, t])));
   const cutoff = Math.max(parseSince(options.since), now - options.maxAgeHours * 3600000);
   if (typeof loadReceipts === 'function') {
-    const boardHandoffKeys = new Set(board.handoffs.filter(h => h.mode !== 'ack').map(handoffKey));
+    const boardHandoffByKey = new Map(board.handoffs.filter(h => h.mode !== 'ack').map(h => [handoffKey(h), h]));
     for (const target of targets) {
       const receiptTarget = receiptIdentityTarget(target);
       const sessionId = receiptSessionId(receiptTarget);
@@ -379,11 +380,14 @@ export function pendingReviewPrs(board, targets, now, options, repo, loadSuperse
         );
         const hasFallback = typeof item.limitFallbackId === 'string' && Boolean(item.limitFallbackId);
         if (!hasFallback && itemAgeAt < cutoff) continue;
-        const dk = deliveryKey(item);
-        if (boardHandoffKeys.has(dk)) {
-          let keys = retainedKeysByTarget.get(target);
-          if (!keys) { keys = new Set(); retainedKeysByTarget.set(target, keys); }
-          keys.add(dk);
+        const onDisk = boardHandoffByKey.get(deliveryKey(item));
+        if (onDisk) {
+          if (!reviewable(onDisk)) continue;
+          const { author, decided } = reviewIdentity(onDisk, target, board.reviewed, target.reviewPool?.authorAliases);
+          if (decided || board.reviewed.has(key(author, onDisk.toAgent, onDisk.commitSha))
+              || (target.reviewPool && board.reviewed.has(key(author, reviewerFor(target), onDisk.commitSha)))) continue;
+          const pr = reviewPr(onDisk, repo);
+          if (validPrNumber(pr)) numbers.add(pr);
         } else {
           const pr = receiptPr(item, repo);
           if (validPrNumber(pr)) numbers.add(pr);
@@ -394,13 +398,11 @@ export function pendingReviewPrs(board, targets, now, options, repo, loadSuperse
   for (const h of board.handoffs) {
     const target = routes.get(h.toAgent);
     if (!target || !reviewable(h)) continue;
-    const inWindow = Date.parse(h.createdAt) > cutoff;
-    const retained = Boolean(retainedKeysByTarget.get(target)?.has(handoffKey(h)));
-    if (!inWindow && !retained) continue;
+    if (!(Date.parse(h.createdAt) > cutoff)) continue;
     const { author, decided } = reviewIdentity(h, target, board.reviewed);
     if (decided) continue;
     let pr = reviewPr(h, repo);
-    if (inWindow && target.reviewPool) {
+    if (target.reviewPool) {
       // Saved superseded PRs on this SHA still need an open-head lookup
       // to detect a revert even when another PR or plain follow-up arrives.
       if (!saved.has(target)) saved.set(target, loadSuperseded(target));
@@ -576,9 +578,9 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     }
     return false;
   };
-  const seenHandoffKeys = new Set();
+  const handoffByKey = new Map();
   const handoffs = sortedHandoffs.filter(h => {
-    if (h.mode !== 'ack') seenHandoffKeys.add(handoffKey(h));
+    if (h.mode !== 'ack') handoffByKey.set(handoffKey(h), h);
     if (!target.agents.includes(h.toAgent)) return true;
     if (!reviewable(h)) {
       if (waitingFor && !['ack', 'status'].includes(h.mode) && !target.agents.includes(h.fromAgent)) {
@@ -702,7 +704,9 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     request.handoffs.push(h);
     return false;
   });
-  if (board.closedPrs?.size && trackedItems) {
+  if (trackedItems) {
+    const receiptTarget = receiptIdentityTarget(target);
+    const sessionId = receiptSessionId(receiptTarget);
     const jobShaByJid = new Map();
     if (hasPool) {
       for (const job of groups.values()) {
@@ -712,11 +716,31 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
         if (meta.jid && meta.sha) jobShaByJid.set(meta.jid, meta.sha);
       }
     }
-    for (const item of Object.values(trackedItems)) {
+    for (const [ack, item] of Object.entries(trackedItems)) {
       if (!item || item.state === 'confirmed' || item.state === 'reviewed') continue;
-      if (!target.agents.includes(item.to)) continue;
+      const belongsToTarget = target.agents.includes(item.to)
+        || Boolean(sessionId && (item.session === sessionId || (!item.session && receiptMatchesSession(ack, item, receiptTarget))));
+      if (!belongsToTarget) continue;
       const dk = deliveryKey(item);
-      if (resolved.has(dk) || seenHandoffKeys.has(dk)) continue;
+      if (resolved.has(dk)) continue;
+      const onDisk = handoffByKey.get(dk);
+      if (onDisk) {
+        if (target.agents.includes(onDisk.toAgent) || !reviewable(onDisk)) continue;
+        const { author, decided } = reviewIdentity(onDisk, target, board.reviewed, fallbackCoverage?.authorAliases);
+        const sha = onDisk.commitSha.toLowerCase();
+        const aliasDecided = decided
+          || board.reviewed.has(key(author, onDisk.toAgent, sha))
+          || (hasPool && board.reviewed.has(key(author, routeReviewer, sha)));
+        const closed = board.closedPrs?.size ? board.closedPrs.get(reviewPr(onDisk, repo)) : null;
+        const priorRound = closed && Date.parse(onDisk.createdAt) <= Date.parse(closed.mergedAt ?? closed.closedAt);
+        const sameHead = closed?.headRefOid?.toLowerCase() === sha;
+        if (aliasDecided || priorRound || sameHead) {
+          resolved.add(dk);
+          if (!aliasDecided && closed?.state === 'CLOSED') closedResolved.add(dk);
+        }
+        continue;
+      }
+      if (!board.closedPrs?.size) continue;
       const pr = receiptPr(item, repo);
       const closed = validPrNumber(pr) ? board.closedPrs.get(pr) : null;
       if (!closed) continue;

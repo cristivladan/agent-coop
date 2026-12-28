@@ -1150,11 +1150,12 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
         for (const m of batch) {
           const fallbackId = m.kind === 'handoff' ? limitFallbackByHandoff.get(m.id) : undefined;
           const handoff = m.kind === 'handoff' ? handoffByAck.get(m.ack) : null;
-          const pr = handoff ? reviewHandoffPr(handoff, config?.repo) : null;
+          const rawPr = handoff ? reviewHandoffPr(handoff, config?.repo) : undefined;
+          const pr = config?.repo ? rawPr : (rawPr === null ? null : undefined);
           sendingEntries[m.ack] = { id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt),
             at: batchNow, tries: (items[m.ack]?.tries ?? 0) + 1, state: 'sending', session: sessionId,
             ...(fallbackId ? { limitFallbackId: fallbackId } : {}),
-            ...(pr ? { pr } : {}) };
+            ...(pr !== undefined ? { pr } : {}) };
         }
         const nextSent = memory.sent + 1;
         // Append O(batch) sending intent (including PR throttle when untested PRs ride with this batch) before mutating
