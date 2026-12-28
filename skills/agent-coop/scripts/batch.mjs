@@ -1,13 +1,14 @@
 // Local Git objects and immutable manifests. Nothing checks out, pushes or
 // updates a user's branch. Fetch PR heads into named refs before planning.
 import { createHash } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
 import { readFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const file = (dir, id) => join(dir, 'batches', id + '.json');
 const anchor = id => 'refs/coop/batches/' + id;
+const diagnostic = result => [result.error?.message, result.stderr, result.stdout].filter(Boolean).join('\n')
+  || 'Git exited with status ' + result.status;
 function read(path) {
   try { return JSON.parse(readFileSync(path, 'utf8')); }
   catch (err) { if (err.code === 'ENOENT') return null; throw err; }
@@ -16,7 +17,7 @@ function read(path) {
 function repository({ runGit, CliError }, cwd) {
   function git(...args) {
     const r = runGit(args, cwd);
-    if (r.status !== 0) throw new CliError('git ' + args[0] + ' failed: ' + r.stderr, 2);
+    if (r.status !== 0) throw new CliError('git ' + args[0] + ' failed: ' + diagnostic(r), 2);
     return r.stdout;
   }
   function pin(ref) {
@@ -55,7 +56,7 @@ export function createBatch(tools, { cwd, stateDir, agent, base, refs }) {
   const batch = { id, agent, base: target, inputs, head: target.sha };
   function anchored() {
     const r = tools.runGit(['show-ref', '--verify', '--quiet', anchor(id)], cwd);
-    if (r.status !== 0 && r.status !== 1) throw new CliError('Cannot check batch anchor.', 2);
+    if (r.status !== 0 && r.status !== 1) throw new CliError('Cannot check batch anchor. ' + diagnostic(r), 2);
     return r.status === 0;
   }
   function matches(old) {
@@ -77,13 +78,15 @@ export function createBatch(tools, { cwd, stateDir, agent, base, refs }) {
   for (const { sha, ref } of prior ? [] : inputs) {
     const result = tools.runGit(['merge-tree', '--write-tree', batch.head, sha], cwd);
     if (result.status !== 0) {
+      if (result.status !== 1 || result.error) {
+        throw new CliError('git merge-tree failed for ' + ref + '. ' + diagnostic(result), 2);
+      }
       withTxnLock(stateDir, paths => {
         appendJsonLineAtomic(paths.escalationsLog, { id, agent, ts: new Date().toISOString(),
           status: 'NEEDS_HUMAN', kind: 'batch_conflict', base: target, inputs, ref });
         announce(paths, agent, 'NEEDS_HUMAN batch ' + id + ' blocked on ' + ref);
       });
-      const details = [result.stderr, result.stdout].filter(Boolean).join('\n');
-      throw new CliError('NEEDS_HUMAN: cannot combine ' + ref + '. ' + details, 2);
+      throw new CliError('NEEDS_HUMAN: cannot combine ' + ref + '. ' + diagnostic(result), 2);
     }
     const tree = result.stdout.split(/\s/)[0];
     batch.head = git('commit-tree', tree, '-p', batch.head, '-p', sha, '-m', 'Integrate ' + ref + ' at ' + sha);
@@ -108,13 +111,16 @@ export function createBatch(tools, { cwd, stateDir, agent, base, refs }) {
     if (!old) atomicWriteJson(manifest, candidate);
     const checks = [target, ...inputs].map(p => 'verify ' + p.ref + ' ' + p.sha);
     checks.push((exists ? 'verify ' : 'create ') + anchor(id) + ' ' + candidate.head);
-    const transaction = spawnSync('git', ['update-ref', '--stdin'], {
-      cwd, input: checks.join('\n') + '\n', encoding: 'utf8', windowsHide: true,
-    });
+    const transaction = tools.runGit(['update-ref', '--stdin'], cwd, checks.join('\n') + '\n');
     fence();
     if (transaction.status !== 0) {
-      if (!exists && !anchored()) unlinkSync(manifest);
-      throw new CliError('Cannot pin batch. Check refs and retry. ' + transaction.stderr, 2);
+      let cleanup = '';
+      try {
+        if (!exists && !anchored()) tools.retryFs(() => { fence(); unlinkSync(manifest); });
+      } catch (error) {
+        if (error.code !== 'ENOENT') cleanup = ' Cleanup failed: ' + error.message;
+      }
+      throw new CliError('Cannot pin batch. Check refs and retry. ' + diagnostic(transaction) + cleanup, 2);
     }
     if (!exists) announce(paths, agent, 'Combined batch ' + id + ' HEAD ' + candidate.head + ' from ' + inputs.map(p => p.ref).join(', '));
     return candidate;

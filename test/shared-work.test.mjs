@@ -19,7 +19,7 @@ function fixture(t) {
   function run(bin, args, code = 0, dir = cwd) {
     const r = spawnSync(bin, args, { cwd: dir, env, encoding: 'utf8', windowsHide: true });
     assert.equal(r.status, code, [args.join(' '), r.stderr, r.stdout].join('\n'));
-    return (code ? r.stderr : r.stdout).trim();
+    return (code && r.stderr ? r.stderr : r.stdout).trim();
   }
   run('git', ['init', '-b', 'main', cwd], 0, root);
   const git = (...args) => run('git', args);
@@ -31,9 +31,9 @@ function fixture(t) {
   };
   commit('base', 'initial');
   coop(['init', '--team']);
-  function runGit(args, dir = cwd) {
-    const r = spawnSync('git', args, { cwd: dir, env, encoding: 'utf8', windowsHide: true });
-    return { status: r.status, stdout: r.stdout.trim(), stderr: r.stderr };
+  function runGit(args, dir = cwd, input) {
+    const r = spawnSync('git', args, { cwd: dir, env, input, encoding: 'utf8', windowsHide: true });
+    return { status: r.status, stdout: r.stdout.trim(), stderr: r.stderr, error: r.error };
   }
   return { root, cwd, coop, git, commit, runGit };
 }
@@ -46,7 +46,9 @@ test('team work is visible across worktrees and cannot be overwritten by a secon
   coop(claim, 64);
   coop([...claim, '--feature', 'tax']);
   coop([...claim, '--feature', 'tax']);
-  coop([...claim, '--branch', 'other', '--feature', 'cash'], 2, peer);
+  const collision = JSON.parse(coop([...claim, '--branch', 'other', '--feature', 'cash', '--json'], 2, peer));
+  assert.equal(collision.code, 'SESSION_COLLISION');
+  assert.equal(collision.needsHuman, true);
   coop(['claim', '--agent', 'b', '--branch', 'other', '--files', 'other', '--feature', 'tax'], 2, peer);
   const status = JSON.parse(coop(['status', '--json'], 0, peer));
   assert.equal(status.claims[0].feature, 'tax');
@@ -133,6 +135,7 @@ test('batch execution requires a heavy slot, an owner, an environment and direct
   coop([...args, '--shell', 'node --version'], 64);
   coop([...args, '--context=', ...job], 64);
   coop([...args, '--agent=', ...job], 64);
+  coop(['run', '--no-batch', ...job]);
 });
 
 test('one combined candidate, one run, changed refs and dirty worktrees block reuse', async t => {
@@ -215,7 +218,7 @@ test('a concurrent ref move at publication leaves no stale anchor', t => {
   git('switch', '-c', 'right', 'main');
   commit('y', 'two');
   const tools = {
-    CliError: Error, announce: () => {}, withTxnLock, runGit,
+    CliError: Error, announce: () => {}, withTxnLock, runGit, retryFs: fn => fn(),
     atomicWriteJson(path, data) {
       atomicWriteJson(path, data);
       git('update-ref', 'refs/heads/left', 'main');
@@ -244,4 +247,37 @@ test('a pruned unpublished candidate can be rebuilt after interruption', t => {
   assert.equal(git('rev-parse', 'refs/coop/batches/' + batch.id), rebuilt.head);
   git('update-ref', '-d', 'refs/coop/batches/' + batch.id);
   assert.equal(JSON.parse(coop([...args, '--agent', 'other'])).agent, 'other');
+});
+
+test('a malformed mailbox does not hide active claims or silently discard the error', t => {
+  const { cwd, coop } = fixture(t);
+  coop(['claim', '--agent', 'a', '--feature', 'tax', '--branch', 'main', '--files', 'src']);
+  writeFileSync(join(cwd, '.git', 'agent-coop', 'mail.jsonl'), '{broken\n', { flag: 'a' });
+  const status = JSON.parse(coop(['status', '--json']));
+  assert.equal(status.claims[0].agent, 'a');
+  assert.match(status.mailError, /mail.jsonl/);
+  assert.equal(status.updates.length, 1);
+});
+
+test('Git operational failures preserve diagnostics and never fabricate a conflict', t => {
+  const { cwd, git, coop, commit, runGit } = fixture(t);
+  git('switch', '-c', 'left');
+  commit('x', 'one');
+  git('switch', '-c', 'right', 'main');
+  commit('y', 'two');
+  const stateDir = join(cwd, '.git', 'agent-coop');
+  const options = { cwd, stateDir, agent: 'runner', base: 'refs/heads/main',
+    refs: ['refs/heads/left', 'refs/heads/right'] };
+  for (const command of ['merge-tree', 'update-ref']) {
+    const tools = {
+      CliError: Error, withTxnLock, atomicWriteJson, retryFs: fn => fn(),
+      announce: () => assert.fail('unexpected announcement'),
+      appendJsonLineAtomic: () => assert.fail('false escalation'),
+      runGit: (args, dir, input) => args[0] === command
+        ? { status: 127, error: new Error('test Git unavailable') } : runGit(args, dir, input)
+    };
+    assert.throws(() => createBatch(tools, options), /test Git unavailable/);
+    assert.equal(JSON.parse(coop(['status', '--json'])).escalationCount, 0);
+    assert.equal(git('for-each-ref', 'refs/coop/batches'), '');
+  }
 });

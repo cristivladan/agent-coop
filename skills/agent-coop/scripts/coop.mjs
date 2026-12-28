@@ -252,11 +252,12 @@ class CliError extends Error {
 // Git & State Directory Resolution
 // ---------------------------------------------------------------------------
 
-function runGit(args, cwd = process.cwd()) {
+function runGit(args, cwd = process.cwd(), input) {
   const res = spawnSync("git", args, {
     cwd,
+    input,
     encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
     windowsHide: true,
   });
   return {
@@ -1312,9 +1313,18 @@ function cmdStatus(flags) {
   const deadEnds = readJsonLines(paths.deadEndsLog);
   const reviews = readJsonLines(paths.reviewsLog);
   const escalations = readJsonLines(paths.escalationsLog);
-  const updates = cfg.team ? readJsonLinesStrict(path.join(paths.root, "mail.jsonl"))
-    .filter(row => row.topic === "shared-work" && row.to === "all" && row.kind === "status")
-    .slice(-5).reverse() : [];
+  let mailError = null;
+  let mail = [];
+  if (cfg.team) {
+    const file = path.join(paths.root, "mail.jsonl");
+    try { mail = readJsonLinesStrict(file); }
+    catch (error) {
+      mailError = error.message;
+      mail = readJsonLines(file);
+    }
+  }
+  const updates = mail.filter(row => row?.topic === "shared-work" && row.to === "all" && row.kind === "status")
+    .slice(-5).reverse();
 
   const summary = {
     initialized: true,
@@ -1326,7 +1336,7 @@ function cmdStatus(flags) {
     deadEndCount: deadEnds.length,
     reviewCount: reviews.length,
     escalationCount: escalations.length,
-    ...(cfg.team ? { updates } : {}),
+    ...(cfg.team ? { updates, mailError } : {}),
     councilError: councilsLoaded.error,
     debates: debates.map((d) => ({
       topicId: d.topicId,
@@ -1356,6 +1366,7 @@ function cmdStatus(flags) {
   const lines = [`agent-coop status (${stateDir})`];
   if (cfg.team) {
     lines.push("Team mode · recent shared work (mailbox read for history):");
+    if (mailError) lines.push("WARNING: incomplete mailbox. " + mailError);
     for (const row of updates) lines.push(`  ${row.from}: ${row.text}`);
   }
   lines.push("Heavy slots:");
@@ -1490,13 +1501,16 @@ function cmdClaim(flags) {
       const owner = active.find(({ claim }) => claim.agent.toLowerCase() === agent.toLowerCase())?.claim;
       if (owner && (owner.agent !== agent || (owner.branch && owner.branch !== branch) || (owner.feature && owner.feature !== feature) ||
           (owner.nodeId && owner.nodeId !== nodeId))) {
+        const escalationId = "esc-" + crypto.randomUUID();
+        const code = "SESSION_COLLISION";
         appendJsonLineAtomic(paths.escalationsLog, {
-          id: "esc-" + crypto.randomUUID(), ts: nowIso(), status: "NEEDS_HUMAN",
+          id: escalationId, code, ts: nowIso(), status: "NEEDS_HUMAN",
           kind: "session_collision", agent, branch, feature, nodeId,
           activeBranch: owner.branch, activeFeature: owner.feature, activeNode: owner.nodeId,
         });
         announce(paths, agent, `NEEDS_HUMAN session ID collision for ${feature} on ${branch}. Active work: ${owner.feature} on ${owner.branch}.`);
-        throw new CliError("NEEDS_HUMAN: active agent ID already in use. Keep the existing claim and use a unique session ID.", 2);
+        logEvent(paths, "human_escalation", { id: escalationId, kind: "session_collision", agent, code, nodeId });
+        return { claimed: false, needsHuman: true, code, escalationId, agent, nodeId, feature, branch };
       }
       // Extending a claim cannot silently abandon previously claimed paths.
       const byPath = new Map((owner?.paths || []).map(p => [canonicalKey(p, caseInsensitive), p]));
@@ -1636,7 +1650,9 @@ function cmdClaim(flags) {
 
   if (!outcome.claimed) {
     const lines = [];
-    if (outcome.code === "ARCHITECT_CONFLICT") {
+    if (outcome.code === "SESSION_COLLISION") {
+      lines.push(`NEEDS_HUMAN [${outcome.escalationId}] SESSION_COLLISION: active agent ID already in use. Keep the existing claim and use a unique session ID.`);
+    } else if (outcome.code === "ARCHITECT_CONFLICT") {
       lines.push(
         `NEEDS_HUMAN [${outcome.escalationId}] ARCHITECT_CONFLICT: multiple agents claim role=architect. Ask the human to decide who is architect, then re-run only the chosen agent with --human-approved "<decision>":`,
         ...outcome.architectContenders.map(
@@ -1727,7 +1743,7 @@ function cmdRelease(flags) {
   ]);
 }
 
-const batchTools = { runGit, withTxnLock, atomicWriteJson, appendJsonLineAtomic, announce, CliError };
+const batchTools = { runGit, retryFs, withTxnLock, atomicWriteJson, appendJsonLineAtomic, announce, CliError };
 
 function cmdBatch(flags) {
   const cwd = path.resolve(getStringFlag(flags, "cwd") || process.cwd());
@@ -1760,7 +1776,7 @@ async function cmdRun(flags, passthrough) {
   }
   const shellCommand = getStringFlag(flags, "shell");
   const batchId = getStringFlag(flags, "batch");
-  if (flags.batch !== undefined && (!batchId || slotKind !== "heavy" || !getStringFlag(flags, "agent") ||
+  if (flags.batch !== undefined && flags.batch !== false && (!batchId || slotKind !== "heavy" || !getStringFlag(flags, "agent") ||
       !getStringFlag(flags, "context")?.trim() || shellCommand)) {
     throw new CliError("Use run --batch <id> --agent <owner> --context <environment> -- <command> in the heavy slot.", 64);
   }
