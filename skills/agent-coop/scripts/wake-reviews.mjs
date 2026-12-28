@@ -407,12 +407,29 @@ function buildMdNonCodeLineStarts(str) {
       return ch === tbChar && p >= tbStart && p <= tbMaxPos;
     };
 
+    const canOpenListAt = (p, inPara, siblingFrame) => {
+      const head = str.slice(p, Math.min(lineEnd, p + 16));
+      const lm = head.match(/^((?:[-+*]|\d{1,9}[.)]))(?:[ \t]|$)/);
+      if (!lm) return null;
+      const delim = lm[1][lm[1].length - 1];
+      let c = p + lm[1].length;
+      while (c < lineEnd && (str[c] === ' ' || str[c] === '\t')) c++;
+      const hasContent = c < lineEnd;
+      const isBullet = delim === '-' || delim === '+' || delim === '*';
+      const isStartOne = lm[1] === '1.' || lm[1] === '1)';
+      const isSameDelimSibling = siblingFrame?.kind === 'list' && siblingFrame.delim === delim;
+      if (inPara && !isSameDelimSibling && !(hasContent && (isBullet || isStartOne))) return null;
+      return { markerLen: lm[1].length, delim };
+    };
+
+    let poppedSibling = null;
     if (matched < stack.length) {
+      const siblingFrame = stack[matched];
       const head = str.slice(pos, Math.min(lineEnd, pos + 16));
       const startsBlock = spaces <= 3 && (
         str[pos] === '>'
         || isThematicBreak(pos)
-        || /^(?:[-+*]|1[.)])[ \t]+\S/.test(head)
+        || Boolean(canOpenListAt(pos, inParagraph, siblingFrame))
         || mdBlockInterruptRe.test(head)
       );
       if (inParagraph && !startsBlock) {
@@ -421,13 +438,17 @@ function buildMdNonCodeLineStarts(str) {
         i = nextI;
         continue;
       }
+      poppedSibling = siblingFrame;
       trimStack(matched);
     }
 
     let openedContainer = false;
+    let lineInPara = inParagraph;
     while (spaces <= 3 && pos < lineEnd) {
       if (str[pos] === '>') {
         openedContainer = true;
+        lineInPara = false;
+        poppedSibling = null;
         bqIndices.push(stack.length);
         stack.push({ kind: 'bq' });
         pos++;
@@ -444,18 +465,19 @@ function buildMdNonCodeLineStarts(str) {
         continue;
       }
       if (isThematicBreak(pos)) break;
-      const head = str.slice(pos, Math.min(lineEnd, pos + 16));
-      const lm = head.match(/^((?:[-+*]|\d{1,9}[.)]))(?:[ \t]|$)/);
+      const lm = canOpenListAt(pos, lineInPara, poppedSibling);
       if (lm) {
         openedContainer = true;
-        const markerLen = lm[1].length;
+        lineInPara = false;
+        poppedSibling = null;
+        const { markerLen, delim } = lm;
         const leadSpaces = spaces;
         pos += markerLen;
         col += markerLen;
         spaces = 0;
         eatWS();
         const padding = (pos >= lineEnd || spaces >= 5) ? 1 : Math.max(1, spaces);
-        stack.push({ kind: 'list', need: leadSpaces + markerLen + padding });
+        stack.push({ kind: 'list', need: leadSpaces + markerLen + padding, delim });
         if (pos < lineEnd) spaces = Math.max(0, spaces - padding);
         continue;
       }
