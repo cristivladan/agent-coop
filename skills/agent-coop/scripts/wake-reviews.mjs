@@ -250,45 +250,73 @@ function reviewable(h) {
 
 const handoffKey = h => deliveryKey({ id: h.id, from: h.fromAgent, to: h.toAgent, created: Date.parse(h.createdAt) });
 
-const urlEndChar = '[\\s"\'`\u2018\u2019\u201A\u201C\u201D\u201E\u00AB\u00BB\u2039\u203A<>\\)\\]},;?#|\\u2013\\u2014\\u2026]';
-const urlTerm = `(?=$|${urlEndChar}|[.:!]+(?=$|${urlEndChar}))`;
-const prUrlSuffix = `(?:\\.(?:diff|patch)|\\/(?:(?:files|commits|checks|changes|conflicts)(?:\\/[a-f0-9]{7,40}(?:\\.\\.[a-f0-9]{7,40})?)?\\/?)?)?${urlTerm}`;
-const urlBody = '(?:[^\\s"\'`\u2018\u2019\u201A\u201C\u201D\u201E\u00AB\u00BB\u2039\u203A<>()\\[\\]{}|\\u2013\\u2014\\u2026,;]|[,;](?!(?:\\/[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+)?\\/pull\\/|(?:\\.{1,2}\\/)+pull\\/|[A-Za-z0-9_./-]+\\/pull\\/\\d+\\/(?:head|merge)|https?:\\/\\/|github\\.com\\/))+';
-const schemeUrlRe = new RegExp(`\\b[a-z][a-z0-9+.-]*:\\/\\/${urlBody}`, 'gi');
-const bareGhUrlRe = new RegExp(`\\bgithub\\.com\\/${urlBody}`, 'gi');
-const unwrapEmphasis = text => text
-  .replace(/(?<![A-Za-z0-9_*/])(\*{1,3})(?=[^\s*])([^\s*]+)\1(?![A-Za-z0-9_*/]|\.[A-Za-z0-9_])/g, ' $2 ')
-  .replace(/(?<![A-Za-z0-9_*/])(\*{1,3})(?=[^\s*.])([^*\n]+?[^\s*])\1(?![A-Za-z0-9_*/]|\.[A-Za-z0-9_])/g, ' $2 ')
-  .replace(/(?<![A-Za-z0-9_~])(~~)(?=[^\s~])([^~\n]+?[^\s~])\1(?![A-Za-z0-9_~/]|\.[A-Za-z0-9_])/g, ' $2 ')
-  .replace(/(?<![A-Za-z0-9_])(_{1,2})(?=(?:https?:\/\/|github\.com\/|\/|[.\[]))([^\s]+?)\1(?![A-Za-z0-9_/]|\.[A-Za-z0-9_])/g, ' $2 ');
-const stripUrls = text => text.replace(schemeUrlRe, '\0').replace(bareGhUrlRe, '\0');
-const fullPrUrlRe = new RegExp(`(?:https?:\\/\\/(?:patch-diff\\.githubusercontent\\.com\\/raw|[^/\\s#?]+)|\\bgithub\\.com)\\/([^/\\s#?]+\\/[^/\\s#?]+)\\/pull\\/(\\d+)${prUrlSuffix}`, 'gi');
-const repoRelPullRe = new RegExp(`(?<![A-Za-z0-9_./-])\\/([A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+)\\/pull\\/(\\d+)${prUrlSuffix}`, 'gi');
-const standalonePullRe = new RegExp(`(?:(?<![A-Za-z0-9_./-])(?:(?:\\/[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+)?\\/|(?:\\.{1,2}\\/)+)|(?<=\\]\\([ \\t]*)<?)pull\\/(\\d+)${prUrlSuffix}`, 'gi');
-const gitPullRefRe = new RegExp(`\\/pull\\/(\\d+)\\/(?:head|merge)(?=$|${urlEndChar}|[~^:]|\\.\\.|[.:!]+(?=$|${urlEndChar}))`, 'gi');
+const codeBrowserUrlRe = /(?:https?:\/\/[^/\s#?]+|\bgithub\.com)\/[^/\s#?]+\/[^/\s#?]+\/(?:blob|tree|raw|edit|blame)\/(?:[^\s"'`<>()[\]{},;]|[,;](?!\/pull\/|https?:\/\/|github\.com\/))+/gi;
+const fullPrUrlPrefixRe = /(?:https?:\/\/(?:patch-diff\.githubusercontent\.com\/raw|[^/\s#?]+)|\bgithub\.com)\/([^/\s#?]+\/[^/\s#?]+)(?=\/pull\/\d+\b)/gi;
+const pathSegStartRe = /^(?:[A-Za-z0-9_@~+$%=(\[{\/-]|\.[A-Za-z0-9_]|[:!][A-Za-z0-9_])/;
+const fullUrlTrailEmphRe = /^(?:\*{1,3}|~~|__?)(?![A-Za-z0-9_*/~]|\.[A-Za-z0-9_])/;
 const prSegRe = /^(?:prs?[-\s#]?|#)?\d+$/i;
 const priorPrListRe = /(?<![\w/.-])(?:(?:prs?|pull[ \t]+requests?)[- \t#]*|#)\d+(?:[ \t,\/&+;–—-]+(?:(?:and|or)\b[ \t,]*)*(?:(?:prs?|pull[ \t]+requests?)[- \t#]*|#)?\d+)*[ \t]+$/i;
 const priorPrTrailRe = /(?<![\w/.-])(?:(?:prs?|pull[ \t]+requests?)[- \t#]*|#)\d+(?:[ \t,\/&+;–—-]+(?:(?:and|or)\b[ \t,]*)*(?:(?:prs?|pull[ \t]+requests?)[- \t#]*|#)?\d+)*\/$/i;
 const nextPrItemRe = /^[ \t]+(?:(?:prs?|pull[ \t]+requests?)[- \t#]*|#)?\d+\b/i;
 
+function isValidPullSuffix(after, isFullUrl) {
+  const diffMatch = after.match(/^\.(?:diff|patch)\b/i);
+  if (diffMatch) {
+    const rest = after.slice(diffMatch[0].length);
+    return !/^(?:[A-Za-z0-9_\/-]|\.[A-Za-z0-9_])/.test(rest);
+  }
+  if (/^(?:\.[A-Za-z0-9_]|-[A-Za-z0-9_])/.test(after)) return false;
+  if (!after.startsWith('/')) return true;
+  const gitRef = after.match(/^\/(?:head|merge)\b/i);
+  if (gitRef) {
+    const rest = after.slice(gitRef[0].length);
+    return !/^(?:\/|\.[A-Za-z0-9_]|-[A-Za-z0-9_])/.test(rest);
+  }
+  const tabMatch = after.match(/^\/(?:files|commits|checks|changes|conflicts)(?:\/[a-f0-9]{7,40}(?:\.\.[a-f0-9]{7,40})?)?(?:\/)?/i);
+  if (tabMatch) {
+    const rest = after.slice(tabMatch[0].length);
+    if (tabMatch[0].endsWith('/')) {
+      if (isFullUrl && fullUrlTrailEmphRe.test(rest)) return true;
+      return !pathSegStartRe.test(rest) && !rest.startsWith('*');
+    }
+    return !/^(?:[A-Za-z0-9_\/-]|\.[A-Za-z0-9_])/.test(rest);
+  }
+  const rest = after.slice(1);
+  if (isFullUrl && fullUrlTrailEmphRe.test(rest)) return true;
+  return !pathSegStartRe.test(rest) && !rest.startsWith('*');
+}
+
+function isValidPullPrefix(before, after, hasLeadingSlash) {
+  if (!hasLeadingSlash) return true;
+  if (before.endsWith('\u0001')) return true;
+  if (/^\/(?:head|merge)\b/i.test(after)) return true;
+  if (!before || !/[A-Za-z0-9_./-]$/.test(before)) return true;
+  if (/(?<![A-Za-z0-9_./-])\.{1,2}(?:\/[A-Za-z0-9_.-]+)*$/.test(before)) return true;
+  if (/(?<![A-Za-z0-9_./-])\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(before)) return true;
+  return false;
+}
+
 /** Collect PR numbers mentioned in text (`PR #1151`, `PR#1151`, `PR-1151`, `PR #1151 and #1152`, `/pull/1151`). */
 function textPrNumbers(text, { includeBareHash = false } = {}) {
   const found = new Set();
-  const normalized = unwrapEmphasis(text);
-  // Match full PR URLs (`https://<host>/<owner>/<repo>/pull/<N>`, `patch-diff.githubusercontent.com/raw/...`, `github.com/...`),
-  // standalone/relative `/pull/<N>` links, and git PR refs (`.../pull/<N>/(head|merge)`) without matching file paths.
-  for (const [, , num] of normalized.matchAll(fullPrUrlRe)) {
-    const n = Number(num);
+  // Strip code-browser URLs (`/blob|tree|raw|edit|blame/...`) and replace full PR URL repo prefixes
+  // with a sentinel so `/pull/<N>` scanning catches arbitrary surrounding punctuation/HTML/Unicode
+  // while rejecting file paths, globs, and `github.com/pull/<N>/pull/<M>` owner/repo names.
+  const pullScan = text
+    .replace(codeBrowserUrlRe, '\0')
+    .replace(fullPrUrlPrefixRe, '\u0001');
+  for (const m of pullScan.matchAll(/(?:\/|(?<=\]\([ \t]*<?))pull\/(\d+)\b/gi)) {
+    const before = pullScan.slice(0, m.index);
+    const after = pullScan.slice(m.index + m[0].length);
+    const hasLeadingSlash = m[0].startsWith('/');
+    const isFullUrl = hasLeadingSlash && before.endsWith('\u0001');
+    if (!isValidPullSuffix(after, isFullUrl) || !isValidPullPrefix(before, after, hasLeadingSlash)) continue;
+    const n = Number(m[1]);
     if (Number.isInteger(n) && n > 0) found.add(n);
   }
-  const withoutUrls = stripUrls(normalized);
-  for (const re of [standalonePullRe, gitPullRefRe]) {
-    for (const [, num] of withoutUrls.matchAll(re)) {
-      const n = Number(num);
-      if (Number.isInteger(n) && n > 0) found.add(n);
-    }
-  }
-  const freeText = withoutUrls
+  const freeText = text
+    .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>()[\]{}]+/gi, '\0')
+    .replace(/\bgithub\.com\/[^\s"'`<>()[\]{}]+/gi, '\0')
     .replace(/(?<![\w/.-])[a-z0-9_.-]+\/[a-z0-9_.-]+#\d+\b/gi, '\0')
     .replace(/(?<=^|[\s"'`(])(?:--[Rr][Ee][Pp][Oo](?:=|[ \t]+)|-R(?:=|[ \t]*))['"]?[^/\s'");]+(?:\/[^/\s'");]+)+['"]?/g, '\0')
     .replace(/[A-Za-z0-9_#.-]*\/[A-Za-z0-9_#./@-]*/g, (m, offset, str) => {
@@ -333,16 +361,19 @@ export function extractPrNumber(h) {
 }
 
 function handoffMentionedRepos(h) {
-  const text = unwrapEmphasis(requestText(h));
+  const text = requestText(h);
   const repos = new Set();
-  for (const [, urlRepo] of text.matchAll(/github\.com\/([^/\s#?]+\/[^/\s#?]+)\/pull\/\d+\b/gi)) {
-    repos.add(urlRepo.toLowerCase());
+  const scanText = text.replace(codeBrowserUrlRe, '\0');
+  for (const m of scanText.matchAll(/(?:https?:\/\/(?:patch-diff\.githubusercontent\.com\/raw|[^/\s#?]+)|\bgithub\.com)\/([^/\s#?]+\/[^/\s#?]+)\/pull\/(\d+)\b/gi)) {
+    if (isValidPullSuffix(scanText.slice(m.index + m[0].length), true)) {
+      repos.add(m[1].toLowerCase());
+    }
   }
-  for (const [, urlRepo] of text.matchAll(fullPrUrlRe)) {
-    repos.add(urlRepo.toLowerCase());
-  }
-  for (const [, relRepo] of stripUrls(text).matchAll(repoRelPullRe)) {
-    repos.add(relRepo.toLowerCase());
+  const pullScan = scanText.replace(fullPrUrlPrefixRe, '\u0001');
+  for (const m of pullScan.matchAll(/(?<![A-Za-z0-9_./-])\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)\b/gi)) {
+    if (isValidPullSuffix(pullScan.slice(m.index + m[0].length), false)) {
+      repos.add(m[1].toLowerCase());
+    }
   }
   for (const [, shortRepo] of text.matchAll(/(?<![\w/.-])([a-z0-9_.-]+\/[a-z0-9_.-]+)#(\d+)\b/gi)) {
     repos.add(shortRepo.toLowerCase());
@@ -352,7 +383,7 @@ function handoffMentionedRepos(h) {
 
 /** Classify a handoff's PR scope using one rule: unambiguous PR number, no PR ref, or conflicting/multi-PR ref. */
 function handoffPrInfo(h, groupHasExplicitPr = false, repo = null) {
-  const text = unwrapEmphasis(requestText(h));
+  const text = requestText(h);
   const sameRepoPrs = [];
   const mentionedRepos = handoffMentionedRepos(h);
   if (repo) {
