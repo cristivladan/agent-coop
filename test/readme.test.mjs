@@ -174,13 +174,13 @@ test("README Quick Start separates author and independent reviewer steps and pin
   assert.doesNotMatch(reviewerRecordBlock, /--verdict\s+"?approve"?(?:\s|$)/);
   assert.match(readme, /Independent reviewer session[\s\S]*never run by the author/i);
 
-  // Author gate check block must initialize $coop, atomically query state + headRefOid fail-closed, and chain review check with &&
+  // Author gate check block must initialize $coop, atomically query state + full 40-char hex headRefOid fail-closed, and chain review check with &&
   const checkBlock = codeBlocks.find((b) => b.includes("review check"));
   assert.ok(checkBlock, "README must include an author 'review check' snippet");
   assert.match(checkBlock, /^\s*coop="\$COOP_ROOT\/scripts\/coop\.mjs"/m);
   assert.match(
     checkBlock,
-    /PR_INFO=\$\(gh pr view "\$PR_NUM" --json state,headRefOid[\s\S]*&&[\s\S]*PR_HEAD_SHA="\$\{PR_INFO#OPEN:\}"\s*&&[\s\S]*test "\$PR_INFO" = "OPEN:\$PR_HEAD_SHA"\s*&&[\s\S]*test -n "\$PR_HEAD_SHA"\s*&&[\s\S]*review check\b[^\n]*--sha\s+"\$PR_HEAD_SHA"/,
+    /PR_INFO=\$\(gh pr view "\$PR_NUM" --json state,headRefOid[\s\S]*&&[\s\S]*PR_HEAD_SHA="\$\{PR_INFO#OPEN:\}"\s*&&[\s\S]*test "\$PR_INFO" = "OPEN:\$PR_HEAD_SHA"\s*&&[\s\S]*test "\$\{#PR_HEAD_SHA\}" -eq 40\s*&&[\s\S]*case "\$PR_HEAD_SHA" in \*\[!0-9a-fA-F\]\*\) false ;; \*\) true ;; esac\s*&&[\s\S]*review check\b[^\n]*--sha\s+"\$PR_HEAD_SHA"/,
   );
 });
 
@@ -232,33 +232,55 @@ test("Bash snippet guard and live shell regression reject failing git status wit
   assert.notEqual(dirtyStatus.status, 0);
 
   // Behavioral shell regression on the actual Author gate check block extracted from README.md
-  const codeBlocks = [...readme.matchAll(/```(?:bash|sh)\r?\n([\s\S]*?)```/g)].map((m) => m[1]);
-  const extractedCheckBlock = codeBlocks.find((b) => b.includes("review check"));
+  const extractCheckBlock = (markdown) => {
+    const blocks = [...markdown.matchAll(/```(?:bash|sh)\r?\n([\s\S]*?)```/g)].map((m) => m[1]);
+    return blocks.find((b) => b.includes("review check"))?.replace(/\r\n/g, "\n");
+  };
+  const extractedCheckBlock = extractCheckBlock(readme);
   assert.ok(extractedCheckBlock, "README must contain the Author gate check block");
 
-  const runExtractedGate = (ghBody) =>
+  // Also verify extraction normalizes CRLF checkouts identically to LF
+  const crlfCheckBlock = extractCheckBlock(readme.replace(/\r?\n/g, "\r\n"));
+  assert.equal(crlfCheckBlock, extractedCheckBlock, "CRLF README normalization must match LF block");
+  assert.ok(!crlfCheckBlock.includes("\r"), "Normalized gate block must contain no carriage returns");
+
+  const runExtractedGate = (block, ghBody) =>
     spawnSync(
       sh,
       [
         "-c",
-        `gh() { ${ghBody}; }; node() { printf 'REVIEW_CHECK_CALLED:%s\\n' "$*"; return 0; }; ${extractedCheckBlock}`,
+        `gh() { ${ghBody}; }; node() { printf 'REVIEW_CHECK_CALLED:%s\\n' "$*"; return 0; }; ${block}`,
       ],
       { encoding: "utf8" },
     );
 
-  // Valid OPEN:<sha> with exit 0 invokes review check with the exact SHA
-  const openRun = runExtractedGate(`printf 'OPEN:abcdef1234\\n'; return 0`);
-  assert.equal(openRun.status, 0);
-  assert.match(openRun.stdout, /REVIEW_CHECK_CALLED:[^\n]*--sha abcdef1234\b/);
+  const validSha = "0123456789abcdef0123456789abcdef01234567";
 
-  // Failing gh (nonzero exit) MUST skip review check even when gh emits valid-looking OPEN:<sha> stdout
-  const failingGh = runExtractedGate(`printf 'OPEN:abcdef1234\\n'; return 1`);
-  assert.equal(failingGh.status, 1, "Nonzero gh exit must stop the chain even with OPEN:<sha> stdout");
+  // Valid OPEN:<40-hex-sha> with exit 0 invokes review check with the exact SHA (both LF and CRLF-derived blocks)
+  for (const block of [extractedCheckBlock, crlfCheckBlock]) {
+    const openRun = runExtractedGate(block, `printf 'OPEN:${validSha}\\n'; return 0`);
+    assert.equal(openRun.status, 0);
+    assert.match(openRun.stdout, new RegExp(`REVIEW_CHECK_CALLED:[^\\n]*--sha ${validSha}\\b`));
+  }
+
+  // Failing gh (nonzero exit) MUST skip review check even when gh emits valid-looking OPEN:<40-hex-sha> stdout
+  const failingGh = runExtractedGate(extractedCheckBlock, `printf 'OPEN:${validSha}\\n'; return 1`);
+  assert.equal(failingGh.status, 1, "Nonzero gh exit must stop the chain even with valid OPEN:<sha> stdout");
   assert.doesNotMatch(failingGh.stdout, /REVIEW_CHECK_CALLED/, "review check must be skipped when gh fails");
 
-  // Malformed or non-OPEN outputs with exit 0 MUST also fail closed and skip review check
-  for (const bad of ["CLOSED:abcdef1234", "OPEN:", "OPEN", ""]) {
-    const res = runExtractedGate(`printf '%s\\n' '${bad}'; return 0`);
+  // Truncated SHAs, malformed non-empty suffixes, non-hex 40-char strings, and non-OPEN states MUST fail closed
+  const invalidOutputs = [
+    `CLOSED:${validSha}`,
+    "OPEN:abcdef1234",
+    "OPEN:null",
+    "OPEN:garbage",
+    "OPEN:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+    "OPEN:",
+    "OPEN",
+    "",
+  ];
+  for (const bad of invalidOutputs) {
+    const res = runExtractedGate(extractedCheckBlock, `printf '%s\\n' '${bad}'; return 0`);
     assert.notEqual(res.status, 0, `Extracted PR gate must reject "${bad}"`);
     assert.doesNotMatch(res.stdout, /REVIEW_CHECK_CALLED/, `review check must be skipped for "${bad}"`);
   }

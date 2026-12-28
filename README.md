@@ -214,7 +214,8 @@ PR_NUM="replace-with-pr-number"
 PR_INFO=$(gh pr view "$PR_NUM" --json state,headRefOid --jq '"\(.state):\(.headRefOid)"') && \
   PR_HEAD_SHA="${PR_INFO#OPEN:}" && \
   test "$PR_INFO" = "OPEN:$PR_HEAD_SHA" && \
-  test -n "$PR_HEAD_SHA" && \
+  test "${#PR_HEAD_SHA}" -eq 40 && \
+  case "$PR_HEAD_SHA" in *[!0-9a-fA-F]*) false ;; *) true ;; esac && \
   node "$coop" review check --author codex --sha "$PR_HEAD_SHA" --json
 ```
 
