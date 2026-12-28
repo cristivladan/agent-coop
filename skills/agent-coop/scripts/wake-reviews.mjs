@@ -445,10 +445,10 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     job.created = Date.parse(job.handoffs[0].createdAt);
     const jid = (pool || fallbackCoverage) ? createHash('sha256').update(job.id).digest('hex') : null;
     if (jid) activeReviewJobIds.add(jid);
-    const savedEntry = (pool && jid) ? persistedSuperseded?.[jid] : null;
+    const savedEntry = jid ? (persistedSuperseded?.[jid] ?? fallbackCoverage?.superseded?.[jid] ?? null) : null;
     const validSaved = Number.isInteger(savedEntry?.pr) && savedEntry.pr > 0
       && typeof savedEntry?.currentSha === 'string' && fullSha.test(savedEntry.currentSha);
-    if (pool) {
+    if (pool || fallbackCoverage) {
       // Superseding requires at least one handoff with an explicit/ID PR number (so incidental mentions like
       // 'Fix regression from PR #1151' never trigger supersession alone). Plain follow-ups with no PR ref and
       // text-only refs matching that exact PR remain compatible; any conflicting/multi-PR ref disables supersession.
@@ -519,6 +519,9 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
       };
       if (fallbackCoverage) {
         if (fallbackCoverage.ledgerInvalid) continue;
+        const newerThanSaved = Number.isFinite(savedEntry?.supersededByAt) && job.latestExplicitPrCreated >= savedEntry.supersededByAt;
+        const knownSuperseded = job.superseded ?? (matchesSaved && !newerThanSaved && !job.isCurrentHead ? savedEntry : null);
+        if (knownSuperseded) continue;
         if (fallbackCoverage.heldJobs?.has(jid)) continue;
         const isDispatched = h => {
           const ack = ackFor?.(h);
@@ -528,9 +531,11 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
         };
         const hasDispatched = Boolean(trackedItems && typeof ackFor === 'function' && job.handoffs.some(isDispatched));
         if (hasDispatched || fallbackCoverage.unresolvedFallbacks?.has(jid)) {
-          if (waitingFor) {
+          if (waitingFor && hasDispatched) {
             const addressed = job.handoffs.filter(h => waitingFor.includes(h.toAgent));
-            const pending = (hasDispatched ? addressed.find(isDispatched) : null) ?? addressed.at(-1);
+            const pending = addressed.length
+              ? (addressed.find(isDispatched) ?? pickGroupHandoff(addressed, trackedItems, ackFor))
+              : null;
             if (pending) {
               awaitingReceipt.add(pending);
               handoffs.push(pending);
@@ -844,6 +849,7 @@ export function readSessionFallbackCoverage(dir, target, receiptTarget, confirme
     sessionAccepted,
     heldJobs,
     unresolvedFallbacks,
+    ...(state.superseded ? { superseded: state.superseded } : {}),
     ...(recoveredAckIds?.size ? { recoveredAckIds } : {}),
     poolReviewer: reviewerFor(target),
     authorAliases: target.reviewPool?.authorAliases,
@@ -1032,10 +1038,12 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
         jobs.push({ ...row, jobId: id, ...knownSuperseded, state: 'superseded' });
       } else if (dispatchedByAck || (sessionId && unresolvedLimitFallbacks.has(id))) {
         jobs.push({ ...row, jobId: id, state: 'primary' });
-        // Preserve manual wait visibility while an outstanding pre-pool delivery awaits ACK.
-        if (waitingFor) {
+        // Preserve manual wait visibility only while an outstanding dispatched handoff is still present.
+        if (waitingFor && dispatchedByAck) {
           const addressed = job.handoffs.filter(h => waitingFor.includes(h.toAgent));
-          const pending = (dispatchedByAck ? addressed.find(h => dispatchedAcks.has(handoffAckId(h))) : null) ?? addressed.at(-1);
+          const pending = addressed.length
+            ? (addressed.find(h => dispatchedAcks.has(handoffAckId(h))) ?? pickGroupHandoff(addressed, previousItems, handoffAckId))
+            : null;
           if (pending) {
             (board.awaitingReceipt ??= new Set()).add(pending);
             board.handoffs.push(pending);
@@ -1075,10 +1083,13 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     if (dispatchedByAck || (sessionId && unresolvedLimitFallbacks.has(id))) {
       row.state = 'primary';
       // Queue acceptance prevents another launch. A manual wait still
-      // needs the addressed request until delivery is confirmed.
-      if (waitingFor) {
+      // needs the addressed request until delivery is confirmed, but never
+      // leaps ahead to unsent siblings after the dispatched original disappeared.
+      if (waitingFor && dispatchedByAck) {
         const addressed = job.handoffs.filter(h => waitingFor.includes(h.toAgent));
-        const pending = (dispatchedByAck ? addressed.find(h => dispatchedAcks.has(handoffAckId(h))) : null) ?? addressed.at(-1);
+        const pending = addressed.length
+          ? (addressed.find(h => dispatchedAcks.has(handoffAckId(h))) ?? pickGroupHandoff(addressed, previousItems, handoffAckId))
+          : null;
         if (pending) {
           (board.awaitingReceipt ??= new Set()).add(pending);
           board.handoffs.push(pending);

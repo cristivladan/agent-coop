@@ -7716,7 +7716,8 @@ test('regression: manual wait agrees with dry-run and live delivery by selecting
       const { dir, put, cli } = fixture(t);
       const now = Date.now();
       const sha = mode === 'damaged' ? '5'.repeat(40) : (mode === 'healthy-pooled' ? '6'.repeat(40) : '7'.repeat(40));
-      const since = mode === 'healthy-prePool' ? new Date(now - 10_000).toISOString() : undefined;
+      // Keep reviewPool.since strictly after both follow-ups so healthy-prePool truly executes with job.prePool=true after ACK.
+      const since = mode === 'healthy-prePool' ? new Date(now + 60_000).toISOString() : undefined;
       const route = {
         ...a.route,
         reviewPool: { reviewer: a.reviewer, maxParallel: 2, base: 'origin/main', maxPerDay: 1, ...(since ? { since } : {}) },
@@ -7756,5 +7757,139 @@ test('regression: manual wait agrees with dry-run and live delivery by selecting
       assert.equal(liveRow.action, 'queued');
       assert.deepEqual(liveRow.mail, ['fu-first']);
     }
+  }
+});
+
+test('regression: manual wait holds unsent same-SHA siblings when unresolved fallback original disappeared on healthy and damaged logs', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-wait-gone', via: 'antigravity', conversation: 'conv-wait-gone', agents: ['antigravity'], directOnly: true }, ns: ['antigravity', 'conv-wait-gone'], session: 'antigravity:conv-wait-gone', reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-wait-gone', via: 'codex', thread: 'thread-wait-gone', agents: ['codex'], directOnly: true }, ns: 'thread-wait-gone', session: 'codex:thread-wait-gone', reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    for (const mode of ['healthy-pooled', 'healthy-prePool', 'damaged']) {
+      const { dir, put, cli } = fixture(t);
+      const now = Date.now();
+      const sha = mode === 'damaged' ? '8'.repeat(40) : (mode === 'healthy-pooled' ? '9'.repeat(40) : 'a'.repeat(40));
+      const jobId = createHash('sha256').update(JSON.stringify([a.fromAgent, a.reviewer, sha]).toLowerCase()).digest('hex');
+      const since = mode === 'healthy-prePool' ? new Date(now + 60_000).toISOString() : undefined;
+      const route = {
+        ...a.route,
+        reviewPool: { reviewer: a.reviewer, maxParallel: 2, base: 'origin/main', maxPerDay: 1, ...(since ? { since } : {}) },
+      };
+      put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      if (mode === 'damaged') put('reviews.jsonl', '{broken\n');
+
+      const origAt = now - 60_000;
+      const origCreatedIso = new Date(origAt - 5000).toISOString();
+      const ackGone = 'wake-ack-' + createHash('sha256')
+        .update(JSON.stringify([a.ns, 'handoff', 'gone', origCreatedIso, a.fromAgent, a.reviewer]))
+        .digest('hex').slice(0, 16);
+      mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+      writeFileSync(join(dir, 'wake/' + a.route.name + '.json'), JSON.stringify({
+        day: new Date(now).toISOString().slice(0, 10),
+        sent: 1,
+        walGen: 1,
+        items: {
+          [ackGone]: {
+            id: 'gone', from: a.fromAgent, to: a.reviewer,
+            created: origAt - 5000, at: origAt, tries: 1,
+            state: 'unconfirmed', session: a.session, limitFallbackId: jobId,
+          },
+        },
+      }));
+      writeFileSync(join(dir, 'wake/reviews/' + a.route.name + '.json'), JSON.stringify({
+        day: new Date(now).toISOString().slice(0, 10),
+        sent: 1,
+        items: {},
+        limitFallbackAccepted: { [jobId]: { sessions: { [a.session]: origAt } } },
+      }));
+      writeFileSync(join(dir, 'wake/' + a.route.name + '.service.json'), JSON.stringify({ pid: process.pid, intervalSec: 60, at: now }));
+
+      // Original 'gone' disappeared; two newer unsent siblings exist on board.
+      put('handoffs/first.json', { id: 'first', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: sha, createdAt: new Date(now - 5000).toISOString(), goal: 'Unsent sibling 1' });
+      put('handoffs/second.json', { id: 'second', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: sha, createdAt: new Date(now - 4000).toISOString(), goal: 'Unsent sibling 2' });
+
+      const [dryRow] = (await wake.pass(dir, { 'dry-run': true }, {})).report;
+      assert.equal(dryRow.action, 'unconfirmed');
+      assert.deepEqual(dryRow.mail, ['gone']);
+
+      const waitOut = cli(script, 'wait', '--agent', a.reviewer, '--max-min', '0.001');
+      assert.doesNotMatch(waitOut, /first|second/, `${a.label}/${mode}: manual wait must hold unsent siblings while disappeared original remains unacknowledged`);
+    }
+  }
+});
+
+test('regression: damaged reviews.jsonl honors persisted supersession in dry-run, live delivery, and manual wait while allowing revert or newer re-review', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-dmg-sup', via: 'antigravity', conversation: 'conv-dmg-sup', agents: ['antigravity'], directOnly: true }, reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-dmg-sup', via: 'codex', thread: 'thread-dmg-sup', agents: ['codex'], directOnly: true }, reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    const { dir, put, cli } = fixture(t);
+    const now = Date.now();
+    const sha = 'b'.repeat(40);
+    const curSha = 'c'.repeat(40);
+    const jobId = createHash('sha256').update(JSON.stringify([a.fromAgent, a.reviewer, sha]).toLowerCase()).digest('hex');
+    const route = {
+      ...a.route,
+      reviewPool: { reviewer: a.reviewer, maxParallel: 2, base: 'origin/main', maxPerDay: 5 },
+    };
+    put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+    mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+    writeFileSync(join(dir, 'wake/reviews/' + a.route.name + '.json'), JSON.stringify({
+      day: new Date(now).toISOString().slice(0, 10),
+      sent: 0,
+      items: {},
+      superseded: { [jobId]: { pr: 18, currentSha: curSha, at: now - 1000, supersededByAt: now - 1500 } },
+    }));
+    writeFileSync(join(dir, 'wake/' + a.route.name + '.service.json'), JSON.stringify({ pid: process.pid, intervalSec: 60, at: now }));
+    put('handoffs/pr18-old.json', { id: 'pr18-old', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: sha, prNumber: 18, createdAt: new Date(now - 5000).toISOString(), goal: 'Superseded PR 18 review' });
+
+    // Healthy log suppresses superseded SHA.
+    const [healthyDry] = (await wake.pass(dir, { 'dry-run': true }, { listPrs: async () => [] })).report;
+    assert.equal(healthyDry.action, 'none');
+    assert.deepEqual(healthyDry.mail, []);
+
+    // Damaged reviews.jsonl MUST ALSO suppress superseded SHA across dry-run, live pass, and manual wait!
+    put('reviews.jsonl', '{broken\n');
+    const [dmgDry] = (await wake.pass(dir, { 'dry-run': true }, { listPrs: async () => [] })).report;
+    assert.equal(dmgDry.action, 'none', `${a.label}: damaged reviews.jsonl dry-run must suppress persisted superseded SHA`);
+    assert.deepEqual(dmgDry.mail, []);
+
+    let sends = 0;
+    const [dmgLive] = (await wake.pass(dir, {}, {
+      send: async () => { sends++; return { queued: true }; },
+      listPrs: async () => [],
+    })).report;
+    assert.equal(sends, 0, `${a.label}: damaged reviews.jsonl live pass must NOT deliver persisted superseded SHA`);
+    assert.equal(dmgLive.action, 'none');
+
+    const waitOut = cli(script, 'wait', '--agent', a.reviewer, '--max-min', '0.001');
+    assert.doesNotMatch(waitOut, /pr18-old/, `${a.label}: manual wait on damaged reviews.jsonl must NOT surface persisted superseded SHA`);
+
+    // Control: authoritative PR head revert back to sha (isCurrentHead=true) un-suppresses even on damaged log!
+    const [revertDry] = (await wake.pass(dir, { 'dry-run': true }, {
+      listPrs: async () => [{ number: 18, state: 'OPEN', headRefOid: sha }],
+    })).report;
+    assert.equal(revertDry.action, 'send', `${a.label}: force-push revert back to sha must clear persisted supersession on damaged log`);
+    assert.deepEqual(revertDry.mail, ['pr18-old']);
   }
 });
