@@ -313,8 +313,8 @@ function handoffPrInfo(h, groupHasExplicitPr = false, repo = null) {
 
 // A relay may name the original author. Use a single unambiguous hint only
 // to look up an existing verdict, never to launch or attribute a new review.
-function reviewIdentity(h, target, reviewed) {
-  const aliases = target.reviewPool?.authorAliases ?? {};
+function reviewIdentity(h, target, reviewed, fallbackAliases = null) {
+  const aliases = target.reviewPool?.authorAliases ?? fallbackAliases ?? {};
   const sender = h.fromAgent.toLowerCase();
   const author = Object.hasOwn(aliases, sender) ? aliases[sender] : h.fromAgent;
   const names = new Set([...requestText(h).matchAll(/--author\b(?:[=\s]+['"`]*([\w.-]+))?/gi)]
@@ -376,11 +376,18 @@ function pickGroupHandoff(groupHandoffs, previousItems, ackFor) {
       return ack && Object.hasOwn(previousItems, ack) && !isUndeliveredReceipt(previousItems[ack]);
     });
     if (dispatched) return dispatched;
-    const tracked = groupHandoffs.find(h => {
+    // Preserve retry backoff and attempt count for retryable launch failures,
+    // while allowing an eligible untracked sibling after definitive terminal non-delivery (`stuck`).
+    const retryable = groupHandoffs.find(h => {
       const ack = ackFor(h);
-      return ack && Object.hasOwn(previousItems, ack);
+      return ack && previousItems[ack]?.state === 'failed';
     });
-    if (tracked) return tracked;
+    if (retryable) return retryable;
+    const eligible = groupHandoffs.find(h => {
+      const ack = ackFor(h);
+      return !ack || !Object.hasOwn(previousItems, ack);
+    });
+    if (eligible) return eligible;
   }
   return groupHandoffs[0];
 }
@@ -388,13 +395,13 @@ function pickGroupHandoff(groupHandoffs, previousItems, ackFor) {
 export function splitReviews(board, target, now, options, { consumed, confirmedDispatch, onlyVerdicts = false, openPrHeads, persistedSuperseded, repo = board.reviewRepo, trackedItems = null, ackFor = null, fallbackCoverage = null } = {}) {
   const pool = target.reviewPool;
   const cutoff = Math.max(parseSince(options.since), parseSince(target.since), now - options.maxAgeHours * 3600000);
-  const groups = new Map(), resolved = new Set(), confirmedThrough = new Map();
+  const groups = new Map(), resolved = new Set(), confirmedThrough = new Map(), fallbackLimitIds = new Map();
   const selfReviews = new Set();
   const timestamp = h => Date.parse(h.createdAt) || 0;
   const handoffs = [...board.handoffs].sort((a, b) => timestamp(a) - timestamp(b)).filter(h => {
     if (!target.agents.includes(h.toAgent) || !reviewable(h)) return true;
     const reviewer = pool ? reviewerFor(target) : (fallbackCoverage?.poolReviewer ?? target.agents[0]);
-    const { author, mismatch, decided } = reviewIdentity(h, target, board.reviewed);
+    const { author, mismatch, decided } = reviewIdentity(h, target, board.reviewed, fallbackCoverage?.authorAliases);
     const sha = h.commitSha.toLowerCase();
     const closed = board.closedPrs?.size ? board.closedPrs.get(reviewPr(h, repo)) : null;
     const priorRound = closed && Date.parse(h.createdAt) <= Date.parse(closed.mergedAt ?? closed.closedAt);
@@ -510,9 +517,15 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
         if (Number.isFinite(coveredAt)) {
           const uncovered = job.handoffs.filter(h => Date.parse(h.createdAt) > coveredAt);
           if (!uncovered.length) continue;
-          handoffs.push(pickGroupHandoff(uncovered, trackedItems, ackFor));
+          const chosen = pickGroupHandoff(uncovered, trackedItems, ackFor);
+          handoffs.push(chosen);
+          fallbackLimitIds.set(chosen.id, jid);
           continue;
         }
+        const chosen = pickGroupHandoff(job.handoffs, trackedItems, ackFor);
+        handoffs.push(chosen);
+        fallbackLimitIds.set(chosen.id, jid);
+        continue;
       }
       handoffs.push(pickGroupHandoff(job.handoffs, trackedItems, ackFor));
       continue;
@@ -522,7 +535,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     job.prePool = job.created <= Date.parse(pool.since);
     requests.push(job);
   }
-  return { ...board, handoffs, resolved, selfReviews, requests: requests.sort((a, b) => a.created - b.created) };
+  return { ...board, handoffs, resolved, selfReviews, ...(fallbackLimitIds.size ? { fallbackLimitIds } : {}), requests: requests.sort((a, b) => a.created - b.created) };
 }
 
 export function deliveryKey(item) {
@@ -745,7 +758,7 @@ export function readSessionFallbackCoverage(dir, target, receiptTarget, confirme
   try {
     state = loadJobs(join(dir, 'wake', 'reviews', target.name + '.json'));
   } catch {
-    return { ledgerInvalid: true, poolReviewer: reviewerFor(target) };
+    return { ledgerInvalid: true, poolReviewer: reviewerFor(target), authorAliases: target.reviewPool?.authorAliases };
   }
   const sessionAccepted = new Map();
   const recordMax = (id, at) => {
@@ -775,7 +788,7 @@ export function readSessionFallbackCoverage(dir, target, receiptTarget, confirme
       }
     }
   }
-  return { sessionAccepted, unresolvedFallbacks, poolReviewer: reviewerFor(target) };
+  return { sessionAccepted, unresolvedFallbacks, poolReviewer: reviewerFor(target), authorAliases: target.reviewPool?.authorAliases };
 }
 
 function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, tasks, session = reviewSession, waitingFor, reviewOnly = false, primaryReachable = true, confirmedLimitIds = null, confirmedLimitAt = null, confirmedLimitMeta = null }) {
