@@ -306,8 +306,12 @@ function handoffPrInfo(h, groupHasExplicitPr = false, repo = null) {
       const n = Number(num);
       if (Number.isInteger(n) && n > 0) sameRepoPrs.push(n);
     }
-  } else if (handoffMentionedRepos(h).size > 1) {
-    return { kind: 'conflict' };
+  } else {
+    if (handoffMentionedRepos(h).size > 1) return { kind: 'conflict' };
+    for (const [, , num] of text.matchAll(/(?<![\w/.-])([a-z0-9_.-]+\/[a-z0-9_.-]+)#(\d+)\b/gi)) {
+      const n = Number(num);
+      if (Number.isInteger(n) && n > 0) sameRepoPrs.push(n);
+    }
   }
   const explicitPr = Number.isInteger(h?.prNumber) && h.prNumber > 0 ? h.prNumber : null;
   const idMatch = String(h?.id ?? '').match(/^(?:pr|auto-review-[a-z-]+-?)(\d+)(?:\b|-)/i);
@@ -515,6 +519,13 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
       if (typeof item.prRepo === 'string' && item.prRepo) receiptByKey.set(deliveryKey(item), item);
     }
   }
+  const handoffExplicitRepo = h => {
+    const prRepo = receiptByKey.get(handoffKey(h))?.prRepo;
+    if (typeof prRepo === 'string' && prRepo) return prRepo.toLowerCase();
+    const mentioned = handoffMentionedRepos(h);
+    return mentioned.size === 1 ? [...mentioned][0] : null;
+  };
+  const effectiveRepoFor = h => validRepo ?? handoffExplicitRepo(h);
   const isHandoffRepoMismatch = h => isReceiptRepoMismatch(receiptByKey.get(handoffKey(h)), repo);
   const isHandoffMismatchedWithRepo = (h, targetRepo) => {
     if (typeof targetRepo !== 'string' || !targetRepo) return false;
@@ -524,6 +535,12 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
       if (r !== lower) return true;
     }
     return false;
+  };
+  const savedEntryForHandoff = (entry, h, pr, mentionedPrs = null) => {
+    const hRepo = effectiveRepoFor(h);
+    const rec = savedEntryForPr(entry, pr, mentionedPrs, { repo: hRepo });
+    if (!rec || isHandoffMismatchedWithRepo(h, rec.repo)) return null;
+    return rec;
   };
   const scopedPrInfo = (h, groupHasExplicit = false) =>
     isHandoffRepoMismatch(h) ? { kind: 'conflict' } : handoffPrInfo(h, groupHasExplicit, repo);
@@ -586,22 +603,24 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
   const isPreCutoverSuperseded = (h, author, id, jid, sha, created) => {
     if (!hasPool || fallbackCoverage?.ledgerInvalid) return false;
     const saved = jid ? (persistedSuperseded?.[jid] ?? fallbackCoverage?.superseded?.[jid] ?? null) : null;
-    const savedMap = savedPrMap(saved, { repo });
+    const hRepo = effectiveRepoFor(h);
+    const savedMap = savedPrMap(saved, { repo: hRepo });
     const hasSaved = savedMap.size > 0;
     const anchors = getGroupAnchors(id);
     const anchorAllPrs = hasSaved ? anchors.allPrsWithBare : anchors.allPrs;
     const anchorHasConflict = hasSaved ? anchors.hasConflictWithBare : anchors.hasConflict;
-    const allKnownPrePrs = new Set([...anchorAllPrs, ...savedMap.keys(), ...savedRevertedPrs(saved, { repo })]);
+    const allKnownPrePrs = new Set([...anchorAllPrs, ...savedMap.keys(), ...savedRevertedPrs(saved, { repo: hRepo })]);
     const hi = scopedPrInfo(h, Boolean(hasSaved || anchors.explicitByPr.size > 0));
     if (hi.kind === 'conflict') return false;
     if (hi.kind === 'none' && (anchorHasConflict || allKnownPrePrs.size > 1)) return false;
     if (hasSaved) {
       const savedRec = hi.kind === 'pr'
-        ? savedEntryForPr(saved, hi.pr, null, { repo })
+        ? savedEntryForHandoff(saved, h, hi.pr, null)
         : hi.kind === 'text-pr'
-          ? savedEntryForPr(saved, null, new Set([hi.pr]), { repo })
-          : savedEntryForPr(saved, null, anchorAllPrs.size ? anchorAllPrs : null, { repo });
-      const supCutoff = (savedRec && openPrHeads?.get(savedRec.pr) !== sha && !isHandoffMismatchedWithRepo(h, savedRec.repo)) ? savedAliasCutoff(savedRec, h.toAgent) : null;
+          ? savedEntryForHandoff(saved, h, null, new Set([hi.pr]))
+          : savedEntryForHandoff(saved, h, null, anchorAllPrs.size ? anchorAllPrs : null);
+      const plainRepoConflict = Boolean(hi.kind === 'none' && savedRec?.repo && anchors.groupAll.some(a => isHandoffMismatchedWithRepo(a, savedRec.repo)));
+      const supCutoff = (savedRec && !plainRepoConflict && openPrHeads?.get(savedRec.pr) !== sha) ? savedAliasCutoff(savedRec, h.toAgent) : null;
       if (Number.isFinite(supCutoff)) {
         const sameAliasExplicit = (anchors.explicitByPr.get(savedRec.pr) ?? [])
           .filter(a => a.toAgent === h.toAgent && !isHandoffMismatchedWithRepo(a, savedRec.repo));
@@ -931,7 +950,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
         }
         return { candPr, candExplicit, candSavedExplicit, candLive, candIsCurrentHead, candSaved, liveInfo };
       };
-      if (!hasActive && !onlyVerdicts && !fallbackCoverage?.ledgerInvalid) {
+      if (validRepo && !hasActive && !onlyVerdicts && !fallbackCoverage?.ledgerInvalid) {
         const anchors = getGroupAnchors(job.id);
         const preOnly = anchors.groupAll.filter(h => !(Date.parse(h.createdAt) > cutoff));
         const ackAll = preOnly.length ? [...preOnly, ...job.allHandoffs] : job.allHandoffs;
@@ -951,7 +970,114 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
         if (preOnly.length > 0) prHandoffs = ackAll;
       }
       let allMultiPrSuperseded = null;
-      if (hasActive) {
+      if (!validRepo && isValidSavedSuperseded(rawSavedEntry)) {
+        // When config.repo is omitted, no live openPrHeads lookup exists; evaluate each handoff
+        // against its own repo bucket (explicit URL/shorthand, receipt prRepo, or unambiguous single bucket)
+        // so one repo's mismatch never disables suppression for another repo's stale handoff or clears it.
+        const anchors = getGroupAnchors(job.id);
+        const preOnly = anchors.groupAll.filter(h => !(Date.parse(h.createdAt) > cutoff));
+        const groupAll = preOnly.length ? [...preOnly, ...job.allHandoffs] : job.allHandoffs;
+        const canPersistAck = !onlyVerdicts && !fallbackCoverage?.ledgerInvalid;
+        const evalExplicitTsFor = (alias, targetPr, targetRepo) => {
+          let maxTs = 0;
+          for (const x of groupAll) {
+            if (x.toAgent !== alias || isHandoffMismatchedWithRepo(x, targetRepo)) continue;
+            const xi = scopedPrInfo(x, false);
+            if (xi.kind === 'pr' && xi.pr === targetPr) {
+              maxTs = Math.max(maxTs, Date.parse(x.createdAt) || 0);
+            }
+          }
+          return maxTs;
+        };
+        const clearedByKey = new Set();
+        const scheduleClearOnce = (savedRec, alias) => {
+          if (!canPersistAck || !savedRec) return;
+          const ck = `${savedRec.repo ?? ''}\0${savedRec.pr}\0${alias}`;
+          if (clearedByKey.has(ck)) return;
+          clearedByKey.add(ck);
+          addFallbackClear(jid, savedRec.pr, [alias], false, savedRec.repo ?? null);
+        };
+        if (hasActive) {
+          const activeSet = new Set(job.handoffs);
+          if (canPersistAck) {
+            for (const x of groupAll) {
+              if (activeSet.has(x)) continue;
+              const xi = scopedPrInfo(x, false);
+              if (xi.kind !== 'pr') continue;
+              const savedRec = savedEntryForHandoff(rawSavedEntry, x, xi.pr, null);
+              if (!savedRec) continue;
+              const cutoffAt = savedAliasCutoff(savedRec, x.toAgent);
+              if (Number.isFinite(cutoffAt) && evalExplicitTsFor(x.toAgent, savedRec.pr, savedRec.repo) >= cutoffAt) {
+                scheduleClearOnce(savedRec, x.toAgent);
+              }
+            }
+          }
+          const remaining = [];
+          let lastSupInfo = null;
+          for (const h of job.handoffs) {
+            const hRepo = effectiveRepoFor(h);
+            const hSavedMap = savedPrMap(rawSavedEntry, { repo: hRepo });
+            const hasExplicitForH = hSavedMap.size > 0 || hasExplicitPrMarker(groupAll);
+            const hi = scopedPrInfo(h, hasExplicitForH);
+            let savedRec = null;
+            if (hi.kind === 'pr') {
+              savedRec = savedEntryForHandoff(rawSavedEntry, h, hi.pr, null);
+            } else if (hi.kind === 'text-pr') {
+              savedRec = savedEntryForHandoff(rawSavedEntry, h, null, new Set([hi.pr]));
+            } else if (hi.kind === 'none') {
+              const groupPrs = new Set();
+              const groupRepos = new Set();
+              let groupConflict = false;
+              for (const x of groupAll) {
+                const xi = scopedPrInfo(x, hasExplicitForH);
+                if (xi.kind === 'conflict') groupConflict = true;
+                else if (xi.kind === 'pr' || xi.kind === 'text-pr') groupPrs.add(xi.pr);
+                const xr = handoffExplicitRepo(x);
+                if (xr) groupRepos.add(xr);
+              }
+              const cand = savedEntryForHandoff(rawSavedEntry, h, null, groupPrs.size ? groupPrs : null);
+              const allKnownForH = new Set([...groupPrs, ...hSavedMap.keys(), ...savedRevertedPrs(rawSavedEntry, { repo: hRepo })]);
+              const repoConflictInGroup = Boolean(cand?.repo && [...groupRepos].some(r => r !== cand.repo.toLowerCase()));
+              if (cand && !groupConflict && allKnownForH.size <= 1 && !repoConflictInGroup) savedRec = cand;
+            }
+            if (!savedRec) {
+              remaining.push(h);
+              continue;
+            }
+            const cutoffAt = savedAliasCutoff(savedRec, h.toAgent);
+            if (!Number.isFinite(cutoffAt)) {
+              remaining.push(h);
+              continue;
+            }
+            const explicitTs = evalExplicitTsFor(h.toAgent, savedRec.pr, savedRec.repo);
+            if (explicitTs < cutoffAt) {
+              lastSupInfo = savedRec;
+            } else {
+              scheduleClearOnce(savedRec, h.toAgent);
+              remaining.push(h);
+            }
+          }
+          if (remaining.length === 0) {
+            allMultiPrSuperseded = lastSupInfo;
+          } else {
+            job.handoffs = remaining;
+            job.created = Date.parse(job.handoffs[0].createdAt);
+            job.multiPrEvaluated = true;
+          }
+        } else if (canPersistAck) {
+          for (const x of groupAll) {
+            const xi = scopedPrInfo(x, false);
+            if (xi.kind !== 'pr') continue;
+            const savedRec = savedEntryForHandoff(rawSavedEntry, x, xi.pr, null);
+            if (!savedRec) continue;
+            const cutoffAt = savedAliasCutoff(savedRec, x.toAgent);
+            if (Number.isFinite(cutoffAt) && evalExplicitTsFor(x.toAgent, savedRec.pr, savedRec.repo) >= cutoffAt) {
+              scheduleClearOnce(savedRec, x.toAgent);
+            }
+          }
+          job.multiPrEvaluated = true;
+        }
+      } else if (hasActive) {
         // Determine active PR scope from unacknowledged handoffs first so an unrelated earlier
         // acknowledged PR sharing the same SHA never invalidates the active PR's scope.
         const anchors = getGroupAnchors(job.id);
@@ -1516,7 +1642,7 @@ const LEGACY_REPO_KEY = '__legacy__';
 function normRepoKey(repo) {
   return (typeof repo === 'string' && /^[\w.-]+\/[\w.-]+$/.test(repo)) ? repo.toLowerCase() : LEGACY_REPO_KEY;
 }
-function isValidSingleRepoSuperseded(entry) {
+function isValidSingleRepoSuperseded(entry, strictRepo = false) {
   if (!isValidSingleSuperseded(entry)) return false;
   if (validRevertedPrs(entry) === false) return false;
   if (entry.byPr !== undefined) {
@@ -1525,19 +1651,19 @@ function isValidSingleRepoSuperseded(entry) {
     if (!entries.length) return false;
     for (const [k, v] of entries) {
       if (!isValidSingleSuperseded(v) || String(v.pr) !== k) return false;
-      if (entry.repo !== undefined && normRepoKey(v.repo) !== normRepoKey(entry.repo)) return false;
+      if (strictRepo && normRepoKey(v.repo) !== normRepoKey(entry.repo)) return false;
     }
   }
   return true;
 }
 function isValidSavedSuperseded(entry) {
-  if (!isValidSingleRepoSuperseded(entry)) return false;
+  if (!isValidSingleRepoSuperseded(entry, false)) return false;
   if (entry.byRepo !== undefined) {
     if (!isPlainObject(entry.byRepo)) return false;
     const entries = Object.entries(entry.byRepo);
     if (!entries.length) return false;
     for (const [rk, bucket] of entries) {
-      if (!rk || !isValidSingleRepoSuperseded(bucket)) return false;
+      if (!rk || !isValidSingleRepoSuperseded(bucket, true)) return false;
       if (rk !== normRepoKey(bucket.repo)) return false;
     }
   }

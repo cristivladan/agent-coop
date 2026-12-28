@@ -13236,3 +13236,189 @@ test('regression: with config.repo omitted, saved repo-A supersession does not s
     }
   }
 });
+
+test('regression: upgrading mixed-repo top-level byPr from parent commit preserves both repos and suppresses stale reviews', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-mix-bypr', via: 'antigravity', conversation: 'conv-mix-bypr', agents: ['antigravity'], directOnly: true }, reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-mix-bypr', via: 'codex', thread: 'thread-mix-bypr', agents: ['codex'], directOnly: true }, reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    for (const damaged of [false, true]) {
+      const { dir, put } = fixture(t);
+      const now = Date.now();
+      const shaA = '1'.repeat(40);
+      const shaB = '2'.repeat(40);
+      const shaC = '3'.repeat(40);
+      const jobA = createHash('sha256').update(JSON.stringify([a.fromAgent, a.reviewer, shaA]).toLowerCase()).digest('hex');
+      const poolCfg = { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 };
+      const rec18A = { pr: 18, repo: 'owner/repo-a', currentSha: shaB, at: now - 30_000, supersededByAt: now - 1_000, aliases: { [a.reviewer]: now - 1_000 } };
+      const rec19B = { pr: 19, repo: 'owner/repo-b', currentSha: shaC, at: now - 25_000, supersededByAt: now - 1_000, aliases: { [a.reviewer]: now - 1_000 } };
+      mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+      put('reviews.jsonl', damaged ? '{broken\n' : '');
+      // Exact parent-commit mixed-repo top-level byPr shape!
+      put('wake/reviews/' + a.route.name + '.json', {
+        day: new Date(now).toISOString().slice(0, 10),
+        sent: 1,
+        items: {},
+        superseded: {
+          [jobA]: { ...rec19B, byPr: { '18': rec18A, '19': rec19B } },
+        },
+      });
+      put('wake.json', JSON.stringify({ repo: 'owner/repo-a', targets: [{ ...a.route, reviewPool: poolCfg }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      put('handoffs/pr18-stale-upg.json', { id: 'pr18-stale-upg', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaA, createdAt: new Date(now - 10_000).toISOString(), goal: 'Review PR #18' });
+
+      const [dryRow] = (await wake.pass(dir, { 'dry-run': true }, { listPrs: async () => { throw new Error('offline'); } })).report;
+      assert.deepEqual(dryRow.mail, [], `${a.label}/damaged=${damaged}: upgraded mixed-repo top-level byPr must remain valid and suppress stale PR #18 in owner/repo-a`);
+    }
+  }
+});
+
+test('regression: with config.repo omitted and multiple byRepo buckets, explicit GitHub URL uniquely selects its repo bucket and suppresses stale PR #18', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-url-byrepo', via: 'antigravity', conversation: 'conv-url-byrepo', agents: ['antigravity'], directOnly: true }, reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-url-byrepo', via: 'codex', thread: 'thread-url-byrepo', agents: ['codex'], directOnly: true }, reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    for (const damaged of [false, true]) {
+      const { dir, put } = fixture(t);
+      const now = Date.now();
+      const shaA = '4'.repeat(40);
+      const shaB = '5'.repeat(40);
+      const shaC = '6'.repeat(40);
+      const jobA = createHash('sha256').update(JSON.stringify([a.fromAgent, a.reviewer, shaA]).toLowerCase()).digest('hex');
+      const poolCfg = { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 };
+      const rec18A = { pr: 18, repo: 'owner/repo-a', currentSha: shaB, at: now - 30_000, supersededByAt: now - 1_000, aliases: { [a.reviewer]: now - 1_000 } };
+      const rec18B = { pr: 18, repo: 'owner/repo-b', currentSha: shaC, at: now - 25_000, supersededByAt: now - 1_000, aliases: { [a.reviewer]: now - 1_000 } };
+      // config.repo is OMITTED!
+      put('wake.json', JSON.stringify({ targets: [{ ...a.route, reviewPool: poolCfg }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+      put('reviews.jsonl', damaged ? '{broken\n' : '');
+      put('wake/reviews/' + a.route.name + '.json', {
+        day: new Date(now).toISOString().slice(0, 10),
+        sent: 1,
+        items: {},
+        superseded: {
+          [jobA]: { ...rec18B, byRepo: { 'owner/repo-a': rec18A, 'owner/repo-b': rec18B } },
+        },
+      });
+      put('handoffs/pr18-url-a.json', {
+        id: 'pr18-url-a', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review',
+        commitSha: shaA, createdAt: new Date(now - 10_000).toISOString(), goal: 'Review https://github.com/owner/repo-a/pull/18',
+      });
+
+      const [dryRow] = (await wake.pass(dir, { 'dry-run': true }, {})).report;
+      assert.deepEqual(dryRow.mail, [], `${a.label}/damaged=${damaged}: explicit GitHub URL must select byRepo['owner/repo-a'] and suppress stale PR #18 when config.repo is omitted`);
+    }
+  }
+});
+
+test('regression: with config.repo omitted, repository-qualified shorthand owner/repo-a#19 retains PR #19 scope and is not suppressed by saved PR #18', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-short-pr', via: 'antigravity', conversation: 'conv-short-pr', agents: ['antigravity'], directOnly: true }, reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-short-pr', via: 'codex', thread: 'thread-short-pr', agents: ['codex'], directOnly: true }, reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    for (const damaged of [false, true]) {
+      const { dir, put } = fixture(t);
+      const now = Date.now();
+      const shaA = '7'.repeat(40);
+      const shaB = '8'.repeat(40);
+      const jobA = createHash('sha256').update(JSON.stringify([a.fromAgent, a.reviewer, shaA]).toLowerCase()).digest('hex');
+      const poolCfg = { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 };
+      put('wake.json', JSON.stringify({ targets: [{ ...a.route, reviewPool: poolCfg }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+      put('reviews.jsonl', damaged ? '{broken\n' : '');
+      put('wake/reviews/' + a.route.name + '.json', {
+        day: new Date(now).toISOString().slice(0, 10),
+        sent: 1,
+        items: {},
+        superseded: {
+          [jobA]: { pr: 18, repo: 'owner/repo-a', currentSha: shaB, at: now - 30_000, supersededByAt: now - 1_000, aliases: { [a.reviewer]: now - 1_000 } },
+        },
+      });
+      put('handoffs/fu-short-19.json', {
+        id: 'fu-short-19', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review',
+        commitSha: shaA, createdAt: new Date(now - 5_000).toISOString(), goal: 'Please review owner/repo-a#19',
+      });
+
+      const [dryRow] = (await wake.pass(dir, { 'dry-run': true }, {})).report;
+      assert.deepEqual(dryRow.mail, ['fu-short-19'], `${a.label}/damaged=${damaged}: owner/repo-a#19 shorthand must retain PR #19 scope and NOT be suppressed by saved PR #18 when config.repo is omitted`);
+    }
+  }
+});
+
+test('regression: with config.repo omitted, older superseded repo-A PR #18 stays suppressed and cannot displace valid repo-B PR #18 in same-number group', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-same-num', via: 'antigravity', conversation: 'conv-same-num', agents: ['antigravity'], directOnly: true }, reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-same-num', via: 'codex', thread: 'thread-same-num', agents: ['codex'], directOnly: true }, reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    for (const damaged of [false, true]) {
+      const { dir, put } = fixture(t);
+      const now = Date.now();
+      const shaA = '9'.repeat(40);
+      const shaB = 'a'.repeat(40);
+      const jobA = createHash('sha256').update(JSON.stringify([a.fromAgent, a.reviewer, shaA]).toLowerCase()).digest('hex');
+      const poolCfg = { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 };
+      put('wake.json', JSON.stringify({ targets: [{ ...a.route, reviewPool: poolCfg }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+      put('reviews.jsonl', damaged ? '{broken\n' : '');
+      put('wake/reviews/' + a.route.name + '.json', {
+        day: new Date(now).toISOString().slice(0, 10),
+        sent: 1,
+        items: {},
+        superseded: {
+          [jobA]: { pr: 18, repo: 'owner/repo-a', currentSha: shaB, at: now - 30_000, supersededByAt: now - 1_000, aliases: { [a.reviewer]: now - 1_000 } },
+        },
+      });
+      // Older superseded repo-A PR #18 + valid newer repo-B PR #18 on the SAME SHA!
+      put('handoffs/pr18-old-a-disp.json', {
+        id: 'pr18-old-a-disp', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review',
+        commitSha: shaA, createdAt: new Date(now - 20_000).toISOString(), goal: 'Review https://github.com/owner/repo-a/pull/18',
+      });
+      put('handoffs/pr18-valid-b-disp.json', {
+        id: 'pr18-valid-b-disp', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review',
+        commitSha: shaA, createdAt: new Date(now - 10_000).toISOString(), goal: 'Review https://github.com/owner/repo-b/pull/18',
+      });
+
+      const [dryRow] = (await wake.pass(dir, { 'dry-run': true }, {})).report;
+      assert.deepEqual(dryRow.mail, ['pr18-valid-b-disp'], `${a.label}/damaged=${damaged}: older superseded repo-A PR #18 must stay suppressed and never displace valid repo-B PR #18`);
+    }
+  }
+});
