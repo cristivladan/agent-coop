@@ -456,7 +456,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     const through = confirmedThrough.get(job.id) ?? 0;
     job.handoffs = job.handoffs.filter(h => Date.parse(h.createdAt) >= through);
     const hasActive = job.handoffs.length > 0;
-    const prHandoffs = job.allHandoffs;
+    const prHandoffs = hasActive ? job.handoffs : job.allHandoffs;
     const jid = hasPool ? createHash('sha256').update(job.id).digest('hex') : null;
     if (hasActive) {
       job.created = Date.parse(job.handoffs[0].createdAt);
@@ -591,17 +591,17 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
           if (!uncovered.length) continue;
           const chosen = pick(uncovered);
           if (chosen) {
-            if (waitingFor) awaitingReceipt.add(chosen);
+            if (waitingFor && trackedItems) awaitingReceipt.add(chosen);
             handoffs.push(chosen);
-            if (!waitingFor) fallbackLimitIds.set(chosen.id, jid);
+            if (!waitingFor && trackedItems) fallbackLimitIds.set(chosen.id, jid);
           }
           continue;
         }
         const chosen = pick(job.handoffs);
         if (chosen) {
-          if (waitingFor) awaitingReceipt.add(chosen);
+          if (waitingFor && trackedItems) awaitingReceipt.add(chosen);
           handoffs.push(chosen);
-          if (!waitingFor) fallbackLimitIds.set(chosen.id, jid);
+          if (!waitingFor && trackedItems) fallbackLimitIds.set(chosen.id, jid);
         }
         continue;
       }
@@ -846,10 +846,10 @@ function limitAcceptedInfo(entry, sessionId) {
   return null;
 }
 
-/** Read session-scoped fallback coverage so damaged reviews.jsonl never resends already-covered siblings. */
+/** Read pool/session fallback coverage so damaged reviews.jsonl preserves self-review guards, supersession, held jobs, and receipt coverage. */
 export function readSessionFallbackCoverage(dir, target, receiptTarget, confirmedLimitMeta = null, items = {}, now = Date.now(), recoveredAckIds = null) {
+  if (!target?.reviewPool) return null;
   const sessionId = receiptSessionId(receiptTarget);
-  if (!sessionId || !target?.reviewPool) return null;
   let state;
   try {
     state = loadJobs(join(dir, 'wake', 'reviews', target.name + '.json'));
@@ -861,31 +861,35 @@ export function readSessionFallbackCoverage(dir, target, receiptTarget, confirme
     if (!Number.isFinite(at)) return;
     if (!sessionAccepted.has(id) || at > sessionAccepted.get(id)) sessionAccepted.set(id, at);
   };
-  for (const [id, val] of Object.entries(state.limitFallbackAccepted ?? {})) {
-    const info = limitAcceptedInfo(val, sessionId);
-    if (info?.sessionScoped) recordMax(id, info.at);
-  }
-  for (const [id, val] of Object.entries(confirmedLimitMeta ?? {})) {
-    const info = limitAcceptedInfo(val, sessionId);
-    if (info?.sessionScoped) recordMax(id, info.at);
+  if (sessionId) {
+    for (const [id, val] of Object.entries(state.limitFallbackAccepted ?? {})) {
+      const info = limitAcceptedInfo(val, sessionId);
+      if (info?.sessionScoped) recordMax(id, info.at);
+    }
+    for (const [id, val] of Object.entries(confirmedLimitMeta ?? {})) {
+      const info = limitAcceptedInfo(val, sessionId);
+      if (info?.sessionScoped) recordMax(id, info.at);
+    }
   }
   const heldJobs = new Set();
   for (const [id, entry] of Object.entries(state.items ?? {})) {
     if (['running', 'unknown', 'reviewed'].includes(entry?.state)) heldJobs.add(id);
   }
   const unresolvedFallbacks = new Set();
-  for (const [ack, item] of Object.entries(items ?? {})) {
-    if (isUndeliveredReceipt(item)) continue;
-    const recovered = Boolean(recoveredAckIds?.has(ack));
-    if (typeof item.limitFallbackId === 'string' && item.limitFallbackId
-        && (item.session === sessionId || (!item.session && receiptMatchesSession(ack, item, receiptTarget)))) {
-      if (item.state === 'confirmed' || recovered) {
-        const at = Number.isFinite(item.at) && item.at > 0
-          ? item.at
-          : (Number.isFinite(item.confirmedAt) && item.confirmedAt > 0 ? item.confirmedAt : (recovered ? null : now));
-        recordMax(item.limitFallbackId, at);
-      } else if (item.state !== 'reviewed') {
-        unresolvedFallbacks.add(item.limitFallbackId);
+  if (sessionId) {
+    for (const [ack, item] of Object.entries(items ?? {})) {
+      if (isUndeliveredReceipt(item)) continue;
+      const recovered = Boolean(recoveredAckIds?.has(ack));
+      if (typeof item.limitFallbackId === 'string' && item.limitFallbackId
+          && (item.session === sessionId || (!item.session && receiptMatchesSession(ack, item, receiptTarget)))) {
+        if (item.state === 'confirmed' || recovered) {
+          const at = Number.isFinite(item.at) && item.at > 0
+            ? item.at
+            : (Number.isFinite(item.confirmedAt) && item.confirmedAt > 0 ? item.confirmedAt : (recovered ? null : now));
+          recordMax(item.limitFallbackId, at);
+        } else if (item.state !== 'reviewed') {
+          unresolvedFallbacks.add(item.limitFallbackId);
+        }
       }
     }
   }

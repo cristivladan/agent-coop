@@ -8154,3 +8154,127 @@ test('regression: acknowledged review still participates in supersession persist
     assert.equal(ledgerAfterRevert.superseded?.[jobA], undefined, `${a.label}: authoritative revert back to A must clear saved supersession even when A only has acknowledged handoffs`);
   }
 });
+
+test('regression: acknowledged handoff on one alias does not let newer HEAD request on that alias supersede active handoff on another alias', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-alias-iso', via: 'antigravity', conversation: 'conv-alias-iso', agents: ['antigravity', 'desk'], directOnly: true }, ns: ['antigravity', 'conv-alias-iso'], reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-alias-iso', via: 'codex', thread: 'thread-alias-iso', agents: ['codex', 'desk'], directOnly: true }, ns: 'thread-alias-iso', reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    for (const damaged of [false, true]) {
+      const { dir, put } = fixture(t);
+      const now = Date.now();
+      const shaA = 'a'.repeat(40);
+      const shaB = 'b'.repeat(40);
+      const route = {
+        ...a.route,
+        reviewPool: { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 },
+      };
+      put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+      writeFileSync(join(dir, 'wake/reviews/' + a.route.name + '.json'), JSON.stringify({ day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} }));
+      const createdPrimary = new Date(now - 20_000).toISOString();
+      put('handoffs/pr18-primary.json', { id: 'pr18-primary', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaA, prNumber: 18, createdAt: createdPrimary, goal: 'PR 18 on primary alias' });
+
+      // Pass 1: deliver pr18-primary and ACK it.
+      await wake.pass(dir, {}, {
+        send: async () => ({ queued: true }),
+        listPrs: async () => [{ number: 18, state: 'OPEN', headRefOid: shaA }],
+      });
+      const afterP1 = Date.now();
+      await new Promise(r => setTimeout(r, 20));
+      const ackPrimary = 'wake-ack-' + createHash('sha256')
+        .update(JSON.stringify([a.ns, 'handoff', 'pr18-primary', createdPrimary, a.fromAgent, a.reviewer]))
+        .digest('hex').slice(0, 16);
+      put(`handoffs/${ackPrimary}.json`, { id: ackPrimary, fromAgent: a.reviewer, toAgent: a.fromAgent, mode: 'ack', createdAt: new Date(Date.now()).toISOString(), goal: 'Received pr18-primary' });
+
+      // Active request on 'desk' alias for shaA (strictly after dispatch), plus newer HEAD shaB request on primary alias only!
+      if (damaged) put('reviews.jsonl', '{broken\n');
+      put('handoffs/pr18-desk.json', { id: 'pr18-desk', fromAgent: a.fromAgent, toAgent: 'desk', mode: 'review', commitSha: shaA, prNumber: 18, createdAt: new Date(afterP1 + 5).toISOString(), goal: 'PR 18 on desk alias' });
+      put('handoffs/pr18-head-primary.json', { id: 'pr18-head-primary', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaB, prNumber: 18, createdAt: new Date(afterP1 + 15).toISOString(), goal: 'PR 18 HEAD B on primary alias' });
+      await new Promise(r => setTimeout(r, 10));
+
+      const [dryRow] = (await wake.pass(dir, { 'dry-run': true }, {
+        listPrs: async () => [{ number: 18, state: 'OPEN', headRefOid: shaB }],
+      })).report;
+      assert.equal(dryRow.mail.includes('pr18-desk'), true, `${a.label}/damaged=${damaged}: acknowledged primary alias must NOT let primary HEAD request supersede active desk alias request`);
+      if (!damaged) {
+        assert.notEqual((dryRow.reviews ?? []).find(r => r.sha === shaA)?.state, 'superseded');
+      }
+    }
+  }
+});
+
+test('regression: damaged reviews.jsonl enforces same-provider self-review guard for non-receipt Claude pool in dry-run, live pass, and manual wait', async (t) => {
+  const { dir, put, cli } = fixture(t);
+  const now = Date.now();
+  const sha = 'c'.repeat(40);
+  const route = {
+    name: 'claude-pool-dmg',
+    via: 'claude',
+    url: 'http://127.0.0.1:9999/event',
+    agents: ['claude'],
+    reviewPool: { reviewer: 'claude', maxParallel: 1, base: 'origin/main', maxPerDay: 5 },
+  };
+  put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+  put('reviews.jsonl', '{broken\n');
+  put('handoffs/pr18-self-claude.json', { id: 'pr18-self-claude', fromAgent: 'claude-audit', toAgent: 'claude', mode: 'review', commitSha: sha, prNumber: 18, createdAt: new Date(now - 5000).toISOString(), goal: 'Same-provider Claude self review' });
+
+  const [dryRow] = (await wake.pass(dir, { 'dry-run': true }, { listPrs: async () => [] })).report;
+  assert.deepEqual(dryRow.mail, [], 'damaged reviews.jsonl dry-run must reject claude-audit -> claude self-review');
+  assert.match(dryRow.reviewAttention ?? '', /independent reviewer/i);
+
+  let sends = 0;
+  const [liveRow] = (await wake.pass(dir, {}, {
+    send: async () => { sends++; return { ok: true }; },
+    listPrs: async () => [],
+  })).report;
+  assert.equal(sends, 0, 'damaged reviews.jsonl live pass must reject claude-audit -> claude self-review');
+  assert.deepEqual(liveRow.mail, []);
+
+  const waitOut = cli(script, 'wait', '--agent', 'claude', '--max-min', '0.001');
+  assert.doesNotMatch(waitOut, /pr18-self-claude/, 'manual wait on damaged reviews.jsonl must reject claude-audit -> claude self-review');
+});
+
+test('regression: manual wait with both damaged reviews.jsonl and unreadable receipt memory still enforces same-provider self-review guard', async (t) => {
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-double-corrupt', via: 'antigravity', conversation: 'conv-dbl', agents: ['antigravity'], directOnly: true }, reviewer: 'antigravity', sameProviderFrom: 'antigravity-audit', otherFrom: 'codex' },
+    { label: 'codex', route: { name: 'cx-double-corrupt', via: 'codex', thread: 'thread-dbl', agents: ['codex'], directOnly: true }, reviewer: 'codex', sameProviderFrom: 'codex-audit', otherFrom: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    const { dir, put, cli } = fixture(t);
+    const now = Date.now();
+    const sha = 'd'.repeat(40);
+    const route = {
+      ...a.route,
+      reviewPool: { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 5 },
+    };
+    put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+    mkdirSync(join(dir, 'wake'), { recursive: true });
+    put('reviews.jsonl', '{broken\n');
+    put('wake/' + a.route.name + '.json', '{broken\n');
+    put('handoffs/pr18-self.json', { id: 'pr18-self', fromAgent: a.sameProviderFrom, toAgent: a.reviewer, mode: 'review', commitSha: sha, prNumber: 18, createdAt: new Date(now - 5000).toISOString(), goal: 'Same-provider self review' });
+    put('handoffs/ordinary.json', { id: 'ordinary', fromAgent: a.otherFrom, toAgent: a.reviewer, mode: 'handoff', createdAt: new Date(now - 4000).toISOString(), goal: 'Ordinary work' });
+
+    const waitOut = cli(script, 'wait', '--agent', a.reviewer, '--max-min', '0.001');
+    assert.match(waitOut, /ordinary/, `${a.label}: ordinary non-review handoff must still reach manual wait`);
+    assert.doesNotMatch(waitOut, /pr18-self/, `${a.label}: manual wait with unreadable reviews.jsonl AND receipt memory must still block same-provider self-review`);
+  }
+});

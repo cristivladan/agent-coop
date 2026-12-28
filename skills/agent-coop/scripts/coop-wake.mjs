@@ -583,6 +583,8 @@ function splitForDelivery(dir, board, target, now, options, openPrHeads, repo, f
       openPrHeads,
       persistedSuperseded,
       repo,
+      fallbackCoverage,
+      waitingFor,
     });
   }
   const items = readWakeMemory(join(dir, 'wake', target.name + '.json'), {}).items ?? {};
@@ -1389,7 +1391,7 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
       }
       const { confirmedLimitIds, confirmedLimitAt, confirmedLimitMeta, recoveredAckIds } = buildConfirmedLimitInfo(memory, recoveredAckLimits, now);
       const routing = snapshot.reviewError ? { ...target, reviewPool: undefined } : target;
-      const fallbackCoverage = snapshot.reviewError && target.reviewPool && receiptTarget
+      const fallbackCoverage = snapshot.reviewError && target.reviewPool
         ? readSessionFallbackCoverage(dir, target, receiptTarget, confirmedLimitMeta, memory?.items ?? {}, now, recoveredAckIds)
         : null;
       const board = splitForDelivery(dir, snapshot, routing, now, options, openPrHeads, config.repo, fallbackCoverage);
@@ -1717,13 +1719,17 @@ async function main(argv) {
         for (const target of targets) {
           if (board.reviewError) {
             const waitReceiptTarget = receiptIdentityTarget(target);
-            if (!waitReceiptTarget) continue;
+            if (!waitReceiptTarget && !target.reviewPool) continue;
             try {
-              const waitMemory = readWakeMemory(join(dir, 'wake', target.name + '.json'), null);
-              const recovered = recoverAckedLimitFallbacks(dir, waitMemory, waitReceiptTarget, board, now);
-              const { confirmedLimitMeta, recoveredAckIds } = buildConfirmedLimitInfo(waitMemory, recovered, now);
+              let confirmedLimitMeta = null, recoveredAckIds = null, waitItems = {};
+              if (waitReceiptTarget) {
+                const waitMemory = readWakeMemory(join(dir, 'wake', target.name + '.json'), null);
+                waitItems = waitMemory?.items ?? {};
+                const recovered = recoverAckedLimitFallbacks(dir, waitMemory, waitReceiptTarget, board, now);
+                ({ confirmedLimitMeta, recoveredAckIds } = buildConfirmedLimitInfo(waitMemory, recovered, now));
+              }
               const fallbackCoverage = target.reviewPool
-                ? readSessionFallbackCoverage(dir, target, waitReceiptTarget, confirmedLimitMeta, waitMemory?.items ?? {}, now, recoveredAckIds)
+                ? readSessionFallbackCoverage(dir, target, waitReceiptTarget, confirmedLimitMeta, waitItems, now, recoveredAckIds)
                 : null;
               if (fallbackCoverage?.ledgerInvalid) {
                 warnings.push('Review state unavailable for ' + target.name + ' (inspect wake/reviews)');
@@ -1731,6 +1737,12 @@ async function main(argv) {
               board = splitForDelivery(dir, board, { ...target, reviewPool: undefined }, now, options, openPrHeads, config.repo, fallbackCoverage, agents);
             } catch {
               warnings.push('Delivery state unavailable for ' + target.name);
+              board = splitReviews(board, target, now, options, {
+                onlyVerdicts: true,
+                openPrHeads,
+                persistedSuperseded: target.reviewPool ? savedSuperseded(dir, target) : undefined,
+                repo: config.repo,
+              });
             }
             continue;
           }
