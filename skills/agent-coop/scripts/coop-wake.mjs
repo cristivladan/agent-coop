@@ -860,6 +860,7 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
         delete item.reason;
         delete item.limitFallbackId;
         delete item.pr;
+        delete item.prRepo;
         dirty = true;
       } else if (['queued', 'resumed', 'sending'].includes(item.state) && now - item.at >= options.retryMin * 60000) {
         // A pool may already own the underlying handoff. Age every receipt
@@ -1150,12 +1151,15 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
         for (const m of batch) {
           const fallbackId = m.kind === 'handoff' ? limitFallbackByHandoff.get(m.id) : undefined;
           const handoff = m.kind === 'handoff' ? handoffByAck.get(m.ack) : null;
-          const rawPr = handoff ? reviewHandoffPr(handoff, config?.repo) : undefined;
-          const pr = config?.repo ? rawPr : (rawPr === null ? null : undefined);
+          const validRepo = typeof config?.repo === 'string' && /^[\w.-]+\/[\w.-]+$/.test(config.repo) ? config.repo.toLowerCase() : null;
+          const rawPr = handoff ? reviewHandoffPr(handoff, validRepo) : undefined;
+          const pr = rawPr === undefined ? undefined : (validRepo ? rawPr : null);
+          const prRepo = (validRepo && typeof pr === 'number') ? validRepo : undefined;
           sendingEntries[m.ack] = { id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt),
             at: batchNow, tries: (items[m.ack]?.tries ?? 0) + 1, state: 'sending', session: sessionId,
             ...(fallbackId ? { limitFallbackId: fallbackId } : {}),
-            ...(pr !== undefined ? { pr } : {}) };
+            ...(pr !== undefined ? { pr } : {}),
+            ...(prRepo ? { prRepo } : {}) };
         }
         const nextSent = memory.sent + 1;
         // Append O(batch) sending intent (including PR throttle when untested PRs ride with this batch) before mutating

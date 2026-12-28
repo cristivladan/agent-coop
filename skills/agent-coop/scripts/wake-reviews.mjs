@@ -348,7 +348,10 @@ export function reviewHandoffPr(h, repo) {
 
 function receiptPr(item, repo) {
   if (item?.pr === null) return null;
-  if (validPrNumber(item?.pr)) return item.pr;
+  if (validPrNumber(item?.pr)) {
+    if (typeof item.prRepo !== 'string' || typeof repo !== 'string' || !repo) return null;
+    return item.prRepo.toLowerCase() === repo.toLowerCase() ? item.pr : null;
+  }
   if (typeof item?.limitFallbackId === 'string' && item.limitFallbackId && typeof item.id === 'string' && item.id) {
     return reviewPr({ id: item.id, goal: '', verify: '' }, repo);
   }

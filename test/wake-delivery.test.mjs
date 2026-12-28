@@ -12545,3 +12545,153 @@ test('regression: removing a recipient alias while keeping the same session stil
     }
   }
 });
+
+test('regression: receipt dispatched with unset repo persists pr:null so deleted foreign-URL pr18 handoff cannot falsely resolve after repo is configured', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-unset-repo', via: 'antigravity', conversation: 'conv-unset-repo', agents: ['antigravity'], directOnly: true }, session: 'antigravity:conv-unset-repo', reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-unset-repo', via: 'codex', thread: 'thread-unset-repo', agents: ['codex'], directOnly: true }, session: 'codex:thread-unset-repo', reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    for (const damaged of [false, true]) {
+      const { dir, put } = fixture(t);
+      const now = Date.now();
+      const shaA = 'e'.repeat(40);
+      const jobA = createHash('sha256').update(JSON.stringify([a.fromAgent, a.reviewer, shaA]).toLowerCase()).digest('hex');
+      const route = {
+        ...a.route,
+        reviewPool: { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 },
+      };
+      // Pass 0: config.repo is UNSET when pr18-foreign-unset is dispatched!
+      put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+      put('wake/reviews/' + a.route.name + '.json', { day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} });
+      put('handoffs/pr18-foreign-unset.json', {
+        id: 'pr18-foreign-unset', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review',
+        commitSha: shaA, createdAt: new Date(now - 10_000).toISOString(), goal: 'Review https://github.com/other/repo/pull/18',
+      });
+      const [p0] = (await wake.pass(dir, {}, { send: async () => ({ queued: true }) })).report;
+      assert.deepEqual(p0.mail, ['pr18-foreign-unset']);
+
+      // Age receipt + review ledger, delete original handoff, then configure local repo and merge local PR #18.
+      const memPath = join(dir, 'wake', a.route.name + '.json');
+      const mem0 = JSON.parse(readFileSync(memPath, 'utf8'));
+      const ackKey = Object.keys(mem0.items)[0];
+      const aged = now - 25 * 3600_000;
+      mem0.items[ackKey].created = aged;
+      mem0.items[ackKey].at = aged + 1000;
+      mem0.items[ackKey].state = 'unconfirmed';
+      put('wake/' + a.route.name + '.json', mem0);
+      const revPath = join(dir, 'wake/reviews', a.route.name + '.json');
+      const revLedger = JSON.parse(readFileSync(revPath, 'utf8'));
+      if (revLedger.limitFallbackAccepted?.[jobA]?.sessions?.[a.session]) {
+        revLedger.limitFallbackAccepted[jobA].sessions[a.session] = aged + 1000;
+      }
+      put('wake/reviews/' + a.route.name + '.json', revLedger);
+      rmSync(join(dir, 'handoffs/pr18-foreign-unset.json'));
+
+      put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      put('handoffs/pr18-seed-local.json', { id: 'pr18-seed-local', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: 'f'.repeat(40), createdAt: new Date(now - 30_000).toISOString(), goal: 'Review PR #18' });
+      await wake.pass(dir, { 'review-only': true }, { listPrs: async () => [{ number: 18, state: 'MERGED', headRefOid: 'f'.repeat(40), mergedAt: new Date(now - 20_000).toISOString() }] });
+      rmSync(join(dir, 'handoffs/pr18-seed-local.json'));
+
+      put('reviews.jsonl', damaged ? '{broken\n' : '');
+      put('handoffs/pr17-after-unset.json', {
+        id: 'pr17-after-unset', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review',
+        commitSha: shaA, createdAt: new Date(now - 2_000).toISOString(), goal: 'Review PR #17',
+      });
+
+      let sends = 0;
+      await wake.pass(dir, {}, {
+        send: async () => { sends++; return { queued: true }; },
+        listPrs: async () => [{ number: 17, state: 'OPEN', headRefOid: shaA }],
+      });
+      assert.equal(sends, 0, `${a.label}/damaged=${damaged}: receipt dispatched without repo must persist pr:null and never resolve against later-configured local PR18 merge`);
+    }
+  }
+});
+
+test('regression: receipt persists originating prRepo so switching config.repo cannot resolve deleted receipt against same PR number in new repo', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-switch-repo', via: 'antigravity', conversation: 'conv-switch-repo', agents: ['antigravity'], directOnly: true }, session: 'antigravity:conv-switch-repo', reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-switch-repo', via: 'codex', thread: 'thread-switch-repo', agents: ['codex'], directOnly: true }, session: 'codex:thread-switch-repo', reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    for (const damaged of [false, true]) {
+      const { dir, put } = fixture(t);
+      const now = Date.now();
+      const shaA = '1'.repeat(40);
+      const shaOther = '2'.repeat(40);
+      const jobA = createHash('sha256').update(JSON.stringify([a.fromAgent, a.reviewer, shaA]).toLowerCase()).digest('hex');
+      const route = {
+        ...a.route,
+        reviewPool: { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 },
+      };
+      // Pass 0: dispatch PR #18 in owner/repo-a.
+      put('wake.json', JSON.stringify({ repo: 'owner/repo-a', targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+      put('wake/reviews/' + a.route.name + '.json', { day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} });
+      put('handoffs/pr18-repo-a.json', {
+        id: 'pr18-repo-a', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review',
+        commitSha: shaA, createdAt: new Date(now - 10_000).toISOString(), goal: 'Review PR #18',
+      });
+      const [p0] = (await wake.pass(dir, {}, {
+        send: async () => ({ queued: true }),
+        listPrs: async () => [{ number: 18, state: 'OPEN', headRefOid: shaA }],
+      })).report;
+      assert.deepEqual(p0.mail, ['pr18-repo-a']);
+
+      // Age receipt + review ledger, delete original handoff, switch config.repo to owner/repo-b, and merge PR #18 in repo-b (different head SHA!).
+      const memPath = join(dir, 'wake', a.route.name + '.json');
+      const mem0 = JSON.parse(readFileSync(memPath, 'utf8'));
+      const ackKey = Object.keys(mem0.items)[0];
+      const aged = now - 25 * 3600_000;
+      mem0.items[ackKey].created = aged;
+      mem0.items[ackKey].at = aged + 1000;
+      mem0.items[ackKey].state = 'unconfirmed';
+      put('wake/' + a.route.name + '.json', mem0);
+      const revPath = join(dir, 'wake/reviews', a.route.name + '.json');
+      const revLedger = JSON.parse(readFileSync(revPath, 'utf8'));
+      if (revLedger.limitFallbackAccepted?.[jobA]?.sessions?.[a.session]) {
+        revLedger.limitFallbackAccepted[jobA].sessions[a.session] = aged + 1000;
+      }
+      put('wake/reviews/' + a.route.name + '.json', revLedger);
+      rmSync(join(dir, 'handoffs/pr18-repo-a.json'));
+
+      put('wake.json', JSON.stringify({ repo: 'owner/repo-b', targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      put('handoffs/pr18-seed-b.json', { id: 'pr18-seed-b', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaOther, createdAt: new Date(now - 30_000).toISOString(), goal: 'Review PR #18' });
+      await wake.pass(dir, { 'review-only': true }, { listPrs: async () => [{ number: 18, state: 'MERGED', headRefOid: shaOther, mergedAt: new Date(now - 20_000).toISOString() }] });
+      rmSync(join(dir, 'handoffs/pr18-seed-b.json'));
+
+      put('reviews.jsonl', damaged ? '{broken\n' : '');
+      put('handoffs/pr17-after-switch.json', {
+        id: 'pr17-after-switch', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review',
+        commitSha: shaA, createdAt: new Date(now - 2_000).toISOString(), goal: 'Review PR #17',
+      });
+
+      let sends = 0;
+      await wake.pass(dir, {}, {
+        send: async () => { sends++; return { queued: true }; },
+        listPrs: async () => [{ number: 17, state: 'OPEN', headRefOid: shaA }],
+      });
+      assert.equal(sends, 0, `${a.label}/damaged=${damaged}: deleted receipt from owner/repo-a must NOT resolve against PR #18 merge in owner/repo-b`);
+    }
+  }
+});

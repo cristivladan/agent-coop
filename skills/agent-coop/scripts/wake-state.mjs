@@ -86,6 +86,7 @@ function validateReceiptItem(ack, item, errName, { requireAt = false } = {}) {
       || (item.reason !== undefined && typeof item.reason !== 'string')
       || (item.resume !== undefined && typeof item.resume !== 'string' && typeof item.resume !== 'boolean')
       || (item.pr !== undefined && item.pr !== null && (!Number.isSafeInteger(item.pr) || item.pr <= 0 || item.pr > 2147483647))
+      || (item.prRepo !== undefined && (typeof item.prRepo !== 'string' || !/^[\w.-]+\/[\w.-]+$/.test(item.prRepo) || !Number.isSafeInteger(item.pr) || item.pr <= 0 || item.pr > 2147483647))
       || (item.limitFallbackId !== undefined && (typeof item.limitFallbackId !== 'string' || !/^[0-9a-f]{64}$/.test(item.limitFallbackId) || !isValidReceiptSession(item.session)))) {
     throw new Error(errName);
   }
