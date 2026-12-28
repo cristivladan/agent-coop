@@ -411,14 +411,23 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
   };
   const awaitingReceipt = board.awaitingReceipt ? new Set(board.awaitingReceipt) : new Set();
   const selfReviews = new Set();
+  const preCutoverReview = new Map();
+  const recoveredAcks = recoveredAckIds ?? fallbackCoverage?.recoveredAckIds ?? null;
+  const isTrackedDispatched = h => {
+    const ack = ackFor?.(h);
+    return Boolean(ack && trackedItems && Object.hasOwn(trackedItems, ack)
+      && !isUndeliveredReceipt(trackedItems[ack])
+      && !recoveredAcks?.has(ack));
+  };
   const timestamp = h => Date.parse(h.createdAt) || 0;
   const handoffs = [...board.handoffs].sort((a, b) => timestamp(a) - timestamp(b)).filter(h => {
     if (!target.agents.includes(h.toAgent)) return true;
     if (!reviewable(h)) {
       if (waitingFor && !['ack', 'status'].includes(h.mode) && !target.agents.includes(h.fromAgent)) {
         if (Number.isFinite(confirmedDispatch?.(h, null))) return false;
-        if ((trackedItems || sessionScoped || fallbackCoverage?.sessionScoped)
-            && waitingFor.includes(h.toAgent) && Date.parse(h.createdAt) > cutoff) {
+        if (waitingFor.includes(h.toAgent)
+            && (((trackedItems || sessionScoped || fallbackCoverage?.sessionScoped) && Date.parse(h.createdAt) > cutoff)
+                || isTrackedDispatched(h))) {
           awaitingReceipt.add(h);
         }
       }
@@ -442,8 +451,9 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     }
     if (mismatch) {
       if (Number.isFinite(confirmedDispatch?.(h, null))) return false;
-      if (waitingFor && (trackedItems || sessionScoped || fallbackCoverage?.sessionScoped)
-          && waitingFor.includes(h.toAgent) && Date.parse(h.createdAt) > cutoff) {
+      if (waitingFor?.includes(h.toAgent)
+          && (((trackedItems || sessionScoped || fallbackCoverage?.sessionScoped) && Date.parse(h.createdAt) > cutoff)
+              || isTrackedDispatched(h))) {
         awaitingReceipt.add(h);
       }
       return true;
@@ -456,23 +466,27 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
       const id = key(author, reviewer, sha);
       const jid = hasPool ? createHash('sha256').update(id).digest('hex') : null;
       if (!(created > cutoff)) {
-        if (Number.isFinite(confirmedDispatch?.(h, jid))) return false;
-        const ack = ackFor?.(h);
-        const dispatched = Boolean(ack && trackedItems && Object.hasOwn(trackedItems, ack)
-          && !isUndeliveredReceipt(trackedItems[ack])
-          && !recoveredAckIds?.has(ack));
-        if (!dispatched) {
-          if (jid && unresolvedFallbacks?.has(jid)) return false;
-          const coveredAt = (jid && sessionAccepted) ? sessionAccepted.get(jid) : undefined;
-          if (Number.isFinite(coveredAt) && created <= coveredAt) return false;
-          if (jid && persistedSuperseded?.[jid]) {
-            const hi = handoffPrInfo(h, true, repo);
-            const savedRec = hi.kind === 'conflict' ? null
-              : savedEntryForPr(persistedSuperseded[jid], hi.kind === 'pr' ? hi.pr : null, hi.kind === 'text-pr' ? new Set([hi.pr]) : null);
-            const supCutoff = (savedRec && openPrHeads?.get(savedRec.pr) !== sha) ? savedAliasCutoff(savedRec, h.toAgent) : null;
-            if (Number.isFinite(supCutoff) && (hi.kind === 'pr' ? created : 0) < supCutoff) return false;
-          }
+        const sentAt = confirmedDispatch?.(h, jid);
+        if (Number.isFinite(sentAt)) {
+          confirmedThrough.set(id, Math.max(confirmedThrough.get(id) ?? 0, sentAt));
+          return false;
         }
+        if (isTrackedDispatched(h)) {
+          if (waitingFor?.includes(h.toAgent)) awaitingReceipt.add(h);
+          preCutoverReview.set(h, id);
+          return true;
+        }
+        if (jid && unresolvedFallbacks?.has(jid)) return false;
+        const coveredAt = (jid && sessionAccepted) ? sessionAccepted.get(jid) : undefined;
+        if (Number.isFinite(coveredAt) && created <= coveredAt) return false;
+        if (jid && persistedSuperseded?.[jid]) {
+          const hi = handoffPrInfo(h, true, repo);
+          const savedRec = hi.kind === 'conflict' ? null
+            : savedEntryForPr(persistedSuperseded[jid], hi.kind === 'pr' ? hi.pr : null, hi.kind === 'text-pr' ? new Set([hi.pr]) : null);
+          const supCutoff = (savedRec && openPrHeads?.get(savedRec.pr) !== sha) ? savedAliasCutoff(savedRec, h.toAgent) : null;
+          if (Number.isFinite(supCutoff) && (hi.kind === 'pr' ? created : 0) < supCutoff) return false;
+        }
+        preCutoverReview.set(h, id);
         return true;
       }
       const needGroup = Boolean(confirmedDispatch || (pool && (persistedSuperseded || openPrHeads?.size)) || sessionAccepted?.size || unresolvedFallbacks?.size);
@@ -489,12 +503,18 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
       return false;
     }
     const created = Date.parse(h.createdAt);
-    if (!(created > cutoff)) return false;
     const id = key(author, reviewer, sha);
+    const jid = hasPool ? createHash('sha256').update(id).digest('hex') : null;
+    if (!(created > cutoff)) {
+      const sentAt = confirmedDispatch?.(h, jid);
+      if (Number.isFinite(sentAt)) {
+        confirmedThrough.set(id, Math.max(confirmedThrough.get(id) ?? 0, sentAt));
+      }
+      return false;
+    }
     const request = groups.get(id) ?? { id, author, reviewer, sha, handoffs: [], allHandoffs: [] };
     groups.set(id, request);
     request.allHandoffs.push(h);
-    const jid = hasPool ? createHash('sha256').update(id).digest('hex') : null;
     const sentAt = confirmedDispatch?.(h, jid);
     if (Number.isFinite(sentAt)) {
       confirmedThrough.set(id, Math.max(confirmedThrough.get(id) ?? 0, sentAt));
@@ -504,6 +524,18 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     request.handoffs.push(h);
     return false;
   });
+  if (onlyVerdicts && preCutoverReview.size > 0 && confirmedThrough.size > 0) {
+    for (let i = handoffs.length - 1; i >= 0; i--) {
+      const h = handoffs[i];
+      const id = preCutoverReview.get(h);
+      if (!id) continue;
+      const through = confirmedThrough.get(id) ?? 0;
+      if (through > 0 && Date.parse(h.createdAt) <= through) {
+        awaitingReceipt.delete(h);
+        handoffs.splice(i, 1);
+      }
+    }
+  }
   // Synced aliases can arrive out of order. Collect all confirmations
   // before selecting the earliest outstanding request in each group.
   const requests = [];
@@ -628,6 +660,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
         const activePrs = new Set(activeInfos.filter(i => i.kind === 'pr' || i.kind === 'text-pr').map(i => i.pr));
         const activeSet = new Set(job.handoffs);
         const canPersistAck = !onlyVerdicts && !fallbackCoverage?.ledgerInvalid;
+        const activeExplicitPrs = new Set(activeInfos.filter(i => i.kind === 'pr').map(i => i.pr));
         if (!activeConflict && activePrs.size === 1) {
           const [activePr] = activePrs;
           const otherAckPrs = new Set();
@@ -645,15 +678,17 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
           if (canPersistAck && otherAckPrs.size > 0) {
             for (const otherPr of otherAckPrs) evalPrScope(otherPr, ackOnly, true);
           }
-        } else if (!activeConflict && activePrs.size > 1 && activeInfos.every(i => i.kind === 'pr')) {
-          // Multiple distinct explicit PRs simultaneously active on the same SHA: evaluate each PR
-          // independently against live HEADs and saved byPr coverage so stale requests never bypass byPr.
+        } else if (!activeConflict && activeExplicitPrs.size > 1
+            && activeInfos.every(i => i.kind === 'pr' || i.kind === 'none' || (i.kind === 'text-pr' && activeExplicitPrs.has(i.pr)))) {
+          // Multiple distinct explicit PRs simultaneously active on the same SHA (with optional plain or
+          // matching text-only follow-ups): evaluate each explicit PR independently against live HEADs
+          // and saved byPr coverage so stale PR requests never replay offline.
           const otherAckPrs = new Set();
           const ackOnly = [];
           for (const h of job.allHandoffs) {
             if (activeSet.has(h)) continue;
             const hi = handoffPrInfo(h, true, repo);
-            if (hi.kind === 'pr' && !activePrs.has(hi.pr)) {
+            if (hi.kind === 'pr' && !activeExplicitPrs.has(hi.pr)) {
               otherAckPrs.add(hi.pr);
               ackOnly.push(h);
             }
@@ -662,7 +697,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
             for (const otherPr of otherAckPrs) evalPrScope(otherPr, ackOnly, true);
           }
           const scopeByPr = new Map();
-          for (const candPr of activePrs) {
+          for (const candPr of activeExplicitPrs) {
             const res = evalPrScope(candPr, job.allHandoffs, canPersistAck);
             if (res) scopeByPr.set(candPr, res);
           }
@@ -670,8 +705,12 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
           let lastSupInfo = null;
           for (let idx = 0; idx < job.handoffs.length; idx++) {
             const h = job.handoffs[idx];
-            const candPr = activeInfos[idx].pr;
-            const sc = scopeByPr.get(candPr);
+            const hi = activeInfos[idx];
+            if (hi.kind === 'none') {
+              remaining.push(h);
+              continue;
+            }
+            const sc = scopeByPr.get(hi.pr);
             const liveSup = Boolean(sc?.candLive.has(h.toAgent));
             const savedCutoff = (sc?.candSaved && !sc.candIsCurrentHead) ? savedAliasCutoff(sc.candSaved, h.toAgent) : null;
             const savedSup = Number.isFinite(savedCutoff) && (sc.candExplicit.get(h.toAgent) ?? 0) < savedCutoff;
@@ -1442,11 +1481,12 @@ function limitAcceptedInfo(entry, sessionId) {
 export function readSessionFallbackCoverage(dir, target, receiptTarget, confirmedLimitMeta = null, items = {}, now = Date.now(), recoveredAckIds = null) {
   if (!target?.reviewPool) return null;
   const sessionId = receiptSessionId(receiptTarget);
-  let state;
+  let state = null;
+  let ledgerInvalid = false;
   try {
     state = loadJobs(join(dir, 'wake', 'reviews', target.name + '.json'));
   } catch {
-    return { ledgerInvalid: true, poolReviewer: reviewerFor(target), authorAliases: target.reviewPool?.authorAliases };
+    ledgerInvalid = true;
   }
   const sessionAccepted = new Map();
   const recordMax = (id, at) => {
@@ -1454,7 +1494,7 @@ export function readSessionFallbackCoverage(dir, target, receiptTarget, confirme
     if (!sessionAccepted.has(id) || at > sessionAccepted.get(id)) sessionAccepted.set(id, at);
   };
   if (sessionId) {
-    for (const [id, val] of Object.entries(state.limitFallbackAccepted ?? {})) {
+    for (const [id, val] of Object.entries(state?.limitFallbackAccepted ?? {})) {
       const info = limitAcceptedInfo(val, sessionId);
       if (info?.sessionScoped) recordMax(id, info.at);
     }
@@ -1464,7 +1504,7 @@ export function readSessionFallbackCoverage(dir, target, receiptTarget, confirme
     }
   }
   const heldJobs = new Set();
-  for (const [id, entry] of Object.entries(state.items ?? {})) {
+  for (const [id, entry] of Object.entries(state?.items ?? {})) {
     if (['running', 'unknown', 'reviewed'].includes(entry?.state)) heldJobs.add(id);
   }
   const unresolvedFallbacks = new Set();
@@ -1486,11 +1526,12 @@ export function readSessionFallbackCoverage(dir, target, receiptTarget, confirme
     }
   }
   return {
+    ...(ledgerInvalid ? { ledgerInvalid: true } : {}),
     sessionAccepted,
     heldJobs,
     unresolvedFallbacks,
     ...(sessionId ? { sessionScoped: true } : {}),
-    ...(state.superseded ? { superseded: state.superseded } : {}),
+    ...(state?.superseded ? { superseded: state.superseded } : {}),
     ...(recoveredAckIds?.size ? { recoveredAckIds } : {}),
     poolReviewer: reviewerFor(target),
     authorAliases: target.reviewPool?.authorAliases,
