@@ -278,6 +278,18 @@ export function extractPrNumber(h) {
   return info.kind === 'pr' ? info.pr : null;
 }
 
+function handoffMentionedRepos(h) {
+  const text = requestText(h);
+  const repos = new Set();
+  for (const [, urlRepo] of text.matchAll(/github\.com\/([^/\s]+\/[^/\s]+)\/pull\/\d+\b/gi)) {
+    repos.add(urlRepo.toLowerCase());
+  }
+  for (const [, shortRepo] of text.matchAll(/(?<![\w/.-])([a-z0-9_.-]+\/[a-z0-9_.-]+)#(\d+)\b/gi)) {
+    repos.add(shortRepo.toLowerCase());
+  }
+  return repos;
+}
+
 /** Classify a handoff's PR scope using one rule: unambiguous PR number, no PR ref, or conflicting/multi-PR ref. */
 function handoffPrInfo(h, groupHasExplicitPr = false, repo = null) {
   const text = requestText(h);
@@ -294,6 +306,8 @@ function handoffPrInfo(h, groupHasExplicitPr = false, repo = null) {
       const n = Number(num);
       if (Number.isInteger(n) && n > 0) sameRepoPrs.push(n);
     }
+  } else if (handoffMentionedRepos(h).size > 1) {
+    return { kind: 'conflict' };
   }
   const explicitPr = Number.isInteger(h?.prNumber) && h.prNumber > 0 ? h.prNumber : null;
   const idMatch = String(h?.id ?? '').match(/^(?:pr|auto-review-[a-z-]+-?)(\d+)(?:\b|-)/i);
@@ -464,9 +478,9 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     list.push(info);
     fallbackSuperseded.set(id, list);
   };
-  const addFallbackClear = (id, pr, aliases, reverted = false) => {
+  const addFallbackClear = (id, pr, aliases, reverted = false, clearRepo = null) => {
     const list = fallbackClearedSuperseded.get(id) ?? [];
-    list.push({ pr, aliases, ...(reverted ? { reverted: true } : {}) });
+    list.push({ pr, aliases, ...(reverted ? { reverted: true } : {}), ...(clearRepo ? { repo: clearRepo } : {}) });
     fallbackClearedSuperseded.set(id, list);
   };
   const awaitingReceipt = board.awaitingReceipt ? new Set(board.awaitingReceipt) : new Set();
@@ -502,6 +516,15 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     }
   }
   const isHandoffRepoMismatch = h => isReceiptRepoMismatch(receiptByKey.get(handoffKey(h)), repo);
+  const isHandoffMismatchedWithRepo = (h, targetRepo) => {
+    if (typeof targetRepo !== 'string' || !targetRepo) return false;
+    if (isReceiptRepoMismatch(receiptByKey.get(handoffKey(h)), targetRepo)) return true;
+    const lower = targetRepo.toLowerCase();
+    for (const r of handoffMentionedRepos(h)) {
+      if (r !== lower) return true;
+    }
+    return false;
+  };
   const scopedPrInfo = (h, groupHasExplicit = false) =>
     isHandoffRepoMismatch(h) ? { kind: 'conflict' } : handoffPrInfo(h, groupHasExplicit, repo);
   const timestamp = h => Date.parse(h.createdAt) || 0;
@@ -578,9 +601,10 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
         : hi.kind === 'text-pr'
           ? savedEntryForPr(saved, null, new Set([hi.pr]), { repo })
           : savedEntryForPr(saved, null, anchorAllPrs.size ? anchorAllPrs : null, { repo });
-      const supCutoff = (savedRec && openPrHeads?.get(savedRec.pr) !== sha && !isReceiptRepoMismatch(receiptByKey.get(handoffKey(h)), savedRec.repo)) ? savedAliasCutoff(savedRec, h.toAgent) : null;
+      const supCutoff = (savedRec && openPrHeads?.get(savedRec.pr) !== sha && !isHandoffMismatchedWithRepo(h, savedRec.repo)) ? savedAliasCutoff(savedRec, h.toAgent) : null;
       if (Number.isFinite(supCutoff)) {
-        const sameAliasExplicit = (anchors.explicitByPr.get(savedRec.pr) ?? []).filter(a => a.toAgent === h.toAgent);
+        const sameAliasExplicit = (anchors.explicitByPr.get(savedRec.pr) ?? [])
+          .filter(a => a.toAgent === h.toAgent && !isHandoffMismatchedWithRepo(a, savedRec.repo));
         const explicitTs = Math.max(
           hi.kind === 'pr' ? created : 0,
           ...sameAliasExplicit.map(a => Date.parse(a.createdAt) || 0),
@@ -634,8 +658,8 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
       if (hasPool && !onlyVerdicts && !fallbackCoverage?.ledgerInvalid && openPrHeads?.size) {
         const jid = createHash('sha256').update(key(author, reviewer, sha)).digest('hex');
         const saved = persistedSuperseded?.[jid] ?? fallbackCoverage?.superseded?.[jid] ?? null;
-        for (const savedPr of savedPrMap(saved, { repo }).keys()) {
-          if (openPrHeads.get(savedPr) === sha) addFallbackClear(jid, savedPr, null, true);
+        for (const [savedPr, savedRec] of savedPrMap(saved, { repo })) {
+          if (openPrHeads.get(savedPr) === sha) addFallbackClear(jid, savedPr, null, true, savedRec.repo ?? validRepo);
         }
       }
       const hk = handoffKey(h);
@@ -817,8 +841,8 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     const liveSupersededAliases = new Map();
     if (hasPool) {
       if (!onlyVerdicts && !fallbackCoverage?.ledgerInvalid && openPrHeads?.size && hasValidRawSaved) {
-        for (const savedPr of rawSavedMap.keys()) {
-          if (openPrHeads.get(savedPr) === job.sha) addFallbackClear(jid, savedPr, null, true);
+        for (const [savedPr, savedRec] of rawSavedMap) {
+          if (openPrHeads.get(savedPr) === job.sha) addFallbackClear(jid, savedPr, null, true, savedRec.repo ?? validRepo);
         }
       }
       // Superseding requires at least one handoff with an explicit/ID PR number (so incidental mentions like
@@ -882,21 +906,30 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
           }
         }
         const candSaved = savedEntryForPr(rawSavedEntry, candPr, null, { repo });
+        const candSavedExplicit = new Map();
+        for (const h of candHandoffs) {
+          if (candSaved?.repo && isHandoffMismatchedWithRepo(h, candSaved.repo)) continue;
+          const hi = scopedPrInfo(h, false);
+          if (hi.kind === 'pr' && hi.pr === candPr) {
+            const t = Date.parse(h.createdAt) || 0;
+            candSavedExplicit.set(h.toAgent, Math.max(candSavedExplicit.get(h.toAgent) ?? 0, t));
+          }
+        }
         if (candSaved && persist) {
           if (candIsCurrentHead && candLive.size === 0) {
-            addFallbackClear(jid, candPr, null, true);
+            addFallbackClear(jid, candPr, null, true, candSaved.repo ?? null);
           } else if (!candIsCurrentHead) {
-            const cleared = [...candExplicit.entries()]
+            const cleared = [...candSavedExplicit.entries()]
               .filter(([alias, ts]) => {
                 if (candLive.has(alias)) return false;
                 const cutoffAt = savedAliasCutoff(candSaved, alias);
                 return Number.isFinite(cutoffAt) && ts >= cutoffAt;
               })
               .map(([alias]) => alias);
-            if (cleared.length) addFallbackClear(jid, candPr, cleared);
+            if (cleared.length) addFallbackClear(jid, candPr, cleared, false, candSaved.repo ?? null);
           }
         }
-        return { candPr, candExplicit, candLive, candIsCurrentHead, candSaved, liveInfo };
+        return { candPr, candExplicit, candSavedExplicit, candLive, candIsCurrentHead, candSaved, liveInfo };
       };
       if (!hasActive && !onlyVerdicts && !fallbackCoverage?.ledgerInvalid) {
         const anchors = getGroupAnchors(job.id);
@@ -988,8 +1021,8 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
             }
             const sc = scopeByPr.get(hi.pr);
             const liveSup = Boolean(sc?.candLive.has(h.toAgent));
-            const savedCutoff = (sc?.candSaved && !sc.candIsCurrentHead && !isReceiptRepoMismatch(receiptByKey.get(handoffKey(h)), sc.candSaved.repo)) ? savedAliasCutoff(sc.candSaved, h.toAgent) : null;
-            const savedSup = Number.isFinite(savedCutoff) && (sc.candExplicit.get(h.toAgent) ?? 0) < savedCutoff;
+            const savedCutoff = (sc?.candSaved && !sc.candIsCurrentHead && !isHandoffMismatchedWithRepo(h, sc.candSaved.repo)) ? savedAliasCutoff(sc.candSaved, h.toAgent) : null;
+            const savedSup = Number.isFinite(savedCutoff) && (sc.candSavedExplicit.get(h.toAgent) ?? 0) < savedCutoff;
             if (liveSup || savedSup) {
               lastSupInfo = sc.liveInfo ?? sc.candSaved;
             } else {
@@ -1103,7 +1136,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     job.latestCreated ??= Math.max(...prHandoffs.map(h => Date.parse(h.createdAt) || 0));
     job.latestExplicitPrCreated ??= 0;
     const rawSavedMatch = (job.hasPrConflict || job.multiPrEvaluated) ? null : savedEntryForPr(rawSavedEntry, job.pr, job.mentionedPrs, { repo });
-    const savedRepoConflict = Boolean(rawSavedMatch?.repo && prHandoffs.some(h => isReceiptRepoMismatch(receiptByKey.get(handoffKey(h)), rawSavedMatch.repo)));
+    const savedRepoConflict = Boolean(rawSavedMatch?.repo && prHandoffs.some(h => isHandoffMismatchedWithRepo(h, rawSavedMatch.repo)));
     if (savedRepoConflict) job.hasPrConflict = true;
     const savedEntry = savedRepoConflict ? null : rawSavedMatch;
     const matchesSaved = isValidSingleSuperseded(savedEntry);
@@ -1479,12 +1512,11 @@ function validRevertedPrs(entry) {
   if (entry.revertedPrs.some(n => !Number.isInteger(n) || n <= 0)) return false;
   return new Set(entry.revertedPrs);
 }
-function savedRevertedPrs(entry, filterRepo = undefined) {
-  if (!isValidSavedSuperseded(entry)) return new Set();
-  if (filterRepo !== undefined && savedPrMap(entry, filterRepo).size === 0) return new Set();
-  return validRevertedPrs(entry) || new Set();
+const LEGACY_REPO_KEY = '__legacy__';
+function normRepoKey(repo) {
+  return (typeof repo === 'string' && /^[\w.-]+\/[\w.-]+$/.test(repo)) ? repo.toLowerCase() : LEGACY_REPO_KEY;
 }
-function isValidSavedSuperseded(entry) {
+function isValidSingleRepoSuperseded(entry) {
   if (!isValidSingleSuperseded(entry)) return false;
   if (validRevertedPrs(entry) === false) return false;
   if (entry.byPr !== undefined) {
@@ -1493,33 +1525,102 @@ function isValidSavedSuperseded(entry) {
     if (!entries.length) return false;
     for (const [k, v] of entries) {
       if (!isValidSingleSuperseded(v) || String(v.pr) !== k) return false;
+      if (entry.repo !== undefined && normRepoKey(v.repo) !== normRepoKey(entry.repo)) return false;
+    }
+  }
+  return true;
+}
+function isValidSavedSuperseded(entry) {
+  if (!isValidSingleRepoSuperseded(entry)) return false;
+  if (entry.byRepo !== undefined) {
+    if (!isPlainObject(entry.byRepo)) return false;
+    const entries = Object.entries(entry.byRepo);
+    if (!entries.length) return false;
+    for (const [rk, bucket] of entries) {
+      if (!rk || !isValidSingleRepoSuperseded(bucket)) return false;
+      if (rk !== normRepoKey(bucket.repo)) return false;
     }
   }
   return true;
 }
 function stripByPr(entry) {
-  if (!entry || (entry.byPr === undefined && entry.revertedPrs === undefined)) return entry;
+  if (!entry || (entry.byPr === undefined && entry.revertedPrs === undefined && entry.byRepo === undefined)) return entry;
   const copy = { ...entry };
   delete copy.byPr;
   delete copy.revertedPrs;
+  delete copy.byRepo;
   return copy;
+}
+function savedRepoBuckets(entry) {
+  const buckets = new Map();
+  if (!isValidSavedSuperseded(entry)) return buckets;
+  const ensure = (rk, primaryPr = null) => {
+    let b = buckets.get(rk);
+    if (!b) {
+      b = { prMap: new Map(), reverted: new Set(), primaryPr };
+      buckets.set(rk, b);
+    }
+    return b;
+  };
+  const ingestSingleRepo = (src, forcedRk = null) => {
+    const fallbackRk = forcedRk ?? normRepoKey(src.repo);
+    const items = [];
+    if (isPlainObject(src.byPr)) {
+      const seen = new Set();
+      for (const v of Object.values(src.byPr)) {
+        const clean = stripByPr(v);
+        items.push(clean);
+        seen.add(clean.pr);
+      }
+      if (!seen.has(src.pr)) items.push(stripByPr(src));
+    } else {
+      items.push(stripByPr(src));
+    }
+    for (const clean of items) {
+      const rk = forcedRk ?? normRepoKey(clean.repo);
+      const b = ensure(rk, src.pr);
+      b.prMap.set(clean.pr, clean);
+      if (clean.pr === src.pr) b.primaryPr = src.pr;
+    }
+    const rev = validRevertedPrs(src);
+    if (rev?.size) {
+      const b = ensure(fallbackRk, src.pr);
+      for (const pr of rev) b.reverted.add(pr);
+    }
+  };
+  if (isPlainObject(entry.byRepo)) {
+    for (const [rk, bucket] of Object.entries(entry.byRepo)) ingestSingleRepo(bucket, rk);
+  } else {
+    ingestSingleRepo(entry, null);
+  }
+  return buckets;
+}
+function selectRepoBuckets(entry, filterRepo = undefined) {
+  const buckets = savedRepoBuckets(entry);
+  if (buckets.size === 0) return [];
+  if (filterRepo === undefined) return [...buckets.entries()];
+  const r = (typeof filterRepo.repo === 'string' && filterRepo.repo) ? filterRepo.repo.toLowerCase() : null;
+  if (r) {
+    const out = [];
+    if (buckets.has(LEGACY_REPO_KEY)) out.push([LEGACY_REPO_KEY, buckets.get(LEGACY_REPO_KEY)]);
+    if (buckets.has(r)) out.push([r, buckets.get(r)]);
+    return out;
+  }
+  if (buckets.size === 1) return [...buckets.entries()];
+  return buckets.has(LEGACY_REPO_KEY) ? [[LEGACY_REPO_KEY, buckets.get(LEGACY_REPO_KEY)]] : [];
+}
+function savedRevertedPrs(entry, filterRepo = undefined) {
+  const out = new Set();
+  for (const [, bucket] of selectRepoBuckets(entry, filterRepo)) {
+    if (bucket.prMap.size === 0) continue;
+    for (const pr of bucket.reverted) out.add(pr);
+  }
+  return out;
 }
 function savedPrMap(entry, filterRepo = undefined) {
   const map = new Map();
-  if (!isValidSavedSuperseded(entry)) return map;
-  const include = v => (filterRepo === undefined ? true : matchesSupersededRepo(v, filterRepo.repo));
-  if (isPlainObject(entry.byPr)) {
-    for (const v of Object.values(entry.byPr)) {
-      const clean = stripByPr(v);
-      if (include(clean)) map.set(clean.pr, clean);
-    }
-    if (!map.has(entry.pr)) {
-      const clean = stripByPr(entry);
-      if (include(clean)) map.set(clean.pr, clean);
-    }
-  } else {
-    const clean = stripByPr(entry);
-    if (include(clean)) map.set(clean.pr, clean);
+  for (const [, bucket] of selectRepoBuckets(entry, filterRepo)) {
+    for (const [pr, rec] of bucket.prMap) map.set(pr, rec);
   }
   return map;
 }
@@ -1544,6 +1645,22 @@ function packSupersededMap(map, primaryPr = null, revertedPrs = null) {
   const byPr = Object.create(null);
   for (const [k, v] of map) byPr[String(k)] = v;
   return { ...top, byPr, ...revPatch };
+}
+function packRepoBuckets(buckets, preferredRk = null) {
+  const packedEntries = [];
+  for (const [rk, bucket] of buckets) {
+    if (!bucket.prMap.size) continue;
+    const packed = packSupersededMap(bucket.prMap, bucket.primaryPr, bucket.reverted);
+    if (packed) packedEntries.push([rk, packed]);
+  }
+  if (packedEntries.length === 0) return null;
+  if (packedEntries.length === 1) return packedEntries[0][1];
+  const byRepo = Object.create(null);
+  for (const [rk, packed] of packedEntries) byRepo[rk] = packed;
+  const topEntry = (preferredRk && Object.hasOwn(byRepo, preferredRk))
+    ? byRepo[preferredRk]
+    : [...packedEntries].sort((a, b) => (a[1].at ?? 0) - (b[1].at ?? 0)).at(-1)[1];
+  return { ...stripByPr(topEntry), byRepo };
 }
 function savedAliasCutoff(entry, alias) {
   if (!isValidSingleSuperseded(entry)) return null;
@@ -1620,22 +1737,45 @@ function mergeSingleSuperseded(prev, info, now) {
 }
 function mergeSupersededRecord(prev, info, now) {
   const items = Array.isArray(info) ? info : [info];
-  const map = savedPrMap(prev);
-  const prevReverted = savedRevertedPrs(prev);
+  const buckets = savedRepoBuckets(prev);
   let anyChanged = false;
-  let lastPr = null;
+  let lastRk = null;
   for (const item of items) {
     if (!item || !Number.isInteger(item.pr) || item.pr <= 0) continue;
-    const merged = mergeSingleSuperseded(map.get(item.pr) ?? null, item, now);
+    const rk = normRepoKey(item.repo);
+    const legacyBucket = rk !== LEGACY_REPO_KEY ? buckets.get(LEGACY_REPO_KEY) : null;
+    const fromLegacy = Boolean(legacyBucket?.prMap.has(item.pr));
+    let bucket = buckets.get(rk);
+    if (!bucket) {
+      bucket = { prMap: new Map(), reverted: new Set(), primaryPr: item.pr };
+      buckets.set(rk, bucket);
+    }
+    const prevSingle = bucket.prMap.get(item.pr) ?? (fromLegacy ? legacyBucket.prMap.get(item.pr) : null);
+    const merged = mergeSingleSuperseded(prevSingle, item, now);
     if (merged) {
-      map.set(item.pr, merged);
+      bucket.prMap.set(item.pr, merged);
+      bucket.primaryPr = item.pr;
       anyChanged = true;
-      lastPr = item.pr;
+      lastRk = rk;
+    }
+    if (fromLegacy && (merged || bucket.prMap.has(item.pr))) {
+      legacyBucket.prMap.delete(item.pr);
+      if (legacyBucket.prMap.size === 0) {
+        for (const revPr of legacyBucket.reverted) {
+          if (revPr !== item.pr && !bucket.prMap.has(revPr)) bucket.reverted.add(revPr);
+        }
+        buckets.delete(LEGACY_REPO_KEY);
+      }
+      anyChanged = true;
+      lastRk ??= rk;
+    }
+    if (bucket.reverted.delete(item.pr)) {
+      anyChanged = true;
+      lastRk ??= rk;
     }
   }
-  const nextReverted = [...prevReverted].filter(n => !map.has(n));
-  if (!anyChanged && nextReverted.length === prevReverted.size) return null;
-  return packSupersededMap(map, lastPr ?? prev?.pr ?? null, nextReverted);
+  if (!anyChanged) return null;
+  return packRepoBuckets(buckets, lastRk);
 }
 function clearSingleSupersededRecord(cur, aliasesToClear) {
   if (!cur) return { record: null, changed: false };
@@ -1682,60 +1822,105 @@ function clearSingleSupersededRecord(cur, aliasesToClear) {
 function clearSavedSuperseded(state, id, clearSpec, revertedOut = null, filterRepo = undefined) {
   const cur = state.superseded?.[id];
   if (!cur) return false;
+  const buckets = savedRepoBuckets(cur);
+  if (buckets.size === 0) {
+    delete state.superseded[id];
+    return true;
+  }
+  const recordReverted = (rk, pr) => {
+    if (!revertedOut) return;
+    const targetRk = (rk === LEGACY_REPO_KEY && filterRepo?.repo) ? normRepoKey(filterRepo.repo) : rk;
+    let set = revertedOut.get(targetRk);
+    if (!set) { set = new Set(); revertedOut.set(targetRk, set); }
+    set.add(pr);
+  };
+  const matchingRks = (opRepo = null) => {
+    if (opRepo) {
+      const target = normRepoKey(opRepo);
+      const out = [];
+      if (buckets.has(target)) out.push(target);
+      if (target !== LEGACY_REPO_KEY && buckets.has(LEGACY_REPO_KEY)) out.push(LEGACY_REPO_KEY);
+      return out;
+    }
+    if (filterRepo === undefined) return [...buckets.keys()];
+    const r = (typeof filterRepo.repo === 'string' && filterRepo.repo) ? filterRepo.repo.toLowerCase() : null;
+    if (r) {
+      const out = [];
+      if (buckets.has(LEGACY_REPO_KEY)) out.push(LEGACY_REPO_KEY);
+      if (buckets.has(r)) out.push(r);
+      return out;
+    }
+    if (buckets.size === 1) return [...buckets.keys()];
+    return buckets.has(LEGACY_REPO_KEY) ? [LEGACY_REPO_KEY] : [];
+  };
   if (clearSpec == null) {
-    if (filterRepo !== undefined && savedPrMap(cur, filterRepo).size === 0) return false;
-    if (revertedOut) for (const pr of savedRevertedPrs(cur)) revertedOut.add(pr);
-    delete state.superseded[id];
+    const rks = matchingRks(null);
+    if (!rks.length) return false;
+    for (const rk of rks) {
+      const bucket = buckets.get(rk);
+      for (const pr of bucket.reverted) recordReverted(rk, pr);
+      buckets.delete(rk);
+    }
+    const packed = packRepoBuckets(buckets);
+    if (packed) state.superseded[id] = packed;
+    else delete state.superseded[id];
     return true;
   }
-  const map = savedPrMap(cur);
-  if (map.size === 0) {
-    delete state.superseded[id];
-    return true;
-  }
-  const nextReverted = new Set(savedRevertedPrs(cur));
   const ops = Array.isArray(clearSpec) && clearSpec.length && isPlainObject(clearSpec[0])
     ? clearSpec
     : (isPlainObject(clearSpec) ? [clearSpec] : [{ pr: null, aliases: clearSpec }]);
   let anyChanged = false;
   for (const op of ops) {
-    const targetPrs = op.pr != null ? (map.has(op.pr) ? [op.pr] : []) : [...map.keys()];
-    for (const pr of targetPrs) {
-      const entry = map.get(pr);
-      if (filterRepo !== undefined && !matchesSupersededRepo(entry, filterRepo.repo)) continue;
-      const { record, changed } = clearSingleSupersededRecord(entry, op.aliases);
-      if (changed) {
-        anyChanged = true;
-        if (record) map.set(pr, record);
-        else {
-          map.delete(pr);
-          if (op.reverted && op.aliases == null) {
-            nextReverted.add(pr);
-            revertedOut?.add(pr);
+    for (const rk of matchingRks(op.repo ?? null)) {
+      const bucket = buckets.get(rk);
+      if (!bucket) continue;
+      const targetPrs = op.pr != null ? (bucket.prMap.has(op.pr) ? [op.pr] : []) : [...bucket.prMap.keys()];
+      for (const pr of targetPrs) {
+        const entry = bucket.prMap.get(pr);
+        const { record, changed } = clearSingleSupersededRecord(entry, op.aliases);
+        if (changed) {
+          anyChanged = true;
+          if (record) bucket.prMap.set(pr, record);
+          else {
+            bucket.prMap.delete(pr);
+            if (op.reverted && op.aliases == null) {
+              bucket.reverted.add(pr);
+              recordReverted(rk, pr);
+            }
           }
         }
+      }
+      if (bucket.prMap.size === 0) {
+        for (const pr of bucket.reverted) recordReverted(rk, pr);
+        buckets.delete(rk);
       }
     }
   }
   if (!anyChanged) return false;
-  const packed = packSupersededMap(map, map.has(cur.pr) ? cur.pr : null, nextReverted);
+  const packed = packRepoBuckets(buckets);
   if (packed) state.superseded[id] = packed;
-  else {
-    if (revertedOut) for (const pr of nextReverted) revertedOut.add(pr);
-    delete state.superseded[id];
-  }
+  else delete state.superseded[id];
   return true;
 }
-function applyRevertedPrs(state, id, revSet) {
-  if (!revSet?.size || !state.superseded?.[id]) return false;
+function applyRevertedPrs(state, id, revByRepo) {
+  if (!revByRepo?.size || !state.superseded?.[id]) return false;
   const cur = state.superseded[id];
-  const map = savedPrMap(cur);
-  if (map.size === 0) return false;
-  const prev = savedRevertedPrs(cur);
-  const next = new Set(prev);
-  for (const pr of revSet) if (Number.isInteger(pr) && pr > 0 && !map.has(pr)) next.add(pr);
-  if (next.size === prev.size) return false;
-  state.superseded[id] = packSupersededMap(map, map.has(cur.pr) ? cur.pr : null, next);
+  const buckets = savedRepoBuckets(cur);
+  if (buckets.size === 0) return false;
+  let anyChanged = false;
+  for (const [rk, prSet] of revByRepo) {
+    const bucket = buckets.get(rk);
+    if (!bucket || bucket.prMap.size === 0) continue;
+    for (const pr of prSet) {
+      if (Number.isInteger(pr) && pr > 0 && !bucket.prMap.has(pr) && !bucket.reverted.has(pr)) {
+        bucket.reverted.add(pr);
+        anyChanged = true;
+      }
+    }
+  }
+  if (!anyChanged) return false;
+  const packed = packRepoBuckets(buckets);
+  if (packed) state.superseded[id] = packed;
   return true;
 }
 function isValidLimitAcceptedEntry(val) {
@@ -1966,15 +2151,18 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
   if (state.superseded) {
     for (const [id, info] of Object.entries(state.superseded)) {
       if (requested.has(id)) continue;
-      if (isPlainObject(info?.byPr)) {
-        const map = savedPrMap(info);
+      if (isPlainObject(info?.byRepo) || isPlainObject(info?.byPr)) {
+        const buckets = savedRepoBuckets(info);
         let pruned = false;
-        for (const [pr, rec] of map) {
-          const seenAt = Number.isFinite(rec?.at) ? rec.at : 0;
-          if (seenAt < cutoff) { map.delete(pr); pruned = true; }
+        for (const [rk, bucket] of buckets) {
+          for (const [pr, rec] of bucket.prMap) {
+            const seenAt = Number.isFinite(rec?.at) ? rec.at : 0;
+            if (seenAt < cutoff) { bucket.prMap.delete(pr); pruned = true; }
+          }
+          if (bucket.prMap.size === 0) buckets.delete(rk);
         }
         if (pruned) {
-          const packed = packSupersededMap(map, map.has(info.pr) ? info.pr : null, savedRevertedPrs(info));
+          const packed = packRepoBuckets(buckets);
           if (packed) state.superseded[id] = packed;
           else delete state.superseded[id];
           changed = true;
@@ -2061,8 +2249,8 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
       // Clear stale supersession when an authoritative PR lookup shows this SHA is HEAD again
       // or a fresh explicit re-review request arrives after the superseding request for that alias.
       if (!dry) {
-        const rev = revertedById.get(id) ?? new Set();
-        if (clearSavedSuperseded(state, id, { pr: savedSuperseded.pr, aliases: job.isCurrentHead ? null : clearedAliases, ...(job.isCurrentHead ? { reverted: true } : {}) }, rev, { repo: jobRepo })) {
+        const rev = revertedById.get(id) ?? new Map();
+        if (clearSavedSuperseded(state, id, { pr: savedSuperseded.pr, ...(savedSuperseded.repo ? { repo: savedSuperseded.repo } : {}), aliases: job.isCurrentHead ? null : clearedAliases, ...(job.isCurrentHead ? { reverted: true } : {}) }, rev, { repo: jobRepo })) {
           if (state.superseded && Object.keys(state.superseded).length === 0) delete state.superseded;
           changed = true;
         }
@@ -2296,7 +2484,7 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
   if (!dry) {
     // Apply clears before persisting new live supersessions so a re-superseded alias is never wiped.
     for (const [id, aliases] of board.fallbackClearedSuperseded ?? []) {
-      const rev = revertedById.get(id) ?? new Set();
+      const rev = revertedById.get(id) ?? new Map();
       if (clearSavedSuperseded(state, id, aliases, rev, { repo: jobRepo })) changed = true;
       if (rev.size) revertedById.set(id, rev);
     }
@@ -2378,7 +2566,7 @@ export function syncSupersededStates(dir, targetName, supersededMap, clearedMap,
   let changed = false;
   const revertedById = new Map();
   for (const [id, aliases] of clearedMap ?? []) {
-    const rev = new Set();
+    const rev = new Map();
     if (clearSavedSuperseded(state, id, aliases, rev, { repo })) changed = true;
     if (rev.size) revertedById.set(id, rev);
   }

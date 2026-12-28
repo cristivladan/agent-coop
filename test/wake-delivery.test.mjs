@@ -13039,3 +13039,200 @@ test('regression: readWakeMemory normalizes legacy pr:null sentinel in snapshot 
   });
   assert.throws(() => readWakeMemory(badPath), /invalid memory/, 'corrupt pr:null paired with prRepo must fail validation');
 });
+
+test('regression: superseding PR #18 in both repo A and repo B preserves both repos independently in byRepo across offline switches', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-byrepo', via: 'antigravity', conversation: 'conv-byrepo', agents: ['antigravity'], directOnly: true }, reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-byrepo', via: 'codex', thread: 'thread-byrepo', agents: ['codex'], directOnly: true }, reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    const { dir, put } = fixture(t);
+    const now = Date.now();
+    const shaA = 'a'.repeat(40);
+    const shaB = 'b'.repeat(40);
+    const shaC = 'c'.repeat(40);
+    const jobA = createHash('sha256').update(JSON.stringify([a.fromAgent, a.reviewer, shaA]).toLowerCase()).digest('hex');
+    const poolCfg = { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 };
+    mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+    put('wake/reviews/' + a.route.name + '.json', { day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} });
+
+    // 1. Supersede PR #18 in owner/repo-a (shaA -> shaB).
+    put('wake.json', JSON.stringify({ repo: 'owner/repo-a', targets: [{ ...a.route, reviewPool: poolCfg }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+    put('handoffs/pr18-a-old.json', { id: 'pr18-a-old', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaA, createdAt: new Date(now - 30_000).toISOString(), goal: 'Review PR #18' });
+    put('handoffs/pr18-a-new.json', { id: 'pr18-a-new', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaB, createdAt: new Date(now - 20_000).toISOString(), goal: 'Review PR #18' });
+    await wake.pass(dir, { 'review-only': true }, { listPrs: async () => [{ number: 18, state: 'OPEN', headRefOid: shaB }] });
+
+    // 2. Switch to owner/repo-b and ALSO supersede PR #18 for the SAME review job (shaA -> shaC).
+    rmSync(join(dir, 'handoffs/pr18-a-old.json'));
+    rmSync(join(dir, 'handoffs/pr18-a-new.json'));
+    put('wake.json', JSON.stringify({ repo: 'owner/repo-b', targets: [{ ...a.route, reviewPool: poolCfg }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+    put('handoffs/pr18-b-old.json', { id: 'pr18-b-old', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaA, createdAt: new Date(now - 15_000).toISOString(), goal: 'Review PR #18' });
+    put('handoffs/pr18-b-new.json', { id: 'pr18-b-new', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaC, createdAt: new Date(now - 10_000).toISOString(), goal: 'Review PR #18' });
+    await wake.pass(dir, { 'review-only': true }, { listPrs: async () => [{ number: 18, state: 'OPEN', headRefOid: shaC }] });
+
+    // 3. Switch back to owner/repo-a OFFLINE with stale pr18-a-old (createdAt < shaB's supersededByAt): must STILL be suppressed!
+    rmSync(join(dir, 'handoffs/pr18-b-old.json'));
+    rmSync(join(dir, 'handoffs/pr18-b-new.json'));
+    put('wake.json', JSON.stringify({ repo: 'owner/repo-a', targets: [{ ...a.route, reviewPool: poolCfg }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+    put('handoffs/pr18-a-old.json', { id: 'pr18-a-old', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaA, createdAt: new Date(now - 30_000).toISOString(), goal: 'Review PR #18' });
+    const [offA] = (await wake.pass(dir, { 'dry-run': true }, { listPrs: async () => { throw new Error('offline'); } })).report;
+    assert.deepEqual(offA.mail, [], `${a.label}: switching back to repo A offline must keep repo A PR #18 suppressed even after repo B superseded PR #18`);
+
+    const ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews', a.route.name + '.json'), 'utf8'));
+    assert.ok(ledger.superseded?.[jobA]?.byRepo?.['owner/repo-a'], `${a.label}: byRepo must preserve owner/repo-a`);
+    assert.ok(ledger.superseded?.[jobA]?.byRepo?.['owner/repo-b'], `${a.label}: byRepo must preserve owner/repo-b`);
+  }
+});
+
+test('regression: reverting PR #19 in repo B does not contaminate repo A saved PR #18 revertedPrs or release repo A plain follow-up', async (t) => {
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-rev-iso', via: 'antigravity', conversation: 'conv-rev-iso', agents: ['antigravity'], directOnly: true }, reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-rev-iso', via: 'codex', thread: 'thread-rev-iso', agents: ['codex'], directOnly: true }, reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    const { dir, put } = fixture(t);
+    const now = Date.now();
+    const shaA = '1'.repeat(40);
+    const shaB = '2'.repeat(40);
+    const shaC = '3'.repeat(40);
+    const poolCfg = { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 };
+    mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+    put('wake/reviews/' + a.route.name + '.json', { day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} });
+
+    // 1. Supersede PR #18 in owner/repo-a.
+    put('wake.json', JSON.stringify({ repo: 'owner/repo-a', targets: [{ ...a.route, reviewPool: poolCfg }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+    put('handoffs/pr18-a1.json', { id: 'pr18-a1', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaA, createdAt: new Date(now - 40_000).toISOString(), goal: 'Review PR #18' });
+    put('handoffs/pr18-a2.json', { id: 'pr18-a2', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaB, createdAt: new Date(now - 30_000).toISOString(), goal: 'Review PR #18' });
+    await wake.pass(dir, { 'review-only': true }, { listPrs: async () => [{ number: 18, state: 'OPEN', headRefOid: shaB }] });
+
+    // 2. Switch to owner/repo-b, supersede PR #19 (shaA -> shaC), then REVERT PR #19 back to shaA!
+    rmSync(join(dir, 'handoffs/pr18-a1.json'));
+    rmSync(join(dir, 'handoffs/pr18-a2.json'));
+    put('wake.json', JSON.stringify({ repo: 'owner/repo-b', targets: [{ ...a.route, reviewPool: poolCfg }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+    put('handoffs/pr19-b1.json', { id: 'pr19-b1', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaA, createdAt: new Date(now - 25_000).toISOString(), goal: 'Review PR #19' });
+    put('handoffs/pr19-b2.json', { id: 'pr19-b2', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaC, createdAt: new Date(now - 20_000).toISOString(), goal: 'Review PR #19' });
+    await wake.pass(dir, { 'review-only': true }, { listPrs: async () => [{ number: 19, state: 'OPEN', headRefOid: shaC }] });
+    // Now PR #19 in repo B reverts back to shaA!
+    rmSync(join(dir, 'handoffs/pr19-b2.json'));
+    await wake.pass(dir, { 'review-only': true }, { listPrs: async () => [{ number: 19, state: 'OPEN', headRefOid: shaA }] });
+
+    // 3. Switch back to owner/repo-a offline with a plain follow-up for shaA: repo A's PR #18 MUST remain clean (no revertedPrs from repo B) and suppress the plain follow-up!
+    rmSync(join(dir, 'handoffs/pr19-b1.json'));
+    put('wake.json', JSON.stringify({ repo: 'owner/repo-a', targets: [{ ...a.route, reviewPool: poolCfg }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+    put('handoffs/plain-fu-a.json', { id: 'plain-fu-a', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaA, createdAt: new Date(now - 5_000).toISOString(), goal: 'Please check this commit' });
+    const [offA] = (await wake.pass(dir, { 'dry-run': true }, { listPrs: async () => { throw new Error('offline'); } })).report;
+    assert.deepEqual(offA.mail, [], `${a.label}: reverting PR #19 in repo B must NOT contaminate repo A PR #18 saved record or release repo A plain follow-up`);
+  }
+});
+
+test('regression: with config.repo omitted, multi-PR evaluation does not clear saved repo-A alias using a newer repo-B receipt', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-mpr-clr', via: 'antigravity', conversation: 'conv-mpr-clr', agents: ['antigravity'], directOnly: true }, reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-mpr-clr', via: 'codex', thread: 'thread-mpr-clr', agents: ['codex'], directOnly: true }, reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    const { dir, put } = fixture(t);
+    const now = Date.now();
+    const shaA = '4'.repeat(40);
+    const shaB = '5'.repeat(40);
+    const jobA = createHash('sha256').update(JSON.stringify([a.fromAgent, a.reviewer, shaA]).toLowerCase()).digest('hex');
+    const poolCfg = { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 };
+    mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+    put('wake/reviews/' + a.route.name + '.json', {
+      day: new Date(now).toISOString().slice(0, 10),
+      sent: 1,
+      items: {},
+      superseded: {
+        [jobA]: { pr: 18, repo: 'owner/repo-a', currentSha: shaB, at: now - 30_000, supersededByAt: now - 20_000, aliases: { [a.reviewer]: now - 20_000 } },
+      },
+    });
+
+    // Dispatch a newer PR #18 handoff in owner/repo-b so its receipt records pr: 18, prRepo: 'owner/repo-b'.
+    put('wake.json', JSON.stringify({ repo: 'owner/repo-b', targets: [{ ...a.route, reviewPool: poolCfg }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+    put('handoffs/pr18-b-newer.json', { id: 'pr18-b-newer', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaA, createdAt: new Date(now - 5_000).toISOString(), goal: 'Review PR #18' });
+    const [pB] = (await wake.pass(dir, {}, {
+      send: async () => ({ queued: true }),
+      listPrs: async () => [{ number: 18, state: 'OPEN', headRefOid: shaA }],
+    })).report;
+    assert.deepEqual(pB.mail, ['pr18-b-newer']);
+
+    // Now OMIT config.repo and add a second PR #17 handoff (triggering multi-PR evalPrScope for PR #18)!
+    put('wake.json', JSON.stringify({ targets: [{ ...a.route, reviewPool: poolCfg }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+    put('handoffs/pr17-other.json', { id: 'pr17-other', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaA, createdAt: new Date(now - 3_000).toISOString(), goal: 'Review PR #17' });
+    await wake.pass(dir, { 'review-only': true }, {});
+
+    const ledgerAfter = JSON.parse(readFileSync(join(dir, 'wake/reviews', a.route.name + '.json'), 'utf8'));
+    assert.ok(ledgerAfter.superseded?.[jobA]?.aliases?.[a.reviewer], `${a.label}: newer repo-B receipt must NOT clear saved repo-A alias when config.repo is omitted`);
+  }
+});
+
+test('regression: with config.repo omitted, saved repo-A supersession does not suppress an untracked handoff explicitly linking to repo B GitHub PR #18', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-url-iso', via: 'antigravity', conversation: 'conv-url-iso', agents: ['antigravity'], directOnly: true }, reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-url-iso', via: 'codex', thread: 'thread-url-iso', agents: ['codex'], directOnly: true }, reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    for (const damaged of [false, true]) {
+      const { dir, put } = fixture(t);
+      const now = Date.now();
+      const shaA = '6'.repeat(40);
+      const shaB = '7'.repeat(40);
+      const jobA = createHash('sha256').update(JSON.stringify([a.fromAgent, a.reviewer, shaA]).toLowerCase()).digest('hex');
+      const poolCfg = { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 };
+      // config.repo is OMITTED!
+      put('wake.json', JSON.stringify({ targets: [{ ...a.route, reviewPool: poolCfg }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+      put('reviews.jsonl', damaged ? '{broken\n' : '');
+      put('wake/reviews/' + a.route.name + '.json', {
+        day: new Date(now).toISOString().slice(0, 10),
+        sent: 1,
+        items: {},
+        superseded: {
+          [jobA]: { pr: 18, repo: 'owner/repo-a', currentSha: shaB, at: now - 30_000, supersededByAt: now - 1_000, aliases: { [a.reviewer]: now - 1_000 } },
+        },
+      });
+      put('handoffs/pr18-explicit-b.json', {
+        id: 'pr18-explicit-b', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review',
+        commitSha: shaA, createdAt: new Date(now - 10_000).toISOString(), goal: 'Review https://github.com/owner/repo-b/pull/18',
+      });
+
+      const [dryRow] = (await wake.pass(dir, { 'dry-run': true }, {})).report;
+      assert.deepEqual(dryRow.mail, ['pr18-explicit-b'], `${a.label}/damaged=${damaged}: saved repo-A supersession must NOT suppress untracked handoff linking to repo B PR #18 when config.repo is omitted`);
+    }
+  }
+});
