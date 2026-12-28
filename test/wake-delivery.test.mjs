@@ -7275,3 +7275,194 @@ test('regression: architectPrs tracks throttling per receipt session so switchin
     assert.equal(sends, 2, `${a.label}: Session A must not resend identical PR #801 after returning from Session B`);
   }
 });
+
+test('regression: prePool queued handoff remains visible to manual wait before ACK on Antigravity and Codex', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-pp-wait', via: 'antigravity', conversation: 'conv-pp-wait', agents: ['antigravity'], directOnly: true }, ns: ['antigravity', 'conv-pp-wait'], reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-pp-wait', via: 'codex', thread: 'thread-pp-wait', agents: ['codex'], directOnly: true }, ns: 'thread-pp-wait', reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    const { dir, put, cli } = fixture(t);
+    const now = Date.now();
+    const sha = 'b'.repeat(40);
+    const route = {
+      ...a.route,
+      reviewPool: { reviewer: a.reviewer, maxParallel: 2, base: 'origin/main', maxPerDay: 5, since: new Date(now - 10_000).toISOString() },
+    };
+    put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+    const created1 = new Date(now - 30_000).toISOString();
+    put('handoffs/pre-orig.json', { id: 'pre-orig', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: sha, createdAt: created1, goal: 'Pre-pool review awaiting ACK' });
+
+    const [p1] = (await wake.pass(dir, {}, { send: async () => ({ queued: true }) })).report;
+    assert.equal(p1.action, 'queued');
+    assert.deepEqual(p1.mail, ['pre-orig']);
+
+    // Even after unrelated agent activity, manual wait MUST still surface the unacknowledged prePool handoff.
+    put('events.jsonl', JSON.stringify({ type: 'claim_acquired', agent: a.reviewer, ts: new Date(now - 1000).toISOString() }) + '\n');
+    const outBeforeAck = cli(script, 'wait', '--agent', a.reviewer, '--max-min', '0.001');
+    assert.match(outBeforeAck, /pre-orig/, `${a.label}: manual wait must surface queued pre-pool delivery before its ACK arrives`);
+
+    // Once valid ACK arrives, manual wait must no longer report pre-orig.
+    const ack1 = 'wake-ack-' + createHash('sha256')
+      .update(JSON.stringify([a.ns, 'handoff', 'pre-orig', created1, a.fromAgent, a.reviewer]))
+      .digest('hex').slice(0, 16);
+    put(`handoffs/${ack1}.json`, { id: ack1, fromAgent: a.reviewer, toAgent: a.fromAgent, mode: 'ack', createdAt: new Date(Date.now() + 1000).toISOString(), goal: 'Received pre-orig' });
+    const outAfterAck = cli(script, 'wait', '--agent', a.reviewer, '--max-min', '0.001');
+    assert.doesNotMatch(outAfterAck, /pre-orig/, `${a.label}: manual wait must stop surfacing pre-orig once its ACK arrives`);
+  }
+});
+
+test('regression: newer same-SHA sibling is held while original prePool delivery remains queued and unacknowledged on Antigravity and Codex', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-pp-hold', via: 'antigravity', conversation: 'conv-pp-hold', agents: ['antigravity'], directOnly: true }, ns: ['antigravity', 'conv-pp-hold'], reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-pp-hold', via: 'codex', thread: 'thread-pp-hold', agents: ['codex'], directOnly: true }, ns: 'thread-pp-hold', reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    const { dir, put } = fixture(t);
+    const now = Date.now();
+    const sha = 'c'.repeat(40);
+    const route = {
+      ...a.route,
+      reviewPool: { reviewer: a.reviewer, maxParallel: 2, base: 'origin/main', maxPerDay: 5, since: new Date(now - 10_000).toISOString() },
+    };
+    put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+    const created1 = new Date(now - 30_000).toISOString();
+    put('handoffs/pre-1.json', { id: 'pre-1', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: sha, createdAt: created1, goal: 'Original pre-pool review' });
+
+    let primarySends = 0;
+    const [p1] = (await wake.pass(dir, {}, { send: async () => { primarySends++; return { queued: true }; } })).report;
+    assert.equal(p1.action, 'queued');
+    assert.deepEqual(p1.mail, ['pre-1']);
+    assert.equal(primarySends, 1);
+
+    // Newer same-SHA sibling arrives AFTER Pass 1 dispatch while pre-1 is STILL queued and unacknowledged!
+    put('handoffs/pre-2.json', { id: 'pre-2', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: sha, createdAt: new Date(Date.now() + 5000).toISOString(), goal: 'Newer same-SHA follow-up before ACK' });
+
+    const [dryHold] = (await wake.pass(dir, { 'dry-run': true }, {})).report;
+    assert.equal(dryHold.action, 'queued', `${a.label}: dry-run must hold pre-2 while pre-1 is queued`);
+    assert.deepEqual(dryHold.mail, ['pre-1']);
+
+    let poolLaunches = 0;
+    const [p2] = (await wake.pass(dir, {}, {
+      send: async () => { primarySends++; return { queued: true }; },
+      session: async () => { poolLaunches++; return JSON.stringify({ sha, verdict: 'approve', summary: 'duplicate' }); },
+    })).report;
+    assert.equal(primarySends, 1, `${a.label}: live pass must NOT dispatch newer same-SHA sibling while original pre-pool delivery is queued`);
+    assert.equal(poolLaunches, 0);
+    assert.equal(p2.action, 'queued');
+    assert.deepEqual(p2.mail, ['pre-1']);
+
+    // Even with damaged reviews.jsonl, fallbackCoverage must also hold pre-2 while pre-1 is still queued.
+    put('reviews.jsonl', '{broken\n');
+    const [pDamaged] = (await wake.pass(dir, {}, { send: async () => { primarySends++; return { queued: true }; } })).report;
+    assert.equal(primarySends, 1, `${a.label}: damaged reviews.jsonl fallbackCoverage must not dispatch pre-2 while pre-1 is queued`);
+    assert.equal(pDamaged.action, 'queued');
+    put('reviews.jsonl', '');
+
+    // Once pre-1's valid ACK arrives, the strictly newer follow-up pre-2 MUST be delivered on primary (never pool).
+    const ack1 = 'wake-ack-' + createHash('sha256')
+      .update(JSON.stringify([a.ns, 'handoff', 'pre-1', created1, a.fromAgent, a.reviewer]))
+      .digest('hex').slice(0, 16);
+    put(`handoffs/${ack1}.json`, { id: ack1, fromAgent: a.reviewer, toAgent: a.fromAgent, mode: 'ack', createdAt: new Date(Date.now() + 1000).toISOString(), goal: 'Received pre-1' });
+
+    const [p3] = (await wake.pass(dir, {}, {
+      send: async () => { primarySends++; return { queued: true }; },
+      session: async () => { poolLaunches++; return JSON.stringify({ sha, verdict: 'approve', summary: 'duplicate' }); },
+    })).report;
+    assert.equal(poolLaunches, 0);
+    assert.equal(primarySends, 2, `${a.label}: pre-2 must be delivered on primary once pre-1 ACK arrives`);
+    assert.equal(p3.action, 'queued');
+    assert.deepEqual(p3.mail, ['pre-2']);
+  }
+});
+
+test('regression: dry-run excludes recovered ACKs from unresolved fallback tracking and matches live delivery for same-SHA follow-up', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-dry-rec', via: 'antigravity', conversation: 'conv-dry-rec', agents: ['antigravity'], directOnly: true }, ns: ['antigravity', 'conv-dry-rec'], reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-dry-rec', via: 'codex', thread: 'thread-dry-rec', agents: ['codex'], directOnly: true }, ns: 'thread-dry-rec', reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    for (const mode of ['pooled', 'prePool']) {
+      const { dir, put } = fixture(t);
+      const now = Date.now();
+      const sha = mode === 'pooled' ? 'd'.repeat(40) : 'e'.repeat(40);
+      const since = mode === 'prePool' ? new Date(now - 10_000).toISOString() : undefined;
+      const route = {
+        ...a.route,
+        reviewPool: { reviewer: a.reviewer, maxParallel: 2, base: 'origin/main', maxPerDay: 1, ...(since ? { since } : {}) },
+      };
+      put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+      if (mode === 'pooled') {
+        mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+        writeFileSync(join(dir, 'wake/reviews/' + a.route.name + '.json'), JSON.stringify({ day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} }));
+      }
+      const created1 = new Date(now - 30_000).toISOString();
+      put('handoffs/unk-1.json', { id: 'unk-1', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: sha, createdAt: created1, goal: 'Ambiguous unknown fallback' });
+
+      // Pass 1: send() throws non-launch error -> item settles as state:'unknown' retaining limitFallbackId!
+      const [p1] = (await wake.pass(dir, {}, { send: async () => { throw new Error('ambiguous timeout'); } })).report;
+      assert.equal(p1.action, 'unknown');
+
+      // Agent sends valid ACK for unk-1, a newer same-SHA follow-up unk-2 arrives, and pool cap rises to 5.
+      const ack1 = 'wake-ack-' + createHash('sha256')
+        .update(JSON.stringify([a.ns, 'handoff', 'unk-1', created1, a.fromAgent, a.reviewer]))
+        .digest('hex').slice(0, 16);
+      put(`handoffs/${ack1}.json`, { id: ack1, fromAgent: a.reviewer, toAgent: a.fromAgent, mode: 'ack', createdAt: new Date(Date.now() + 1000).toISOString(), goal: 'Received unk-1' });
+      put('handoffs/unk-2.json', { id: 'unk-2', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: sha, createdAt: new Date(Date.now() + 5000).toISOString(), goal: 'Same-SHA follow-up after ACK' });
+      put('wake.json', JSON.stringify({
+        targets: [{ ...route, reviewPool: { ...route.reviewPool, maxPerDay: 5 } }],
+        options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 },
+      }));
+
+      // Dry-run MUST exclude the recovered ACK from unresolvedLimitFallbacks and plan delivery of unk-2!
+      const [dryRow] = (await wake.pass(dir, { 'dry-run': true }, {})).report;
+      assert.equal(dryRow.action, 'send', `${a.label}/${mode}: dry-run must plan delivery of unk-2 after recovered ACK instead of reporting no work`);
+      assert.deepEqual(dryRow.mail, ['unk-2'], `${a.label}/${mode}: dry-run must match live pass mail list`);
+      assert.equal((dryRow.reviews ?? []).find(r => r.sha === sha)?.state, 'primary');
+
+      // Also verify damaged reviews.jsonl dry-run parity!
+      put('reviews.jsonl', '{broken\n');
+      const [dryDamaged] = (await wake.pass(dir, { 'dry-run': true }, {})).report;
+      assert.equal(dryDamaged.action, 'send', `${a.label}/${mode}: damaged reviews.jsonl dry-run must also exclude recovered ACK from unresolvedFallbacks`);
+      assert.deepEqual(dryDamaged.mail, ['unk-2']);
+      put('reviews.jsonl', '');
+
+      // Live pass MUST agree with dry-run: deliver unk-2 on primary with zero pool launches.
+      let poolLaunches = 0;
+      const [liveRow] = (await wake.pass(dir, {}, {
+        send: async () => ({ queued: true }),
+        session: async () => { poolLaunches++; return JSON.stringify({ sha, verdict: 'approve', summary: 'duplicate' }); },
+      })).report;
+      assert.equal(poolLaunches, 0);
+      assert.equal(liveRow.action, 'queued');
+      assert.deepEqual(liveRow.mail, ['unk-2']);
+    }
+  }
+});

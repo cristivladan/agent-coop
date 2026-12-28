@@ -1247,6 +1247,62 @@ function supersededNotice(jobs) {
   return superseded.length ? 'Superseded stale review skipped · ' + superseded.join(', ') : '';
 }
 
+function recoverAckedLimitFallbacks(dir, memory, receiptTarget, snapshot, now) {
+  const recovered = [];
+  if (!memory?.items || typeof memory.items !== 'object' || Array.isArray(memory.items)) return recovered;
+  const snapshotAcks = new Map(snapshot.handoffs.filter(h => h.mode === 'ack').map(h => [h.id, h]));
+  for (const [ack, item] of Object.entries(memory.items)) {
+    if (!item || typeof item.limitFallbackId !== 'string' || !item.limitFallbackId) continue;
+    if (item.state === 'failed' || (item.state === 'stuck' && !item.queued)) continue;
+    let accepted = item.state === 'confirmed';
+    let replyAt = NaN;
+    if (!accepted) {
+      const reply = resolveLiveAck(dir, ack, snapshotAcks, snapshot.handoffPaths);
+      replyAt = reply ? Date.parse(reply.createdAt) : NaN;
+      const minAt = Number.isFinite(item.at) ? item.at : (Number.isFinite(item.created) ? item.created : -Infinity);
+      accepted = Boolean(reply && reply.fromAgent === item.to && reply.toAgent === item.from
+        && Number.isFinite(replyAt) && replyAt >= minAt);
+    }
+    if (!accepted) continue;
+    const acceptAt = Number.isFinite(item.at) && item.at > 0
+      ? item.at
+      : (Number.isFinite(item.confirmedAt) && item.confirmedAt > 0
+        ? item.confirmedAt
+        : (Number.isFinite(replyAt) && replyAt > 0 ? replyAt : now));
+    const entrySession = typeof item.session === 'string' && item.session
+      ? item.session
+      : (receiptMatchesSession(ack, item, receiptTarget) ? receiptSessionId(receiptTarget) : null);
+    recovered.push({ ack, id: item.limitFallbackId, at: acceptAt, session: entrySession });
+  }
+  return recovered;
+}
+
+function buildConfirmedLimitInfo(memory, recoveredAckLimits, now) {
+  const confirmedLimitAt = Number.isFinite(memory?.pendingLimitAcceptedAt) && memory.pendingLimitAcceptedAt > 0
+    ? memory.pendingLimitAcceptedAt
+    : Number.isFinite(memory?.at) && memory.at > 0 ? memory.at : now;
+  let confirmedLimitIds = memory?.pendingLimitAccepted?.length ? new Set(memory.pendingLimitAccepted) : null;
+  let confirmedLimitMeta = memory?.pendingLimitAcceptedMeta ? { ...memory.pendingLimitAcceptedMeta } : null;
+  const recoveredAckIds = recoveredAckLimits.length ? new Set(recoveredAckLimits.map(r => r.ack)) : null;
+  if (recoveredAckLimits.length) {
+    confirmedLimitIds ??= new Set();
+    confirmedLimitMeta ??= {};
+    for (const r of recoveredAckLimits) {
+      confirmedLimitIds.add(r.id);
+      const prev = confirmedLimitMeta[r.id];
+      const next = prev ? { ...(Number.isFinite(prev.at) ? { at: prev.at } : {}), ...(prev.sessions ? { sessions: { ...prev.sessions } } : {}) } : {};
+      if (r.session) {
+        next.sessions ??= {};
+        next.sessions[r.session] = Math.max(next.sessions[r.session] ?? 0, r.at);
+      } else {
+        next.at ??= r.at;
+      }
+      confirmedLimitMeta[r.id] = next;
+    }
+  }
+  return { confirmedLimitIds, confirmedLimitAt, confirmedLimitMeta, recoveredAckIds };
+}
+
 export async function pass(dir, flags, { workers, send = deliver, tasks, session, listPrs } = {}) {
   const syncOpts = flags.sync ? {
     stateDir: dir,
@@ -1299,33 +1355,7 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
       // Earlier routes and the GitHub lookup may have taken time. Recheck
       // the verdict log immediately before recovering ACKs, scheduling, or enqueuing this route.
       const snapshot = wakeSnapshot(dir, initial);
-      const snapshotAcks = new Map(snapshot.handoffs.filter(h => h.mode === 'ack').map(h => [h.id, h]));
-      const recoveredAckLimits = [];
-      if (memory?.items && typeof memory.items === 'object' && !Array.isArray(memory.items)) {
-        for (const [ack, item] of Object.entries(memory.items)) {
-          if (!item || typeof item.limitFallbackId !== 'string' || !item.limitFallbackId) continue;
-          if (item.state === 'failed' || item.state === 'stuck') continue;
-          let accepted = item.state === 'confirmed';
-          let replyAt = NaN;
-          if (!accepted) {
-            const reply = resolveLiveAck(dir, ack, snapshotAcks, snapshot.handoffPaths);
-            replyAt = reply ? Date.parse(reply.createdAt) : NaN;
-            const minAt = Number.isFinite(item.at) ? item.at : (Number.isFinite(item.created) ? item.created : -Infinity);
-            accepted = Boolean(reply && reply.fromAgent === item.to && reply.toAgent === item.from
-              && Number.isFinite(replyAt) && replyAt >= minAt);
-          }
-          if (!accepted) continue;
-          const acceptAt = Number.isFinite(item.at) && item.at > 0
-            ? item.at
-            : (Number.isFinite(item.confirmedAt) && item.confirmedAt > 0
-              ? item.confirmedAt
-              : (Number.isFinite(replyAt) && replyAt > 0 ? replyAt : now));
-          const entrySession = typeof item.session === 'string' && item.session
-            ? item.session
-            : (receiptMatchesSession(ack, item, receiptTarget) ? receiptSessionId(receiptTarget) : null);
-          recoveredAckLimits.push({ ack, id: item.limitFallbackId, at: acceptAt, session: entrySession });
-        }
-      }
+      const recoveredAckLimits = recoverAckedLimitFallbacks(dir, memory, receiptTarget, snapshot, now);
       let pendingLimitFlushFailed = false;
       // Flush any limit-fallback acceptances recovered from memory after a prior review-ledger write failure
       // or a pre-settlement crash whose primary delivery was subsequently confirmed by a valid ACK.
@@ -1349,34 +1379,18 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
           pendingLimitFlushFailed = true;
         }
       }
-      let confirmedLimitIds = memory?.pendingLimitAccepted?.length ? new Set(memory.pendingLimitAccepted) : null;
-      let confirmedLimitMeta = memory?.pendingLimitAcceptedMeta ? { ...memory.pendingLimitAcceptedMeta } : null;
-      if (recoveredAckLimits.length) {
-        confirmedLimitIds ??= new Set();
-        confirmedLimitMeta ??= {};
-        for (const r of recoveredAckLimits) {
-          confirmedLimitIds.add(r.id);
-          const prev = confirmedLimitMeta[r.id];
-          const next = prev ? { ...(Number.isFinite(prev.at) ? { at: prev.at } : {}), ...(prev.sessions ? { sessions: { ...prev.sessions } } : {}) } : {};
-          if (r.session) {
-            next.sessions ??= {};
-            next.sessions[r.session] = Math.max(next.sessions[r.session] ?? 0, r.at);
-          } else {
-            next.at ??= r.at;
-          }
-          confirmedLimitMeta[r.id] = next;
-        }
-      }
+      const { confirmedLimitIds, confirmedLimitAt, confirmedLimitMeta, recoveredAckIds } = buildConfirmedLimitInfo(memory, recoveredAckLimits, now);
       const routing = snapshot.reviewError ? { ...target, reviewPool: undefined } : target;
       const fallbackCoverage = snapshot.reviewError && target.reviewPool && receiptTarget
-        ? readSessionFallbackCoverage(dir, target, receiptTarget, confirmedLimitMeta, memory?.items ?? {}, now)
+        ? readSessionFallbackCoverage(dir, target, receiptTarget, confirmedLimitMeta, memory?.items ?? {}, now, recoveredAckIds)
         : null;
       const board = splitForDelivery(dir, snapshot, routing, now, options, openPrHeads, config.repo, fallbackCoverage);
       if (pendingLimitFlushFailed) board.reviewError ??= 'Review state update failed for ' + target.name;
       const reviews = routing.reviewPool && !(architectConflict && target.architect)
         ? scheduleReviews({ dir, cwd: resolve(flags.cwd ?? process.cwd()), target, board,
           config, options, now, dry, tasks, session,
-          reviewOnly: Boolean(flags['review-only']), primaryReachable: canDeliver(target), confirmedLimitIds, confirmedLimitAt: fallbackAcceptedAt, confirmedLimitMeta }) : [];
+          reviewOnly: Boolean(flags['review-only']), primaryReachable: canDeliver(target),
+          confirmedLimitIds, confirmedLimitAt, confirmedLimitMeta, recoveredAckIds }) : [];
       let row, attempted = false;
       if (architectConflict && target.architect) {
         row = { action: 'needs_human', why: 'multiple targets claim architect; human must decide', mail: [], prs: [] };
@@ -1697,7 +1711,19 @@ async function main(argv) {
             board = splitReviews(board, target, now, options, { onlyVerdicts: true });
             continue;
           }
-          const jobs = scheduleReviews({ dir, target, board, options, now, dry: true, tasks: new Map(), waitingFor: agents });
+          let confirmedLimitIds = null, confirmedLimitAt = now, confirmedLimitMeta = null, recoveredAckIds = null;
+          const waitReceiptTarget = receiptIdentityTarget(target);
+          if (waitReceiptTarget) {
+            try {
+              const waitMemory = readWakeMemory(join(dir, 'wake', target.name + '.json'), null);
+              const recovered = recoverAckedLimitFallbacks(dir, waitMemory, waitReceiptTarget, board, now);
+              ({ confirmedLimitIds, confirmedLimitAt, confirmedLimitMeta, recoveredAckIds } = buildConfirmedLimitInfo(waitMemory, recovered, now));
+            } catch { /* Handled by scheduleReviews / splitForDelivery above. */ }
+          }
+          const jobs = scheduleReviews({
+            dir, target, board, options, now, dry: true, tasks: new Map(), waitingFor: agents,
+            confirmedLimitIds, confirmedLimitAt, confirmedLimitMeta, recoveredAckIds,
+          });
           const warning = board.reviewError || reviewAttention(board, jobs);
           if (warning) warnings.push(warning);
           delete board.reviewError;

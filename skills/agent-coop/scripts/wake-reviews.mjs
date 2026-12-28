@@ -513,6 +513,14 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
         if (fallbackCoverage.ledgerInvalid) continue;
         const jid = createHash('sha256').update(job.id).digest('hex');
         if (fallbackCoverage.heldJobs?.has(jid) || fallbackCoverage.unresolvedFallbacks?.has(jid)) continue;
+        const hasDispatched = trackedItems && typeof ackFor === 'function'
+          && job.handoffs.some(h => {
+            const ack = ackFor(h);
+            return ack && Object.hasOwn(trackedItems, ack)
+              && !isUndeliveredReceipt(trackedItems[ack])
+              && !fallbackCoverage.recoveredAckIds?.has(ack);
+          });
+        if (hasDispatched) continue;
         const coveredAt = fallbackCoverage.sessionAccepted?.get(jid);
         if (Number.isFinite(coveredAt)) {
           const uncovered = job.handoffs.filter(h => Date.parse(h.createdAt) > coveredAt);
@@ -754,7 +762,7 @@ function limitAcceptedInfo(entry, sessionId) {
 }
 
 /** Read session-scoped fallback coverage so damaged reviews.jsonl never resends already-covered siblings. */
-export function readSessionFallbackCoverage(dir, target, receiptTarget, confirmedLimitMeta = null, items = {}, now = Date.now()) {
+export function readSessionFallbackCoverage(dir, target, receiptTarget, confirmedLimitMeta = null, items = {}, now = Date.now(), recoveredAckIds = null) {
   const sessionId = receiptSessionId(receiptTarget);
   if (!sessionId || !target?.reviewPool) return null;
   let state;
@@ -783,22 +791,30 @@ export function readSessionFallbackCoverage(dir, target, receiptTarget, confirme
   const unresolvedFallbacks = new Set();
   for (const [ack, item] of Object.entries(items ?? {})) {
     if (isUndeliveredReceipt(item)) continue;
+    const recovered = Boolean(recoveredAckIds?.has(ack));
     if (typeof item.limitFallbackId === 'string' && item.limitFallbackId
         && (item.session === sessionId || (!item.session && receiptMatchesSession(ack, item, receiptTarget)))) {
-      if (item.state === 'confirmed') {
+      if (item.state === 'confirmed' || recovered) {
         const at = Number.isFinite(item.at) && item.at > 0
           ? item.at
-          : (Number.isFinite(item.confirmedAt) && item.confirmedAt > 0 ? item.confirmedAt : now);
+          : (Number.isFinite(item.confirmedAt) && item.confirmedAt > 0 ? item.confirmedAt : (recovered ? null : now));
         recordMax(item.limitFallbackId, at);
       } else if (item.state !== 'reviewed') {
         unresolvedFallbacks.add(item.limitFallbackId);
       }
     }
   }
-  return { sessionAccepted, heldJobs, unresolvedFallbacks, poolReviewer: reviewerFor(target), authorAliases: target.reviewPool?.authorAliases };
+  return {
+    sessionAccepted,
+    heldJobs,
+    unresolvedFallbacks,
+    ...(recoveredAckIds?.size ? { recoveredAckIds } : {}),
+    poolReviewer: reviewerFor(target),
+    authorAliases: target.reviewPool?.authorAliases,
+  };
 }
 
-function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, tasks, session = reviewSession, waitingFor, reviewOnly = false, primaryReachable = true, confirmedLimitIds = null, confirmedLimitAt = null, confirmedLimitMeta = null }) {
+function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, tasks, session = reviewSession, waitingFor, reviewOnly = false, primaryReachable = true, confirmedLimitIds = null, confirmedLimitAt = null, confirmedLimitMeta = null, recoveredAckIds = null }) {
   const home = join(dir, 'wake', 'reviews');
   const file = join(home, target.name + '.json');
   const state = loadJobs(file);
@@ -814,14 +830,15 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
   const confirmedItemLimitFallbacks = new Map();
   for (const [ack, item] of Object.entries(previous.items ?? {})) {
     if (isUndeliveredReceipt(item)) continue;
-    dispatchedAcks.add(ack);
+    const recovered = Boolean(recoveredAckIds?.has(ack));
+    if (!recovered) dispatchedAcks.add(ack);
     if (sessionId && typeof item.limitFallbackId === 'string' && item.limitFallbackId
         && (item.session === sessionId || (!item.session && receiptMatchesSession(ack, item, receiptTarget)))) {
-      if (item.state === 'confirmed') {
+      if (item.state === 'confirmed' || recovered) {
         const at = Number.isFinite(item.at) && item.at > 0
           ? item.at
-          : (Number.isFinite(item.confirmedAt) && item.confirmedAt > 0 ? item.confirmedAt : now);
-        if (!confirmedItemLimitFallbacks.has(item.limitFallbackId) || at > confirmedItemLimitFallbacks.get(item.limitFallbackId)) {
+          : (Number.isFinite(item.confirmedAt) && item.confirmedAt > 0 ? item.confirmedAt : (recovered ? null : now));
+        if (Number.isFinite(at) && (!confirmedItemLimitFallbacks.has(item.limitFallbackId) || at > confirmedItemLimitFallbacks.get(item.limitFallbackId))) {
           confirmedItemLimitFallbacks.set(item.limitFallbackId, at);
         }
       } else if (item.state !== 'reviewed') {
@@ -959,6 +976,7 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     ].filter(Number.isFinite);
     const sessionAcceptedAt = sessionTimes.length ? Math.max(...sessionTimes) : null;
     const acceptedAt = sessionAcceptedAt ?? ledgerAccepted?.at ?? pendingAccepted?.at ?? null;
+    const dispatchedByAck = sessionId && job.handoffs.some(h => dispatchedAcks.has(handoffAckId(h)));
     if (job.prePool) {
       // These requests may go to the primary, but must never start a pool
       // session or replay a launch that is still active or interrupted.
@@ -966,29 +984,51 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
         jobs.push({ ...row, jobId: id, ...knownSuperseded, state: entry.state });
       } else if (knownSuperseded) {
         jobs.push({ ...row, jobId: id, ...knownSuperseded, state: 'superseded' });
-      } else if (sessionId && unresolvedLimitFallbacks.has(id)) {
+      } else if (dispatchedByAck || (sessionId && unresolvedLimitFallbacks.has(id))) {
         jobs.push({ ...row, jobId: id, state: 'primary' });
+        // Preserve manual wait visibility while an outstanding pre-pool delivery awaits ACK.
+        if (waitingFor) {
+          const addressed = job.handoffs.filter(h => waitingFor.includes(h.toAgent));
+          const pending = (dispatchedByAck ? addressed.find(h => dispatchedAcks.has(handoffAckId(h))) : null) ?? addressed.at(-1);
+          if (pending) {
+            (board.awaitingReceipt ??= new Set()).add(pending);
+            board.handoffs.push(pending);
+          }
+        }
       } else if (sessionAcceptedAt !== null) {
         // Advancing reviewPool.since must not bypass prior session fallback coverage.
         const uncovered = job.handoffs.filter(h => Date.parse(h.createdAt) > sessionAcceptedAt);
         if (uncovered.length) {
-          board.handoffs.push(pickGroupHandoff(uncovered, previousItems, handoffAckId));
-          jobs.push({ ...row, ids: uncovered.map(h => h.id), state: 'primary', fallback: 'primary', limitFallbackId: id });
+          const chosen = waitingFor
+            ? uncovered.findLast(h => waitingFor.includes(h.toAgent))
+            : pickGroupHandoff(uncovered, previousItems, handoffAckId);
+          if (chosen) {
+            board.handoffs.push(chosen);
+            jobs.push({ ...row, ids: uncovered.map(h => h.id), state: 'primary', fallback: 'primary', limitFallbackId: id });
+          }
         }
       } else if (acceptedAt !== null && sessionId) {
-        board.handoffs.push(pickGroupHandoff(job.handoffs, previousItems, handoffAckId));
-        jobs.push({ ...row, state: 'primary', fallback: 'primary', limitFallbackId: id });
+        const chosen = waitingFor
+          ? job.handoffs.findLast(h => waitingFor.includes(h.toAgent))
+          : pickGroupHandoff(job.handoffs, previousItems, handoffAckId);
+        if (chosen) {
+          board.handoffs.push(chosen);
+          jobs.push({ ...row, state: 'primary', fallback: 'primary', limitFallbackId: id });
+        }
       } else {
-        const chosen = pickGroupHandoff(job.handoffs, previousItems, handoffAckId);
-        board.handoffs.push(chosen);
-        if (sessionId) (board.fallbackLimitIds ??= new Map()).set(chosen.id, id);
+        const chosen = waitingFor
+          ? job.handoffs.findLast(h => waitingFor.includes(h.toAgent))
+          : pickGroupHandoff(job.handoffs, previousItems, handoffAckId);
+        if (chosen) {
+          board.handoffs.push(chosen);
+          if (sessionId && !waitingFor) (board.fallbackLimitIds ??= new Map()).set(chosen.id, id);
+        }
       }
       continue;
     }
     jobs.push(row);
     // Never re-run an already accepted or ambiguous parent-thread delivery for the current session,
     // including unresolved fallback intents whose original handoff disappeared or was ACKed mid-pass.
-    const dispatchedByAck = sessionId && job.handoffs.some(h => dispatchedAcks.has(handoffAckId(h)));
     if (dispatchedByAck || (sessionId && unresolvedLimitFallbacks.has(id))) {
       row.state = 'primary';
       // Queue acceptance prevents another launch. A manual wait still
