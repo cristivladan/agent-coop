@@ -462,16 +462,39 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     anchorCache.set(id, info);
     return info;
   };
-  const isPreCutoverSuperseded = (h, id, jid, sha, created) => {
+  const isSameAuthorLiveHead = (newer, alias, allowedSenders, expectedAuthor, currentSha, minCreated, prNum) => {
+    if (!reviewable(newer) || newer.toAgent !== alias) return false;
+    if (!allowedSenders.has(newer.fromAgent.toLowerCase())) return false;
+    if (newer.commitSha.toLowerCase() !== currentSha) return false;
+    const nCreated = Date.parse(newer.createdAt);
+    if (!(nCreated > cutoff) || !(nCreated > minCreated)) return false;
+    const ni = reviewIdentity(newer, target, board.reviewed, fallbackCoverage?.authorAliases);
+    if (ni.mismatch || ni.author.toLowerCase() !== expectedAuthor.toLowerCase()) return false;
+    const nhi = handoffPrInfo(newer, false, repo);
+    return nhi.kind === 'pr' && nhi.pr === prNum;
+  };
+  const isPreCutoverSuperseded = (h, author, id, jid, sha, created) => {
     if (!hasPool || fallbackCoverage?.ledgerInvalid) return false;
     const saved = jid ? (persistedSuperseded?.[jid] ?? fallbackCoverage?.superseded?.[jid] ?? null) : null;
     const anchors = getGroupAnchors(id);
     const hi = handoffPrInfo(h, Boolean(saved || anchors.explicitByPr.size > 0), repo);
     if (hi.kind === 'conflict') return false;
+    if (hi.kind === 'none' && (anchors.hasConflict || anchors.allPrs.size > 1)) return false;
     if (saved) {
-      const savedRec = savedEntryForPr(saved, hi.kind === 'pr' ? hi.pr : null, hi.kind === 'text-pr' ? new Set([hi.pr]) : null);
+      const savedRec = hi.kind === 'pr'
+        ? savedEntryForPr(saved, hi.pr, null)
+        : hi.kind === 'text-pr'
+          ? savedEntryForPr(saved, null, new Set([hi.pr]))
+          : savedEntryForPr(saved, null, anchors.allPrs.size ? anchors.allPrs : null);
       const supCutoff = (savedRec && openPrHeads?.get(savedRec.pr) !== sha) ? savedAliasCutoff(savedRec, h.toAgent) : null;
-      if (Number.isFinite(supCutoff) && (hi.kind === 'pr' ? created : 0) < supCutoff) return true;
+      if (Number.isFinite(supCutoff)) {
+        const sameAliasExplicit = (anchors.explicitByPr.get(savedRec.pr) ?? []).filter(a => a.toAgent === h.toAgent);
+        const explicitTs = Math.max(
+          hi.kind === 'pr' ? created : 0,
+          ...sameAliasExplicit.map(a => Date.parse(a.createdAt) || 0),
+        );
+        if (explicitTs < supCutoff) return true;
+      }
     }
     let livePr = null;
     if (hi.kind === 'pr') livePr = hi.pr;
@@ -487,15 +510,9 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
           ? Math.max(created, ...sameAliasAnchors.map(a => Date.parse(a.createdAt) || 0))
           : (sameAliasAnchors.length ? Math.max(...sameAliasAnchors.map(a => Date.parse(a.createdAt) || 0)) : created);
         const allowedSenders = new Set([h.fromAgent.toLowerCase(), ...sameAliasAnchors.map(a => a.fromAgent.toLowerCase())]);
-        if (board.handoffs.some(newer => {
-          if (!reviewable(newer) || newer.toAgent !== h.toAgent) return false;
-          if (!allowedSenders.has(newer.fromAgent.toLowerCase())) return false;
-          if (newer.commitSha.toLowerCase() !== currentSha) return false;
-          const nCreated = Date.parse(newer.createdAt);
-          if (!(nCreated > cutoff) || !(nCreated > aliasLatest)) return false;
-          const nhi = handoffPrInfo(newer, false, repo);
-          return nhi.kind === 'pr' && nhi.pr === livePr;
-        })) return true;
+        if (board.handoffs.some(newer => isSameAuthorLiveHead(newer, h.toAgent, allowedSenders, author, currentSha, aliasLatest, livePr))) {
+          return true;
+        }
       }
     }
     return false;
@@ -551,7 +568,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
           confirmedThrough.set(id, Math.max(confirmedThrough.get(id) ?? 0, sentAt));
           return false;
         }
-        if (isPreCutoverSuperseded(h, id, jid, sha, created)) return false;
+        if (isPreCutoverSuperseded(h, author, id, jid, sha, created)) return false;
         if (isTrackedDispatched(h)) {
           if (waitingFor?.includes(h.toAgent)) awaitingReceipt.add(h);
           preCutoverReview.set(h, id);
@@ -587,7 +604,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
       }
       if (waitingFor?.includes(h.toAgent) && isTrackedDispatched(h)
           && !fallbackCoverage?.ledgerInvalid && !fallbackCoverage?.heldJobs?.has(jid)
-          && !isPreCutoverSuperseded(h, id, jid, sha, created)) {
+          && !isPreCutoverSuperseded(h, author, id, jid, sha, created)) {
         awaitingReceipt.add(h);
         preCutoverReview.set(h, id);
         return true;
@@ -674,16 +691,9 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
               const aliasLatest = candExplicit.has(alias)
                 ? candExplicit.get(alias)
                 : Math.max(...aliasOrigs.map(orig => Date.parse(orig.createdAt) || 0));
+              const allowedSenders = new Set(aliasOrigs.map(orig => orig.fromAgent.toLowerCase()));
               const newerHeadTimes = board.handoffs
-                .filter(h => {
-                  if (!reviewable(h) || h.toAgent !== alias) return false;
-                  if (!aliasOrigs.some(orig => orig.fromAgent.toLowerCase() === h.fromAgent.toLowerCase())) return false;
-                  if (h.commitSha.toLowerCase() !== currentSha) return false;
-                  const created = Date.parse(h.createdAt);
-                  if (!(created > cutoff) || !(created > aliasLatest)) return false;
-                  const hi = handoffPrInfo(h, false, repo);
-                  return hi.kind === 'pr' && hi.pr === candPr;
-                })
+                .filter(h => isSameAuthorLiveHead(h, alias, allowedSenders, job.author, currentSha, aliasLatest, candPr))
                 .map(h => Date.parse(h.createdAt) || 0);
               if (newerHeadTimes.length > 0) candLive.set(alias, Math.max(...newerHeadTimes));
             }
@@ -765,10 +775,10 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
           if (canPersistAck && otherAckPrs.size > 0) {
             for (const otherPr of otherAckPrs) evalPrScope(otherPr, ackOnly, true);
           }
-        } else if (!activeConflict && activePrs.size > 1 && activeKnownPrs.size >= 1) {
-          // Multiple distinct PRs simultaneously active on the same SHA: evaluate every known explicit/persisted PR
-          // independently against live HEADs and saved byPr coverage so stale PR requests never replay over valid
-          // sibling PRs, text-only follow-ups (even after pre-cutover ACK or revert clearing byPr), or plain follow-ups.
+        } else if ((activePrs.size > 1 || activeConflict) && activeKnownPrs.size >= 1) {
+          // Multiple distinct PRs (or a conflicting multi-PR sibling) simultaneously active on the same SHA:
+          // evaluate every known explicit/persisted PR independently against live HEADs and saved byPr coverage
+          // so stale PR requests never replay over valid sibling PRs, text-only/plain follow-ups, or conflicts.
           const otherAckPrs = new Set();
           const ackOnly = [];
           for (const h of job.allHandoffs) {
@@ -792,7 +802,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
           for (let idx = 0; idx < job.handoffs.length; idx++) {
             const h = job.handoffs[idx];
             const hi = activeInfos[idx];
-            if (hi.kind === 'none' || (hi.kind === 'text-pr' && !knownExplicitPrs.has(hi.pr))) {
+            if (hi.kind === 'conflict' || hi.kind === 'none' || (hi.kind === 'text-pr' && !knownExplicitPrs.has(hi.pr))) {
               remaining.push(h);
               continue;
             }
@@ -811,8 +821,12 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
           } else if (remaining.length < job.handoffs.length) {
             job.handoffs = remaining;
             job.created = Date.parse(job.handoffs[0].createdAt);
-            const remPrs = new Set(remaining.map(h => handoffPrInfo(h, activeHasExplicit, repo).pr).filter(Boolean));
-            if (remPrs.size === 1) {
+            const remInfos = remaining.map(h => handoffPrInfo(h, activeHasExplicit, repo));
+            const remHasConflict = remInfos.some(i => i.kind === 'conflict');
+            const remPrs = new Set(remInfos.filter(i => i.kind === 'pr' || i.kind === 'text-pr').map(i => i.pr));
+            if (remHasConflict) {
+              prHandoffs = remaining;
+            } else if (remPrs.size === 1) {
               const [remPr] = remPrs;
               const remSet = new Set(remaining);
               prHandoffs = groupAll.filter(h => {
@@ -820,19 +834,26 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
                 const hi = handoffPrInfo(h, true, repo);
                 return (hi.kind === 'pr' || hi.kind === 'text-pr') && hi.pr === remPr;
               });
+            } else {
+              prHandoffs = groupAll;
             }
           }
-        } else if (canPersistAck && activePrs.size === 0) {
-          // Active plain follow-up(s) alongside multiple acknowledged PRs: persist/clear each acknowledged PR independently.
-          const ackOnly = job.allHandoffs.filter(h => !activeSet.has(h));
-          if (ackOnly.length > 1) {
-            const ackExplicitPrs = new Set();
-            for (const h of ackOnly) {
-              const hi = handoffPrInfo(h, true, repo);
-              if (hi.kind === 'pr') ackExplicitPrs.add(hi.pr);
-            }
-            if (ackExplicitPrs.size > 1) {
-              for (const candPr of ackExplicitPrs) evalPrScope(candPr, ackOnly, true);
+        } else if (!activeConflict && activePrs.size === 0) {
+          // Active plain follow-up(s): retain any pre-cutover explicit PR anchor on the same SHA,
+          // and persist/clear each acknowledged explicit PR independently when multiple exist.
+          if (preOnly.length > 0) prHandoffs = groupAll;
+          if (canPersistAck) {
+            const ackOnly = job.allHandoffs.filter(h => !activeSet.has(h));
+            if (ackOnly.length > 0) {
+              const ackExplicitPrs = new Set();
+              for (const h of ackOnly) {
+                const hi = handoffPrInfo(h, true, repo);
+                if (hi.kind === 'pr') ackExplicitPrs.add(hi.pr);
+              }
+              const groupPrs = new Set([...ackExplicitPrs, ...anchors.explicitByPr.keys()]);
+              if (ackExplicitPrs.size > 1 || (ackExplicitPrs.size === 1 && (groupPrs.size > 1 || anchors.hasConflict))) {
+                for (const candPr of ackExplicitPrs) evalPrScope(candPr, ackOnly, true);
+              }
             }
           }
         }
@@ -879,16 +900,9 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
               const aliasLatest = explicitByAlias.has(alias)
                 ? explicitByAlias.get(alias)
                 : Math.max(...aliasOrigs.map(orig => Date.parse(orig.createdAt) || 0));
+              const allowedSenders = new Set(aliasOrigs.map(orig => orig.fromAgent.toLowerCase()));
               const newerHeadTimes = board.handoffs
-                .filter(h => {
-                  if (!reviewable(h) || h.toAgent !== alias) return false;
-                  if (!aliasOrigs.some(orig => orig.fromAgent.toLowerCase() === h.fromAgent.toLowerCase())) return false;
-                  if (h.commitSha.toLowerCase() !== currentSha) return false;
-                  const created = Date.parse(h.createdAt);
-                  if (!(created > cutoff) || !(created > aliasLatest)) return false;
-                  const hi = handoffPrInfo(h, false, repo);
-                  return hi.kind === 'pr' && hi.pr === pr;
-                })
+                .filter(h => isSameAuthorLiveHead(h, alias, allowedSenders, job.author, currentSha, aliasLatest, pr))
                 .map(h => Date.parse(h.createdAt) || 0);
               if (newerHeadTimes.length > 0) {
                 liveSupersededAliases.set(alias, Math.max(...newerHeadTimes));
