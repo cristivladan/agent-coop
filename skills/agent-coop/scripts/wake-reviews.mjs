@@ -253,18 +253,38 @@ const handoffKey = h => deliveryKey({ id: h.id, from: h.fromAgent, to: h.toAgent
 /** Collect PR numbers mentioned in text (`PR #1151`, `PR#1151`, `PR-1151`, `PR #1151 and #1152`, `/pull/1151`). */
 function textPrNumbers(text, { includeBareHash = false } = {}) {
   const found = new Set();
+  // Strip GitHub repo prefix first so `/pull/<N>` never reads an owner/repo named `pull/<N>`,
+  // then extract `/pull/<N>` references before stripping general URLs, CLI repo args, and paths.
+  const withoutGhRepo = text.replace(/\bgithub\.com\/[^/\s#?]+\/[^/\s#?]+/gi, ' ');
+  for (const [, num] of withoutGhRepo.matchAll(/\/pull\/(\d+)\b/gi)) {
+    const n = Number(num);
+    if (Number.isInteger(n) && n > 0) found.add(n);
+  }
+  const prSeg = /^(?:prs?[-\s#]?|#)?\d+$/i;
   const freeText = text
-    .replace(/\bgithub\.com\/[^/\s#?]+\/[^/\s#?]+/gi, ' ')
-    .replace(/(?<![\w/.-])[a-z0-9_.-]+\/[a-z0-9_.-]+#\d+\b/gi, ' ');
+    .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>()[\]{}]+/gi, ' ')
+    .replace(/\bgithub\.com\/[^\s"'`<>()[\]{}]+/gi, ' ')
+    .replace(/(?<![\w/.-])[a-z0-9_.-]+\/[a-z0-9_.-]+#\d+\b/gi, ' ')
+    .replace(/(?:^|[\s"'`(])(?:--[Rr][Ee][Pp][Oo](?:=|\s+)|-R(?:=|\s*))['"]?[^/\s'");]+(?:\/[^/\s'");]+)+['"]?/g, ' ')
+    .replace(/[A-Za-z0-9_#.-]*\/[A-Za-z0-9_#./-]*/g, (m, offset, str) => {
+      if (m === '/') return m;
+      const trail = m.match(/\.+$/)?.[0] ?? '';
+      const core = trail ? m.slice(0, -trail.length) : m;
+      const parts = core.split('/');
+      if (parts.some(p => !p)) return ' ' + trail;
+      const after = str.slice(offset + m.length);
+      const isPrList = parts.every((seg, i) => prSeg.test(seg)
+        || (i === parts.length - 1 && !trail && (
+          (/^prs?$/i.test(seg) && /^[-\s#]*\d+\b/.test(after))
+          || (/^pull$/i.test(seg) && /^\s+requests?[-\s#]*\d+\b/i.test(after))
+        )));
+      return isPrList ? m : (' ' + trail);
+    });
   for (const [span] of freeText.matchAll(/\b(?:PRs?|pull\s+requests?)[-\s#]*\d+(?:\s*(?:[,\/&+;–—-]|\band\b|\bor\b)(?:\s*(?:,|and\b|or\b))*\s*#?\d+)*/gi)) {
     for (const [, num] of span.matchAll(/#?(\d+)\b/g)) {
       const n = Number(num);
       if (Number.isInteger(n) && n > 0) found.add(n);
     }
-  }
-  for (const [, num] of freeText.matchAll(/\/pull\/(\d+)\b/gi)) {
-    const n = Number(num);
-    if (Number.isInteger(n) && n > 0) found.add(n);
   }
   if (includeBareHash) {
     for (const [, num] of freeText.matchAll(/(?<![A-Za-z0-9_])#(\d+)\b/g)) {

@@ -13593,3 +13593,64 @@ test('regression: slash-separated multi-PR syntax (PR8/PR9 and PR18/PR19) remain
     }
   }
 });
+
+test('regression: repository arguments, URLs, and file/ref paths like --repo owner/pr2 or src/pr2/index.mjs are excluded from free-text PR extraction so merged PR #18 resolves cleanly', async (t) => {
+  const { extractPrNumber } = await import('../skills/agent-coop/scripts/wake-reviews.mjs');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  assert.equal(extractPrNumber({ id: 'pr18-review', goal: 'Review PR #18', verifyCmd: 'gh pr view 18 --repo owner/pr2' }), 18);
+  assert.equal(extractPrNumber({ id: 'pr18-review', goal: 'Review PR #18', verifyCmd: 'gh pr view 18 -R owner/pr2' }), 18);
+  assert.equal(extractPrNumber({ id: 'pr18-review', goal: 'Review PR #18', verifyCmd: 'gh pr view 18 --repo=pr2/pr3' }), 18);
+  assert.equal(extractPrNumber({ id: 'pr18-review', goal: 'Review PR #18', verifyCmd: 'gh pr view 18 --repo github.com/pr2/pr3' }), 18);
+  assert.equal(extractPrNumber({ id: 'pr18-review', goal: 'Review PR #18 in owner/pr2' }), 18);
+  assert.equal(extractPrNumber({ id: 'pr18-review', goal: 'Review pr2/pr3#18' }), 18);
+  assert.equal(extractPrNumber({ id: 'pr18-review', goal: 'Review PR #18 touching src/pr2/index.mjs, refs/heads/pr3, /tmp/pr4, pr5/, and https://example.com/pr6' }), 18);
+  assert.equal(extractPrNumber({ id: 'pr18-review', goal: 'Review https://github.com/owner/pr2/pull/18#99' }), 18);
+  assert.equal(extractPrNumber({ id: 'pr8-multi', goal: 'Review PR8/PR9' }), null);
+  assert.equal(extractPrNumber({ id: 'pr18-multi', goal: 'Review PR18/PR19.' }), null);
+  assert.equal(extractPrNumber({ id: 'pr8-multi', goal: 'Review PR 8/PR 9' }), null);
+  assert.equal(extractPrNumber({ id: 'pr8-multi', goal: 'Review PR #8/PR #9' }), null);
+  assert.equal(extractPrNumber({ id: 'pr8-multi', goal: 'Review PR#8/PR#9' }), null);
+  assert.equal(extractPrNumber({ id: 'pr8-multi', goal: 'Review PR-8/PR-9' }), null);
+  assert.equal(extractPrNumber({ id: 'pr8-multi', goal: 'Review PR 8/9' }), null);
+  assert.equal(extractPrNumber({ id: 'pr8-multi', goal: 'Review PR 8/pull request 9' }), null);
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-repo-arg', via: 'antigravity', conversation: 'conv-repo-arg', agents: ['antigravity'], directOnly: true }, reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-repo-arg', via: 'codex', thread: 'thread-repo-arg', agents: ['codex'], directOnly: true }, reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  const cases = [
+    { repo: 'owner/pr2', verifyCmd: 'gh pr view 18 --repo owner/pr2' },
+    { repo: 'owner/pr2', verifyCmd: 'gh pr view 18 -R owner/pr2' },
+    { repo: 'pr2/pr3', verifyCmd: 'gh pr view 18 --repo=pr2/pr3' },
+    { repo: 'owner/repo', verifyCmd: 'node src/pr2/check.mjs && git diff refs/heads/pr3 /tmp/pr4' },
+  ];
+
+  for (const a of adapters) {
+    for (const c of cases) {
+      const { dir, put } = fixture(t);
+      const now = Date.now();
+      const shaA = '3'.repeat(40);
+      const poolCfg = { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 };
+      put('wake.json', JSON.stringify({ repo: c.repo, targets: [{ ...a.route, reviewPool: poolCfg }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+      put('wake/reviews/' + a.route.name + '.json', { day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} });
+      put('handoffs/pr18-review.json', {
+        id: 'pr18-review', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review',
+        commitSha: shaA, createdAt: new Date(now - 10_000).toISOString(),
+        goal: 'Review PR #18', verifyCmd: c.verifyCmd,
+      });
+
+      const [dryRow] = (await wake.pass(dir, { 'dry-run': true }, {
+        listPrs: async () => [{ number: 18, state: 'MERGED', headRefOid: shaA, mergedAt: new Date(now - 5_000).toISOString() }],
+      })).report;
+      assert.deepEqual(dryRow.mail, [], `${a.label} (${c.verifyCmd}): merged PR #18 must resolve cleanly instead of conflicting with repo/path name`);
+    }
+  }
+});
