@@ -250,20 +250,30 @@ function reviewable(h) {
 
 const handoffKey = h => deliveryKey({ id: h.id, from: h.fromAgent, to: h.toAgent, created: Date.parse(h.createdAt) });
 
+const fullPrUrlRe = /(?:https?:\/\/[^/\s#?]+|\bgithub\.com)\/[^/\s#?]+\/[^/\s#?]+\/pull\/(\d+)(?=$|[\s"'`<>()[\]{},;?#]|\.(?=$|[\s"'`<>()[\]{},;?#])|\/(?=$|[\s"'`<>()[\]{},;?#])|\/(?:files|commits|checks|changes|conflicts)(?=$|[\s"'`<>()[\]{},;?#\/]|\.(?=$|[\s"'`<>()[\]{},;?#])))/gi;
+const standalonePullRe = /(?<![A-Za-z0-9_./-])\/pull\/(\d+)(?=$|[\s"'`<>()[\]{},;?#]|\.(?=$|[\s"'`<>()[\]{},;?#])|\/(?=$|[\s"'`<>()[\]{},;?#])|\/(?:files|commits|checks|changes|conflicts)(?=$|[\s"'`<>()[\]{},;?#\/]|\.(?=$|[\s"'`<>()[\]{},;?#])))/gi;
+const prSegRe = /^(?:prs?[-\s#]?|#)?\d+$/i;
+const priorPrListRe = /(?<![\w/.-])(?:(?:prs?|pull\s+requests?)[-\s#]*|#)\d+(?:[\s,\/&+;–—-]+(?:(?:and|or)\b[\s,]*)*(?:(?:prs?|pull\s+requests?)[-\s#]*|#)?\d+)*\s+$/i;
+const priorPrTrailRe = /(?<![\w/.-])(?:(?:prs?|pull\s+requests?)[-\s#]*|#)\d+(?:[\s,\/&+;–—-]+(?:(?:and|or)\b[\s,]*)*(?:(?:prs?|pull\s+requests?)[-\s#]*|#)?\d+)*\/$/i;
+const nextPrItemRe = /^\s+(?:(?:prs?|pull\s+requests?)[-\s#]*|#)?\d+\b/i;
+
 /** Collect PR numbers mentioned in text (`PR #1151`, `PR#1151`, `PR-1151`, `PR #1151 and #1152`, `/pull/1151`). */
 function textPrNumbers(text, { includeBareHash = false } = {}) {
   const found = new Set();
-  // Strip GitHub repo prefix first so `/pull/<N>` never reads an owner/repo named `pull/<N>`,
-  // then extract `/pull/<N>` references before stripping general URLs, CLI repo args, and paths.
-  const withoutGhRepo = text.replace(/\bgithub\.com\/[^/\s#?]+\/[^/\s#?]+/gi, ' ');
-  for (const [, num] of withoutGhRepo.matchAll(/\/pull\/(\d+)\b/gi)) {
+  // Match full PR URLs (`https://<host>/<owner>/<repo>/pull/<N>` or `github.com/<owner>/<repo>/pull/<N>`)
+  // and standalone `/pull/<N>` references without matching file paths like `src/pull/2/test.js`.
+  for (const [, num] of text.matchAll(fullPrUrlRe)) {
     const n = Number(num);
     if (Number.isInteger(n) && n > 0) found.add(n);
   }
-  const prSeg = /^(?:prs?[-\s#]?|#)?\d+$/i;
-  const freeText = text
+  const withoutUrls = text
     .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>()[\]{}]+/gi, ' ')
-    .replace(/\bgithub\.com\/[^\s"'`<>()[\]{}]+/gi, ' ')
+    .replace(/\bgithub\.com\/[^\s"'`<>()[\]{}]+/gi, ' ');
+  for (const [, num] of withoutUrls.matchAll(standalonePullRe)) {
+    const n = Number(num);
+    if (Number.isInteger(n) && n > 0) found.add(n);
+  }
+  const freeText = withoutUrls
     .replace(/(?<![\w/.-])[a-z0-9_.-]+\/[a-z0-9_.-]+#\d+\b/gi, ' ')
     .replace(/(?:^|[\s"'`(])(?:--[Rr][Ee][Pp][Oo](?:=|\s+)|-R(?:=|\s*))['"]?[^/\s'");]+(?:\/[^/\s'");]+)+['"]?/g, ' ')
     .replace(/[A-Za-z0-9_#.-]*\/[A-Za-z0-9_#./-]*/g, (m, offset, str) => {
@@ -271,10 +281,16 @@ function textPrNumbers(text, { includeBareHash = false } = {}) {
       const trail = m.match(/\.+$/)?.[0] ?? '';
       const core = trail ? m.slice(0, -trail.length) : m;
       const parts = core.split('/');
-      if (parts.some(p => !p)) return ' ' + trail;
+      const before = str.slice(0, offset);
       const after = str.slice(offset + m.length);
-      const isPrList = parts.every((seg, i) => prSeg.test(seg)
-        || (i === parts.length - 1 && !trail && (
+      const hasLeadEmpty = parts[0] === '';
+      const hasTrailEmpty = parts[parts.length - 1] === '';
+      const nonEmpty = parts.slice(hasLeadEmpty ? 1 : 0, hasTrailEmpty ? parts.length - 1 : parts.length);
+      if (!nonEmpty.length || nonEmpty.some(p => !p)) return ' ' + trail;
+      if (hasLeadEmpty && !priorPrListRe.test(before)) return ' ' + trail;
+      if (hasTrailEmpty && (trail || !priorPrTrailRe.test(before + core) || !nextPrItemRe.test(after))) return ' ' + trail;
+      const isPrList = nonEmpty.every((seg, i) => prSegRe.test(seg)
+        || (i === nonEmpty.length - 1 && !hasTrailEmpty && !trail && (
           (/^prs?$/i.test(seg) && /^[-\s#]*\d+\b/.test(after))
           || (/^pull$/i.test(seg) && /^\s+requests?[-\s#]*\d+\b/i.test(after))
         )));
