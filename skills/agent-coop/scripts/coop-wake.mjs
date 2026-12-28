@@ -9,7 +9,7 @@
 //   coop-wake.mjs global-done --result pass|fail --prs 1036:<sha>,1037:<sha> --log <file> --agent <name>
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, unlinkSync, watch } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync, unlinkSync, watch } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
@@ -2047,6 +2047,16 @@ async function main(argv) {
   throw new Error('Use wait, serve, status or global-done');
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+function isDirectInvocation(metaUrl, argvPath) {
+  if (!argvPath) return false;
+  const target = fileURLToPath(metaUrl);
+  try {
+    return realpathSync.native(argvPath) === realpathSync.native(target);
+  } catch {
+    return resolve(argvPath) === resolve(target);
+  }
+}
+
+if (isDirectInvocation(import.meta.url, process.argv[1])) {
   main(process.argv.slice(2)).catch((e) => { console.error(e.message); process.exitCode = 1; });
 }

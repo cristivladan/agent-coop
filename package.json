@@ -12,8 +12,18 @@
   "engines": {
     "node": ">=20.0.0"
   },
+  "files": [
+    "skills/agent-coop/",
+    "templates/",
+    "rules/",
+    "assets/",
+    "README.md",
+    "LICENSE"
+  ],
   "bin": {
-    "agent-coop": "./skills/agent-coop/scripts/coop.mjs"
+    "agent-coop": "./skills/agent-coop/scripts/coop.mjs",
+    "agent-coop-status": "./skills/agent-coop/scripts/coop-status.mjs",
+    "agent-coop-wake": "./skills/agent-coop/scripts/coop-wake.mjs"
   },
   "scripts": {
     "test": "node --test"
@@ -21,12 +31,15 @@
   "keywords": [
     "agent-skills",
     "multi-llm",
+    "multi-agent",
     "antigravity",
     "codex",
     "claude-code",
     "grok",
     "xai",
     "git-worktree",
-    "coordination"
+    "coordination",
+    "cli",
+    "zero-dependencies"
   ]
 }
