@@ -395,7 +395,7 @@ function pickGroupHandoff(groupHandoffs, previousItems, ackFor) {
 export function splitReviews(board, target, now, options, { consumed, confirmedDispatch, onlyVerdicts = false, openPrHeads, persistedSuperseded, repo = board.reviewRepo, trackedItems = null, ackFor = null, fallbackCoverage = null, waitingFor = null } = {}) {
   const pool = target.reviewPool;
   const cutoff = Math.max(parseSince(options.since), parseSince(target.since), now - options.maxAgeHours * 3600000);
-  const groups = new Map(), resolved = new Set(), confirmedThrough = new Map(), fallbackLimitIds = new Map();
+  const groups = new Map(), resolved = new Set(), confirmedThrough = new Map(), fallbackLimitIds = new Map(), activeReviewJobIds = new Set();
   const awaitingReceipt = board.awaitingReceipt ? new Set(board.awaitingReceipt) : new Set();
   const selfReviews = new Set();
   const timestamp = h => Date.parse(h.createdAt) || 0;
@@ -443,8 +443,9 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     job.handoffs = job.handoffs.filter(h => Date.parse(h.createdAt) >= through);
     if (!job.handoffs.length) continue;
     job.created = Date.parse(job.handoffs[0].createdAt);
-    const jid = pool ? createHash('sha256').update(job.id).digest('hex') : null;
-    const savedEntry = jid ? persistedSuperseded?.[jid] : null;
+    const jid = (pool || fallbackCoverage) ? createHash('sha256').update(job.id).digest('hex') : null;
+    if (jid) activeReviewJobIds.add(jid);
+    const savedEntry = (pool && jid) ? persistedSuperseded?.[jid] : null;
     const validSaved = Number.isInteger(savedEntry?.pr) && savedEntry.pr > 0
       && typeof savedEntry?.currentSha === 'string' && fullSha.test(savedEntry.currentSha);
     if (pool) {
@@ -510,9 +511,14 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
       job.isCurrentHead = true;
     }
     if (!pool) {
+      const pick = (list) => {
+        if (!waitingFor) return pickGroupHandoff(list, trackedItems, ackFor);
+        const addressed = list.filter(h => waitingFor.includes(h.toAgent));
+        if (!addressed.length) return null;
+        return trackedItems ? pickGroupHandoff(addressed, trackedItems, ackFor) : addressed.at(-1);
+      };
       if (fallbackCoverage) {
         if (fallbackCoverage.ledgerInvalid) continue;
-        const jid = createHash('sha256').update(job.id).digest('hex');
         if (fallbackCoverage.heldJobs?.has(jid)) continue;
         const isDispatched = h => {
           const ack = ackFor?.(h);
@@ -536,9 +542,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
         if (Number.isFinite(coveredAt)) {
           const uncovered = job.handoffs.filter(h => Date.parse(h.createdAt) > coveredAt);
           if (!uncovered.length) continue;
-          const chosen = waitingFor
-            ? uncovered.findLast(h => waitingFor.includes(h.toAgent))
-            : pickGroupHandoff(uncovered, trackedItems, ackFor);
+          const chosen = pick(uncovered);
           if (chosen) {
             if (waitingFor) awaitingReceipt.add(chosen);
             handoffs.push(chosen);
@@ -546,9 +550,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
           }
           continue;
         }
-        const chosen = waitingFor
-          ? job.handoffs.findLast(h => waitingFor.includes(h.toAgent))
-          : pickGroupHandoff(job.handoffs, trackedItems, ackFor);
+        const chosen = pick(job.handoffs);
         if (chosen) {
           if (waitingFor) awaitingReceipt.add(chosen);
           handoffs.push(chosen);
@@ -556,9 +558,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
         }
         continue;
       }
-      const chosen = waitingFor
-        ? job.handoffs.findLast(h => waitingFor.includes(h.toAgent))
-        : pickGroupHandoff(job.handoffs, trackedItems, ackFor);
+      const chosen = pick(job.handoffs);
       if (chosen) {
         if (waitingFor && trackedItems) awaitingReceipt.add(chosen);
         handoffs.push(chosen);
@@ -576,6 +576,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     resolved,
     selfReviews,
     ...(fallbackLimitIds.size ? { fallbackLimitIds } : {}),
+    ...(activeReviewJobIds.size ? { activeReviewJobIds } : {}),
     ...(awaitingReceipt.size ? { awaitingReceipt } : {}),
     requests: requests.sort((a, b) => a.created - b.created),
   };
@@ -940,13 +941,22 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
   }
   const previousItems = previous.items ?? {};
   const maxPerDay = target.reviewPool.maxPerDay ?? options.maxPerDay;
+  const pickFallbackHandoff = (list) => {
+    const candidates = waitingFor ? list.filter(h => waitingFor.includes(h.toAgent)) : list;
+    if (!candidates.length) return null;
+    return sessionId ? pickGroupHandoff(candidates, previousItems, handoffAckId) : candidates.at(-1);
+  };
+  const pickPrePoolHandoff = (list) => {
+    if (!waitingFor) return pickGroupHandoff(list, previousItems, handoffAckId);
+    const addressed = list.filter(h => waitingFor.includes(h.toAgent));
+    if (!addressed.length) return null;
+    return sessionId ? pickGroupHandoff(addressed, previousItems, handoffAckId) : addressed.at(-1);
+  };
   const pushFallback = (job, at, row) => {
     // Receipt identity includes the original creation time. Activity-based
     // delivery instead becomes actionable when the session hands work back.
     const receipts = Boolean(sessionId) && !waitingFor;
-    const fallback = receipts
-      ? pickGroupHandoff(job.handoffs, previousItems, handoffAckId)
-      : job.handoffs.findLast(h => !waitingFor || waitingFor.includes(h.toAgent));
+    const fallback = pickFallbackHandoff(job.handoffs);
     if (fallback) {
       if (receipts) {
         board.handoffs.push(fallback);
@@ -1035,9 +1045,7 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
         // Advancing reviewPool.since must not bypass prior session fallback coverage.
         const uncovered = job.handoffs.filter(h => Date.parse(h.createdAt) > sessionAcceptedAt);
         if (uncovered.length) {
-          const chosen = waitingFor
-            ? uncovered.findLast(h => waitingFor.includes(h.toAgent))
-            : pickGroupHandoff(uncovered, previousItems, handoffAckId);
+          const chosen = pickPrePoolHandoff(uncovered);
           if (chosen) {
             if (waitingFor && sessionId) (board.awaitingReceipt ??= new Set()).add(chosen);
             board.handoffs.push(chosen);
@@ -1045,18 +1053,14 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
           }
         }
       } else if (acceptedAt !== null && sessionId) {
-        const chosen = waitingFor
-          ? job.handoffs.findLast(h => waitingFor.includes(h.toAgent))
-          : pickGroupHandoff(job.handoffs, previousItems, handoffAckId);
+        const chosen = pickPrePoolHandoff(job.handoffs);
         if (chosen) {
           if (waitingFor) (board.awaitingReceipt ??= new Set()).add(chosen);
           board.handoffs.push(chosen);
           jobs.push({ ...row, state: 'primary', fallback: 'primary', limitFallbackId: id });
         }
       } else {
-        const chosen = waitingFor
-          ? job.handoffs.findLast(h => waitingFor.includes(h.toAgent))
-          : pickGroupHandoff(job.handoffs, previousItems, handoffAckId);
+        const chosen = pickPrePoolHandoff(job.handoffs);
         if (chosen) {
           if (waitingFor && sessionId) (board.awaitingReceipt ??= new Set()).add(chosen);
           board.handoffs.push(chosen);

@@ -7612,3 +7612,149 @@ test('regression: manual wait with damaged reviews.jsonl applies receipt ACK rec
     assert.doesNotMatch(waitOut, /dmg-orig/, `${a.label}: manual wait with damaged reviews.jsonl must NOT return already-ACKed dmg-orig`);
   }
 });
+
+test('regression: expiry does not delete unresolved limitFallbackId receipt while an active same-SHA sibling exists on healthy or damaged logs', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-exp-hold', via: 'antigravity', conversation: 'conv-exp-hold', agents: ['antigravity'], directOnly: true }, ns: ['antigravity', 'conv-exp-hold'], session: 'antigravity:conv-exp-hold', reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-exp-hold', via: 'codex', thread: 'thread-exp-hold', agents: ['codex'], directOnly: true }, ns: 'thread-exp-hold', session: 'codex:thread-exp-hold', reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    for (const damaged of [false, true]) {
+      const { dir, put } = fixture(t);
+      const now = Date.now();
+      const sha = damaged ? '3'.repeat(40) : '4'.repeat(40);
+      const jobId = createHash('sha256').update(JSON.stringify([a.fromAgent, a.reviewer, sha]).toLowerCase()).digest('hex');
+      const route = {
+        ...a.route,
+        reviewPool: { reviewer: a.reviewer, maxParallel: 2, base: 'origin/main', maxPerDay: 5 },
+      };
+      put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      if (damaged) put('reviews.jsonl', '{broken\n');
+
+      // Seed an unresolved receipt whose BOTH created and at exceed maxAgeHours (26h ago), with limitFallbackId!
+      const oldTs = now - 26 * 3600_000;
+      const oldCreatedIso = new Date(oldTs - 10_000).toISOString();
+      const ackOld = 'wake-ack-' + createHash('sha256')
+        .update(JSON.stringify([a.ns, 'handoff', 'orig-old', oldCreatedIso, a.fromAgent, a.reviewer]))
+        .digest('hex').slice(0, 16);
+      mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+      writeFileSync(join(dir, 'wake/' + a.route.name + '.json'), JSON.stringify({
+        day: new Date(now).toISOString().slice(0, 10),
+        sent: 0,
+        walGen: 1,
+        items: {
+          [ackOld]: {
+            id: 'orig-old', from: a.fromAgent, to: a.reviewer,
+            created: oldTs - 10_000, at: oldTs, tries: 1,
+            state: 'unconfirmed', session: a.session, limitFallbackId: jobId,
+          },
+        },
+      }));
+      writeFileSync(join(dir, 'wake/reviews/' + a.route.name + '.json'), JSON.stringify({
+        day: new Date(now).toISOString().slice(0, 10),
+        sent: 0,
+        items: {},
+        limitFallbackAccepted: { [jobId]: { sessions: { [a.session]: oldTs } } },
+      }));
+
+      // Active newer same-SHA sibling arrives while orig-old has neither ACK nor review!
+      put('handoffs/sib-active.json', { id: 'sib-active', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: sha, createdAt: new Date(now - 5000).toISOString(), goal: 'Active same-SHA sibling' });
+
+      let sends = 0;
+      let poolLaunches = 0;
+      // Pass 1 must NOT prune orig-old while sib-active is active, and Pass 2 must STILL hold sib-active!
+      for (const passNum of [1, 2]) {
+        const [row] = (await wake.pass(dir, {}, {
+          send: async () => { sends++; return { queued: true }; },
+          session: async () => { poolLaunches++; return JSON.stringify({ sha, verdict: 'approve', summary: 'dup' }); },
+        })).report;
+        assert.equal(sends, 0, `${a.label}/damaged=${damaged}/pass${passNum}: unresolved limitFallbackId must not expire and release sib-active before ACK or review`);
+        assert.equal(poolLaunches, 0);
+        assert.equal(row.action, 'unconfirmed');
+      }
+      const mem = JSON.parse(readFileSync(join(dir, 'wake/' + a.route.name + '.json'), 'utf8'));
+      assert.ok(mem.items?.[ackOld]?.limitFallbackId === jobId, `${a.label}/damaged=${damaged}: unresolved receipt must remain in memory while same-SHA sibling is active`);
+
+      // Once orig-old receives a valid ACK, orig-old is confirmed/pruned and sib-active IS delivered!
+      put(`handoffs/${ackOld}.json`, { id: ackOld, fromAgent: a.reviewer, toAgent: a.fromAgent, mode: 'ack', createdAt: new Date(now).toISOString(), goal: 'Received orig-old' });
+      const [afterAck] = (await wake.pass(dir, {}, {
+        send: async () => { sends++; return { queued: true }; },
+        session: async () => { poolLaunches++; return JSON.stringify({ sha, verdict: 'approve', summary: 'dup' }); },
+      })).report;
+      assert.equal(poolLaunches, 0);
+      assert.equal(sends, 1, `${a.label}/damaged=${damaged}: sib-active must deliver once orig-old ACK arrives`);
+      assert.deepEqual(afterAck.mail, ['sib-active']);
+    }
+  }
+});
+
+test('regression: manual wait agrees with dry-run and live delivery by selecting earliest same-SHA follow-up on damaged and healthy logs', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-two-fu', via: 'antigravity', conversation: 'conv-two-fu', agents: ['antigravity'], directOnly: true }, ns: ['antigravity', 'conv-two-fu'], reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-two-fu', via: 'codex', thread: 'thread-two-fu', agents: ['codex'], directOnly: true }, ns: 'thread-two-fu', reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    for (const mode of ['damaged', 'healthy-pooled', 'healthy-prePool']) {
+      const { dir, put, cli } = fixture(t);
+      const now = Date.now();
+      const sha = mode === 'damaged' ? '5'.repeat(40) : (mode === 'healthy-pooled' ? '6'.repeat(40) : '7'.repeat(40));
+      const since = mode === 'healthy-prePool' ? new Date(now - 10_000).toISOString() : undefined;
+      const route = {
+        ...a.route,
+        reviewPool: { reviewer: a.reviewer, maxParallel: 2, base: 'origin/main', maxPerDay: 1, ...(since ? { since } : {}) },
+      };
+      put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+      if (mode !== 'healthy-prePool') {
+        mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+        writeFileSync(join(dir, 'wake/reviews/' + a.route.name + '.json'), JSON.stringify({ day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} }));
+      }
+      const createdOrig = new Date(now - 30_000).toISOString();
+      put('handoffs/fu-orig.json', { id: 'fu-orig', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: sha, createdAt: createdOrig, goal: 'Original delivery' });
+
+      const [p1] = (await wake.pass(dir, {}, { send: async () => ({ queued: true }) })).report;
+      assert.equal(p1.action, 'queued');
+      const afterP1 = Date.now();
+      await new Promise(r => setTimeout(r, 25));
+
+      if (mode === 'damaged') put('reviews.jsonl', '{broken\n');
+      const ackOrig = 'wake-ack-' + createHash('sha256')
+        .update(JSON.stringify([a.ns, 'handoff', 'fu-orig', createdOrig, a.fromAgent, a.reviewer]))
+        .digest('hex').slice(0, 16);
+      put(`handoffs/${ackOrig}.json`, { id: ackOrig, fromAgent: a.reviewer, toAgent: a.fromAgent, mode: 'ack', createdAt: new Date(Date.now()).toISOString(), goal: 'Received fu-orig' });
+      // Add TWO same-SHA follow-ups after dispatch: fu-first (earlier) and fu-second (later)!
+      put('handoffs/fu-first.json', { id: 'fu-first', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: sha, createdAt: new Date(afterP1 + 5).toISOString(), goal: 'Earlier follow-up' });
+      put('handoffs/fu-second.json', { id: 'fu-second', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: sha, createdAt: new Date(afterP1 + 15).toISOString(), goal: 'Newer follow-up' });
+      await new Promise(r => setTimeout(r, 10));
+
+      const [dryRow] = (await wake.pass(dir, { 'dry-run': true }, {})).report;
+      assert.equal(dryRow.action, 'send');
+      assert.deepEqual(dryRow.mail, ['fu-first']);
+
+      const waitOut = cli(script, 'wait', '--agent', a.reviewer, '--max-min', '0.001');
+      assert.match(waitOut, /fu-first/, `${a.label}/${mode}: manual wait must select earliest follow-up fu-first matching dry-run and live`);
+      assert.doesNotMatch(waitOut, /fu-second/, `${a.label}/${mode}: manual wait must NOT skip ahead to fu-second`);
+
+      const [liveRow] = (await wake.pass(dir, {}, { send: async () => ({ queued: true }) })).report;
+      assert.equal(liveRow.action, 'queued');
+      assert.deepEqual(liveRow.mail, ['fu-first']);
+    }
+  }
+});

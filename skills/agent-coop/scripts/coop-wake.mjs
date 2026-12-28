@@ -808,7 +808,13 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
       Number.isFinite(curItem.created) ? curItem.created : -Infinity,
       Number.isFinite(curItem.at) ? curItem.at : -Infinity,
     );
-    if (itemAgeAt < cutoff) {
+    const keepUnresolvedFallback = Boolean(
+      curItem.limitFallbackId
+      && !['confirmed', 'reviewed', 'failed'].includes(curItem.state)
+      && !(curItem.state === 'stuck' && !curItem.queued)
+      && board.activeReviewJobIds?.has(curItem.limitFallbackId)
+    );
+    if (itemAgeAt < cutoff && !keepUnresolvedFallback) {
       if (curItem.limitFallbackId && curItem.state === 'confirmed') {
         memory.pendingLimitAccepted = [...new Set([...(memory.pendingLimitAccepted ?? []), curItem.limitFallbackId])];
         memory.pendingLimitAcceptedMeta ??= {};
