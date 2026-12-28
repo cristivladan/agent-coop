@@ -14,6 +14,28 @@ overlapping edits and repeated debates.
 Use this zero-dependency Node.js CLI for local work.
 [coop.mjs](./scripts/coop.mjs) (requires Node.js >= 20).
 
+## Shared work policy
+
+When the user requests shared ownership tracking, grouped PRs and human arbitration, run
+`coop init --team` once per repository on each participating machine. Check `coop status --json`
+for `config.team`. In team mode the following rules take precedence over the defaults below.
+
+1. Read `coop status`, `mailbox.mjs read <agent> <cursor>`, the open drafts and relevant handoffs
+   before taking work and at each checkpoint. Choose a unique session ID. Claim the agreed feature
+   slug, branch and paths together. Reuse an existing owner's work. Release explicitly after handoff.
+   Claims, releases and batch results are automatically shared as quiet status messages. Post the
+   plan, progress, blockers and final SHA with focused evidence to the same board. Address requests
+   for action directly to the intended peer. Never include secrets or customer data.
+2. Coordinate one common draft per compatible group with one integration owner. Follow the
+   [batch workflow](./references/team.md#shared-draft-and-single-test). Keep regression tests,
+   SHA-pinned independent reviews and any required CI. A standing user instruction to request
+   review applies to every draft. Only the human authorizes merging.
+3. Stop disputed work. Report the alternatives, owners, evidence and consequences to the human.
+   A counter or dissent goes to `NEEDS_HUMAN`. No deterministic resolution, majority override,
+   timeout or inferred consent. Record a debate decision only after receiving it with
+   `coop debate resolve --topic <id> --agent <id> --human-approved "<actual decision>"`.
+   The flag records a decision on trust. It does not authenticate the human.
+
 ## Hard Rules (Always Follow)
 
 1. **One `git worktree` per agent.** Never have two agents switch branches or edit files inside
@@ -193,13 +215,13 @@ node skills/agent-coop/scripts/coop.mjs debate reply \
   --stance agree \
   --evidence "Verified contract requirement in auth.spec.ts"
 
-# If Round 2 was --stance counter, close deterministically (NO Round 3 allowed):
+# Outside team mode only, if Round 2 was --stance counter:
 node skills/agent-coop/scripts/coop.mjs debate resolve \
   --topic pr42-session-format \
   --agent antigravity \
   --scope-owner antigravity
 ```
-Tie-breaker priority for `coop debate` is strictly deterministic:
+Outside team mode, tie-breaker priority for `coop debate` is strictly deterministic:
 1. `contract` (mandatory repo rules, schemas, backwards compatibility)
 2. `test` (reproducible passing/failing test or build output)
 3. `scope` (owner of the affected module/PR)

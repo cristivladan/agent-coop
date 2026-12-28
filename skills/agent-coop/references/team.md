@@ -65,3 +65,28 @@ Use `node path/to/mailbox.mjs post` with one JSON object on stdin. The local jou
 One integrator collects scoped commits, checks overlaps against the updated base and peers, and verifies the combined tree in an isolated checkout. The individual owners prove each fix with a failing then passing regression. Run the required full suite once on the combined revision, with one job per shared slot. Record the base, head, workflow, command, dependency lock, platform, relevant settings and result. Reuse a pass only when those inputs still match and repository policy permits it. Invalidate affected checks on changes. If impact is unclear, run the full suite. Never count a skip, cancellation or partial run as a pass.
 
 For multiple machines use an already authorized private PR or CI service as the shared record. One named runner owns each required environment. A second runner checks the immutable revision and result before scheduling duplicate work. Git worktrees on different hosts do not share the local mailbox or resource locks. Separate device identities even when account usage is pooled. Keep local credentials, diagnostic dumps, command arguments, code and customer data out of coordination messages.
+
+## Shared draft and single test
+
+Enable `coop init --team` in the project. Each job starts with `coop status` and a mailbox read from the last cursor. Use a unique session ID and an agreed topic even across disjoint paths. Renew the same claim before expiry. Additional paths extend the reservation. Use `release --files` to shrink it.
+
+```sh
+coop claim --agent a-42 --feature invoice-import --branch feat/import --files src/import,test/import
+```
+
+Ask the designated integrator to group compatible changes on the same base. Share commit SHAs and focused evidence before opening individual PRs. For existing drafts keep the sources intact. Fetch the base and heads into local named refs and check that they match the proposed commits. The owner selects the compatible refs explicitly. No command here publishes or closes a PR.
+
+```sh
+coop batch --agent integration --base refs/remotes/origin/main --refs refs/remotes/origin/feat/import,refs/remotes/origin/feat/export --json
+# Use the returned head and id. Prepare dependencies in an isolated worktree.
+git worktree add -b integration/common ../common <head>
+cd ../common
+coop run --agent integration --slot heavy --batch <id> --context <environment-fingerprint> -- npm test
+coop preflight --target origin/main
+```
+
+This requires Git with `merge-tree --write-tree`, a configured commit identity and one heavy slot. The candidate is retained under `refs/coop/batches/<id>`. Order is canonical by commit ID. A conflict blocks publication. Raise disputed choices to the human. The same set of commits must use the same owner and refs. For dependent or incompatible work, agree on sequencing first.
+
+Only use a command whose exit code zero means the required suite ran completely. Include the workflow version, dependency state, toolchain, relevant settings and environment in the non-secret context fingerprint. The command, Node version, OS, architecture and exact candidate are also part of the key. A dirty checkout or moved local ref invalidates reuse. Fetch again before publication and re-check all input SHAs. After a failure or interruption inspect the logs and use `--retry` only when warranted. A changed input needs a new batch. Report failures to their owners. Share the result and log location. If an architect watcher is configured, record the same result with `global-done` for exactly the tested PR set.
+
+Open one draft from the verified candidate and list the source commits and owners. Request independent reviews on its actual HEAD according to project policy. Never reuse approval across commits. Batch manifests and test receipts stay local to the runner. Only metadata published through the shared mailbox is eligible for configured sync. The CLI cannot stop uncoordinated Git, CI or test commands.
