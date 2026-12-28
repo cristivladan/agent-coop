@@ -14575,6 +14575,19 @@ test('regression: trailing-slash URLs before sentence periods (pull/19/.), Markd
     '10. See [other]\n\n    More details\nfor reviewers.\n\n    [other]: ../../../other/repo/pull/18',
     '10. See [other]\n        more details\nfor reviewers.\n\n    [other]: ../../../other/repo/pull/18',
     '9. First\n10. See [other]\n\n       [other]: ../../../other/repo/pull/18',
+    'Review [other]\n01. Notes\n\n    [other]: ../../../other/repo/pull/18',
+    'Review [other]\n001) Notes\n\n     [other]: ../../../other/repo/pull/18',
+    'Review [other]\n===\n10. Notes\n\n    [other]: ../../../other/repo/pull/18',
+    'Review PR18\n===\n10. See [other]\n\n    [other]: ../../../other/repo/pull/18',
+    'Review [other]\n-\n10. Notes\n\n    [other]: ../../../other/repo/pull/18',
+    'Review [other]\n---\n10. Notes\n\n    [other]: ../../../other/repo/pull/18',
+    '> Review [other]\n> ===\n> 10. Notes\n>\n>     [other]: ../../../other/repo/pull/18',
+    '- Review [other]\n  ===\n  10. Notes\n\n      [other]: ../../../other/repo/pull/18',
+    '[a]: /foo\n10. See [other]\n\n    [other]: ../../../other/repo/pull/18',
+    '[a]:\n  /foo\n10. See [other]\n\n    [other]: ../../../other/repo/pull/18',
+    'Review [other]\n<!-- note -->\n10. Notes\n\n    [other]: ../../../other/repo/pull/18',
+    'Review [other]\n```\ncode\n```\n10. Notes\n\n    [other]: ../../../other/repo/pull/18',
+    '10.\n    [other]: ../../../other/repo/pull/18',
     '100. See [other]\n    for details.\n\n     [other]: ../../../other/repo/pull/18',
     '10. See [other]\n\n    - [other]: ../../../other/repo/pull/18',
     `10. See [other] ${'x'.repeat(4100)}\n\n    [other]: ../../../other/repo/pull/18`,
@@ -14607,6 +14620,17 @@ test('regression: trailing-slash URLs before sentence periods (pull/19/.), Markd
     { goal: 'Review PR18\n\n- - -\n\n    [artifact]: pull/2' },
     { goal: 'Review PR18\n\n* * *\n\n    [artifact]: pull/2' },
     { goal: 'Review PR18\n10. Notes\n\n    [artifact]: pull/2' },
+    { goal: 'Review PR18\n01.\n\n    [artifact]: pull/2' },
+    { goal: 'Review PR18\n001) Notes\n\n    [artifact]: pull/2' },
+    { goal: 'Review PR18\n\n===\n10. Notes\n\n    [artifact]: pull/2' },
+    { goal: 'Review PR18\n    ===\n10. Notes\n\n    [artifact]: pull/2' },
+    { goal: 'Review PR18\n= =\n10. Notes\n\n    [artifact]: pull/2' },
+    { goal: '> Review PR18\n===\n10. Notes\n\n    [artifact]: pull/2' },
+    { goal: 'Review PR18\n\n10.\n\n    [artifact]: pull/2' },
+    { goal: 'Review PR18\n```\n10. Notes\n```\n\n    [artifact]: pull/2' },
+    { goal: 'Review PR18\n```foo`bar\n10. Notes\n\n    [artifact]: pull/2' },
+    { goal: 'Review PR18\n<div>\n10. Notes\n</div>\n\n    [artifact]: pull/2' },
+    { goal: '[a]: /foo\n===\n10. Notes\n\n    [artifact]: pull/2' },
     { goal: '1.   Review PR18\n2. Next\n\n       [artifact]: pull/2' },
     { goal: 'Review PR18\n\n\t[artifact]: pull/2' },
     { goal: '10. See notes\n\nReview PR18\n\n    [artifact]: pull/2' },
@@ -14626,6 +14650,8 @@ test('regression: trailing-slash URLs before sentence periods (pull/19/.), Markd
   assert.equal(extractPrNumber({ id: 'pr18-perf5', goal: 'Review PR18 ' + 'x'.repeat(50000) + ']: pull/2 '.repeat(4000) }), 18);
   assert.equal(reviewHandoffPr({ ...baseReview, goal: '> '.repeat(5000) + '1[other]: ../../../other/repo/pull/18' }, 'owner/repo'), 18);
   assert.equal(extractPrNumber({ id: 'pr18-perf6', goal: '- '.repeat(4000) + 'Review PR18' + '\n'.repeat(4000) + '    [artifact]: pull/2' }), null);
+  assert.equal(extractPrNumber({ id: 'pr18-perf7', goal: '[a]: /x\n"unclosed\n# h\n'.repeat(1500) + 'Review PR18\n\n    [artifact]: pull/2' }), 18);
+  assert.equal(extractPrNumber({ id: 'pr18-perf8', goal: 'Review PR18' + ' and, , '.repeat(400) + 'x' }), 18);
   assert.ok(Date.now() - tPerfStart < 1500, `expected linear-time parsing, took ${Date.now() - tPerfStart}ms`);
 
   const adapters = [
@@ -14652,6 +14678,13 @@ test('regression: trailing-slash URLs before sentence periods (pull/19/.), Markd
       '10. See [other]\n\n    More details\nfor reviewers.\n\n    [other]: ../../../other/repo/pull/18',
       '10. See [other]\n        more details\nfor reviewers.\n\n    [other]: ../../../other/repo/pull/18',
       '9. First\n10. See [other]\n\n       [other]: ../../../other/repo/pull/18',
+      'Review [other]\n01. Notes\n\n    [other]: ../../../other/repo/pull/18',
+      'Review [other]\n===\n10. Notes\n\n    [other]: ../../../other/repo/pull/18',
+      'Review PR18\n===\n10. See [other]\n\n    [other]: ../../../other/repo/pull/18',
+      'Review [other]\n-\n10. Notes\n\n    [other]: ../../../other/repo/pull/18',
+      '[a]: /foo\n10. See [other]\n\n    [other]: ../../../other/repo/pull/18',
+      'Review [other]\n<!-- note -->\n10. Notes\n\n    [other]: ../../../other/repo/pull/18',
+      'Review [other]\n```\ncode\n```\n10. Notes\n\n    [other]: ../../../other/repo/pull/18',
       `10. See [other] ${'x'.repeat(4100)}\n\n    [other]: ../../../other/repo/pull/18`,
       '10. See [other]\n\n\t[other]: ../../../other/repo/pull/18',
       '- 10. See [other]\n\n      [other]: ../../../other/repo/pull/18',
@@ -14699,6 +14732,10 @@ test('regression: trailing-slash URLs before sentence periods (pull/19/.), Markd
       { goal: 'Review PR18\n\n    [artifact]: pull/2', verifyCmd: '' },
       { goal: 'Review PR18\n\n- - -\n\n    [artifact]: pull/2', verifyCmd: '' },
       { goal: 'Review PR18\n10. Notes\n\n    [artifact]: pull/2', verifyCmd: '' },
+      { goal: 'Review PR18\n\n===\n10. Notes\n\n    [artifact]: pull/2', verifyCmd: '' },
+      { goal: 'Review PR18\n\n10.\n\n    [artifact]: pull/2', verifyCmd: '' },
+      { goal: 'Review PR18\n```\n10. Notes\n```\n\n    [artifact]: pull/2', verifyCmd: '' },
+      { goal: 'Review PR18\n<div>\n10. Notes\n</div>\n\n    [artifact]: pull/2', verifyCmd: '' },
       { goal: '1.   Review PR18\n2. Next\n\n       [artifact]: pull/2', verifyCmd: '' },
     ].entries()) {
       const { dir, put } = fixture(t);
