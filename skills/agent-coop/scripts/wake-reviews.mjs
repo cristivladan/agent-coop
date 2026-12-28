@@ -1516,6 +1516,7 @@ function clearSavedSuperseded(state, id, clearSpec, revertedOut = null) {
   const cur = state.superseded?.[id];
   if (!cur) return false;
   if (clearSpec == null) {
+    if (revertedOut) for (const pr of savedRevertedPrs(cur)) revertedOut.add(pr);
     delete state.superseded[id];
     return true;
   }
@@ -1549,7 +1550,10 @@ function clearSavedSuperseded(state, id, clearSpec, revertedOut = null) {
   if (!anyChanged) return false;
   const packed = packSupersededMap(map, map.has(cur.pr) ? cur.pr : null, nextReverted);
   if (packed) state.superseded[id] = packed;
-  else delete state.superseded[id];
+  else {
+    if (revertedOut) for (const pr of nextReverted) revertedOut.add(pr);
+    delete state.superseded[id];
+  }
   return true;
 }
 function applyRevertedPrs(state, id, revSet) {
@@ -1720,6 +1724,7 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
   const confirmedItemLimitFallbacks = new Map();
   for (const [ack, item] of Object.entries(previous.items ?? {})) {
     if (isUndeliveredReceipt(item)) continue;
+    if (board.resolved?.has(deliveryKey(item))) continue;
     const recovered = Boolean(recoveredAckIds?.has(ack));
     if (!recovered) dispatchedAcks.add(ack);
     if (sessionId && typeof item.limitFallbackId === 'string' && item.limitFallbackId

@@ -9,7 +9,7 @@
 //   coop-wake.mjs global-done --result pass|fail --prs 1036:<sha>,1037:<sha> --log <file> --agent <name>
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, watch } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, unlinkSync, watch } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
@@ -506,10 +506,13 @@ async function reviewSnapshot(dir, targets, config, options, { listPrs = listPul
   const closedPrs = new Map(), openPrHeads = new Map(), prs = [];
   if (config?.repo) {
     // Merges are final. Keep this evidence local across restarts and
-    // offline polls. Never cache CLOSED, since that PR can be reopened.
+    // offline polls. CLOSED PRs can reopen, so always re-query GitHub when
+    // online, and fall back to the soft closed cache only when lookup omits/fails.
     const repo = config.repo.toLowerCase();
     const home = join(dir, 'wake', 'merged');
+    const closedHome = join(dir, 'wake', 'closed');
     const file = n => join(home, hash([repo, n]) + '.json');
+    const closedFile = n => join(closedHome, hash([repo, n]) + '.json');
     const valid = p => Number.isInteger(p?.number) && /^[a-f0-9]{40}$/i.test(p.headRefOid ?? '');
     const pending = pendingReviewPrs(board, targets, Date.now(), options, repo, target => savedSuperseded(dir, target));
     const numbers = pending.filter(n => {
@@ -521,19 +524,39 @@ async function reviewSnapshot(dir, targets, config, options, { listPrs = listPul
     if (architect || numbers.length) {
       let rows = [];
       try { rows = await listPrs(config, numbers, architect); } catch { /* Board only. */ }
+      const seen = new Set();
       for (const p of rows) {
         if (!valid(p)) continue;
+        seen.add(p.number);
         if (p.state === 'MERGED' || p.state === 'CLOSED') {
           closedPrs.set(p.number, p);
-          if (persist && p.state === 'MERGED' && numbers.includes(p.number)) {
-            try {
-              mkdirSync(home, { recursive: true });
-              write(file(p.number), { repo, number: p.number, state: p.state, headRefOid: p.headRefOid, mergedAt: p.mergedAt });
-            } catch { /* The verified result still applies to this pass. */ }
+          if (persist && numbers.includes(p.number)) {
+            if (p.state === 'MERGED') {
+              try {
+                mkdirSync(home, { recursive: true });
+                write(file(p.number), { repo, number: p.number, state: p.state, headRefOid: p.headRefOid, mergedAt: p.mergedAt });
+              } catch { /* The verified result still applies to this pass. */ }
+              try { unlinkSync(closedFile(p.number)); } catch { /* Best-effort cleanup. */ }
+            } else {
+              try {
+                mkdirSync(closedHome, { recursive: true });
+                write(closedFile(p.number), { repo, number: p.number, state: p.state, headRefOid: p.headRefOid, closedAt: p.closedAt });
+              } catch { /* The verified result still applies to this pass. */ }
+            }
           }
         } else if ((!p.state || p.state === 'OPEN') && !config.skipPrs?.includes(p.number)) {
           openPrHeads.set(p.number, p.headRefOid.toLowerCase());
+          if (persist) {
+            try { unlinkSync(closedFile(p.number)); } catch { /* Best-effort cleanup. */ }
+          }
           if (architect && !p.reviewOnly) prs.push(p);
+        }
+      }
+      for (const n of numbers) {
+        if (seen.has(n)) continue;
+        const cached = json(closedFile(n), null);
+        if (valid(cached) && cached.repo === repo && cached.number === n && cached.state === 'CLOSED') {
+          closedPrs.set(n, cached);
         }
       }
     }
