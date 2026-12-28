@@ -13487,3 +13487,64 @@ test('regression: with config.repo omitted and two saved PR #18 repo buckets, ne
     }
   }
 });
+
+test('regression: textPrNumbers excludes repository names like owner/pr2#18 and github.com/owner/pr2/pull/18 from free-text PR extraction', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-repopr', via: 'antigravity', conversation: 'conv-repopr', agents: ['antigravity'], directOnly: true }, reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-repopr', via: 'codex', thread: 'thread-repopr', agents: ['codex'], directOnly: true }, reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  const formats = [
+    { label: 'shorthand-repo-pr2', repo: 'owner/pr2', goal: 'Review owner/pr2#18' },
+    { label: 'url-repo-pr2', repo: 'owner/pr2', goal: 'Review https://github.com/owner/pr2/pull/18' },
+    { label: 'shorthand-owner-pr2', repo: 'pr2/pr-3', goal: 'Review pr2/pr-3#18' },
+    { label: 'url-owner-pr2', repo: 'pr2/pr-3', goal: 'Review https://github.com/pr2/pr-3/pull/18' },
+  ];
+
+  for (const a of adapters) {
+    for (const damaged of [false, true]) {
+      for (const f of formats) {
+        const { dir, put } = fixture(t);
+        const now = Date.now();
+        const shaA = 'e'.repeat(40);
+        const shaB = 'f'.repeat(40);
+        const shaC = '1'.repeat(40);
+        const jobA = createHash('sha256').update(JSON.stringify([a.fromAgent, a.reviewer, shaA]).toLowerCase()).digest('hex');
+        const poolCfg = { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 };
+        const rec18Target = { pr: 18, repo: f.repo, currentSha: shaB, at: now - 30_000, supersededByAt: now - 10_000, aliases: { [a.reviewer]: now - 10_000 } };
+        const rec18Other = { pr: 18, repo: 'owner/other-repo', currentSha: shaC, at: now - 25_000, supersededByAt: now - 10_000, aliases: { [a.reviewer]: now - 10_000 } };
+        // config.repo omitted, two saved PR #18 buckets exist!
+        put('wake.json', JSON.stringify({ targets: [{ ...a.route, reviewPool: poolCfg }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+        mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+        put('reviews.jsonl', damaged ? '{broken\n' : '');
+        put('wake/reviews/' + a.route.name + '.json', {
+          day: new Date(now).toISOString().slice(0, 10),
+          sent: 1,
+          items: {},
+          superseded: {
+            [jobA]: { ...rec18Other, byRepo: { [f.repo]: rec18Target, 'owner/other-repo': rec18Other } },
+          },
+        });
+        put('handoffs/pr18-stale-pr2.json', {
+          id: 'pr18-stale-pr2', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review',
+          commitSha: shaA, createdAt: new Date(now - 20_000).toISOString(), goal: f.goal,
+        });
+        put('handoffs/pr18-fresh-pr2.json', {
+          id: 'pr18-fresh-pr2', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review',
+          commitSha: shaA, createdAt: new Date(now - 2_000).toISOString(), goal: 'Review PR #18',
+        });
+
+        const [dryRow] = (await wake.pass(dir, { 'dry-run': true }, {})).report;
+        assert.deepEqual(dryRow.mail, ['pr18-fresh-pr2'], `${a.label}/damaged=${damaged}/${f.label}: stale ${f.goal} must be suppressed (not treated as PR 2 vs 18 conflict) so pr18-fresh-pr2 delivers`);
+      }
+    }
+  }
+});
