@@ -10810,3 +10810,196 @@ test('regression: stopped-worker and running-worker manual wait suppress tracked
     }
   }
 });
+
+test('regression: stale PR18 does not replay over valid PR17 text follow-up when PR17 ACK predates target.since or HEAD revert cleared byPr[17]', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-pre17-18', via: 'antigravity', conversation: 'conv-pre17-18', agents: ['antigravity'], directOnly: true }, ns: ['antigravity', 'conv-pre17-18'], reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-pre17-18', via: 'codex', thread: 'thread-pre17-18', agents: ['codex'], directOnly: true }, ns: 'thread-pre17-18', reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    for (const damaged of [false, true]) {
+      for (const scenario of ['pre-since-ack', 'reverted-cleared-bypr']) {
+        const { dir, put } = fixture(t);
+        const now = Date.now();
+        const shaA = 'a'.repeat(40);
+        const shaC = 'c'.repeat(40);
+        const jobA = createHash('sha256').update(JSON.stringify([a.fromAgent, a.reviewer, shaA]).toLowerCase()).digest('hex');
+        const route = {
+          ...a.route,
+          ...(scenario === 'pre-since-ack' ? { since: new Date(now - 25_000).toISOString() } : {}),
+          reviewPool: { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 },
+        };
+        put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+        mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+        put('reviews.jsonl', damaged ? '{broken\n' : '');
+
+        const rec18 = { pr: 18, currentSha: shaC, at: now - 10_000, supersededByAt: now - 10_000, aliases: { [a.reviewer]: now - 10_000 } };
+        put('wake/reviews/' + a.route.name + '.json', {
+          day: new Date(now).toISOString().slice(0, 10),
+          sent: 1,
+          items: {},
+          superseded: { [jobA]: rec18 },
+        });
+
+        if (scenario === 'pre-since-ack') {
+          // PR17 ACK predates target.since (-35s <= -25s), while stale PR18 and valid PR17 text follow-up are post-cutover.
+          const created17 = new Date(now - 35_000).toISOString();
+          const ack17 = 'wake-ack-' + createHash('sha256')
+            .update(JSON.stringify([a.ns, 'handoff', 'pr17-pre', created17, a.fromAgent, a.reviewer]))
+            .digest('hex').slice(0, 16);
+          put('handoffs/pr17-pre.json', { id: 'pr17-pre', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaA, prNumber: 17, createdAt: created17, goal: 'Pre-since PR17 A' });
+          put(`handoffs/${ack17}.json`, { id: ack17, fromAgent: a.reviewer, toAgent: a.fromAgent, mode: 'ack', createdAt: new Date(now - 30_000).toISOString(), goal: 'ACK pr17-pre' });
+        }
+        // In reverted-cleared-bypr: original PR17 handoff expired and revert cleared byPr['17'], leaving only rec18 + stale PR18 + valid PR17 text follow-up.
+        put('handoffs/pr18-stale-a.json', { id: 'pr18-stale-a', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaA, prNumber: 18, createdAt: new Date(now - 20_000).toISOString(), goal: 'Stale PR18 A' });
+        put('handoffs/followup-17-valid.json', { id: 'followup-17-valid', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaA, createdAt: new Date(now - 15_000).toISOString(), goal: 'Please check PR #17 again' });
+
+        const [dryRow] = (await wake.pass(dir, { 'dry-run': true }, { listPrs: async () => { throw new Error('offline'); } })).report;
+        assert.equal(dryRow.mail.includes('pr18-stale-a'), false, `${a.label}/damaged=${damaged}/${scenario}: stale pr18-stale-a must not replay`);
+        assert.deepEqual(dryRow.mail, ['followup-17-valid'], `${a.label}/damaged=${damaged}/${scenario}: valid PR17 text follow-up must be delivered`);
+      }
+    }
+  }
+});
+
+test('regression: pendingReviewPrs includes pre-target.since requests so wait detects HEAD revert back to queued SHA', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const { pendingReviewPrs, splitReviews } = await import('../skills/agent-coop/scripts/wake-reviews.mjs');
+  const now = Date.now();
+  const shaA = 'a'.repeat(40);
+  const shaB = 'b'.repeat(40);
+  const jobA = createHash('sha256').update(JSON.stringify(['codex', 'antigravity', shaA]).toLowerCase()).digest('hex');
+  const target = {
+    name: 'ag-revert-pre',
+    via: 'antigravity',
+    conversation: 'conv-revert-pre',
+    agents: ['antigravity'],
+    since: new Date(now - 10_000).toISOString(),
+    reviewPool: { reviewer: 'antigravity', maxParallel: 1, base: 'origin/main', maxPerDay: 5 },
+  };
+  const h = { id: 'pr18-pre-queued', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: shaA, prNumber: 18, createdAt: new Date(now - 20_000).toISOString(), goal: 'Queued pre-cutover PR18 review' };
+  const board = { handoffs: [h], reviewed: new Set(), events: [], mail: [], locks: [] };
+  const opts = { maxAgeHours: 24 };
+  const prs = pendingReviewPrs(board, [target], now, opts, 'owner/test-repo', () => ({
+    [jobA]: { pr: 18, currentSha: shaB, at: now - 15_000, supersededByAt: now - 15_000, aliases: { antigravity: now - 15_000 } },
+  }));
+  assert.deepEqual(prs, [18], 'pendingReviewPrs must include pre-target.since requests within maxAgeHours so wait can detect HEAD revert');
+
+  // With PR #18 reverted back to shaA in openPrHeads, splitReviews must NOT suppress the queued pre-cutover review.
+  const ack = 'wake-ack-pre18';
+  const trackedItems = { [ack]: { id: h.id, state: 'queued', queued: true, at: now - 18_000 } };
+  const persistedSuperseded = { [jobA]: { pr: 18, currentSha: shaB, at: now - 15_000, supersededByAt: now - 15_000, aliases: { antigravity: now - 15_000 } } };
+  const reverted = splitReviews(board, target, now, opts, {
+    onlyVerdicts: true,
+    trackedItems,
+    ackFor: () => ack,
+    waitingFor: ['antigravity'],
+    openPrHeads: new Map([[18, shaA]]),
+    persistedSuperseded,
+    repo: 'owner/test-repo',
+  });
+  assert.deepEqual(reverted.handoffs.map(x => x.id), ['pr18-pre-queued'], 'reverted HEAD back to queued SHA must unsuppress pre-cutover review in wait');
+});
+
+test('regression: live pre-cutover supersession suppresses queued text-only follow-up to an ACKed explicit PR once newer request targets live HEAD', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const { splitReviews } = await import('../skills/agent-coop/scripts/wake-reviews.mjs');
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-live-txt-pre', via: 'antigravity', conversation: 'conv-live-txt-pre', agents: ['antigravity'], directOnly: true }, reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-live-txt-pre', via: 'codex', thread: 'thread-live-txt-pre', agents: ['codex'], directOnly: true }, reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    for (const onlyVerdicts of [true, false]) {
+      const now = Date.now();
+      const shaA = 'a'.repeat(40);
+      const shaB = 'b'.repeat(40);
+      const route = {
+        ...a.route,
+        since: new Date(now - 10_000).toISOString(),
+        reviewPool: { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 5 },
+      };
+      const pr18Orig = { id: 'pr18-orig-pre', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaA, prNumber: 18, createdAt: new Date(now - 30_000).toISOString(), goal: 'ACKed explicit PR18 A' };
+      const textFollow = { id: 'followup-18-pre', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaA, createdAt: new Date(now - 20_000).toISOString(), goal: 'Follow up on PR #18' };
+      const pr18Head = { id: 'pr18-head-post', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaB, prNumber: 18, createdAt: new Date(now - 5000).toISOString(), goal: 'New HEAD PR18 B' };
+      const board = { handoffs: [pr18Orig, textFollow, pr18Head], reviewed: new Set(), events: [], mail: [], locks: [] };
+      const ackMap = new Map([[pr18Orig, 'ack-orig'], [textFollow, 'ack-fu'], [pr18Head, 'ack-head']]);
+      const trackedItems = {
+        'ack-orig': { id: pr18Orig.id, state: 'confirmed', at: now - 25_000 },
+        'ack-fu': { id: textFollow.id, state: 'queued', queued: true, at: now - 18_000 },
+      };
+      const out = splitReviews(board, route, now, { maxAgeHours: 24 }, {
+        onlyVerdicts,
+        confirmedDispatch: (h) => (h === pr18Orig ? now - 25_000 : undefined),
+        trackedItems,
+        ackFor: (h) => ackMap.get(h),
+        waitingFor: [a.reviewer],
+        openPrHeads: new Map([[18, shaB]]),
+        repo: 'owner/test-repo',
+      });
+      assert.equal(out.handoffs.some(h => h.id === 'followup-18-pre'), false, `${a.label}/onlyVerdicts=${onlyVerdicts}: queued pre-cutover text-only follow-up to ACKed PR18 must be suppressed by live HEAD supersession`);
+    }
+  }
+});
+
+test('regression: healthy running-worker wait honors heldJobs and ledgerInvalid for tracked pre-cutover reviews on both adapters', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-run-guard', via: 'antigravity', conversation: 'conv-run-guard', agents: ['antigravity'], directOnly: true }, ns: ['antigravity', 'conv-run-guard'], session: 'antigravity:conv-run-guard', reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-run-guard', via: 'codex', thread: 'thread-run-guard', agents: ['codex'], directOnly: true }, ns: 'thread-run-guard', session: 'codex:thread-run-guard', reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    for (const mode of ['running-job', 'malformed-ledger']) {
+      const { dir, put, cli } = fixture(t);
+      const now = Date.now();
+      const sha = mode === 'running-job' ? 'd'.repeat(40) : 'e'.repeat(40);
+      const jobId = createHash('sha256').update(JSON.stringify([a.fromAgent, a.reviewer, sha]).toLowerCase()).digest('hex');
+      const route = {
+        ...a.route,
+        since: new Date(now - 10_000).toISOString(),
+        reviewPool: { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 5 },
+      };
+      put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+      mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+      put('reviews.jsonl', '');
+      put('wake/' + a.route.name + '.service.json', { pid: process.pid, intervalSec: 60, at: now });
+      put('wake/reviews/' + a.route.name + '.json', mode === 'running-job'
+        ? { day: new Date(now).toISOString().slice(0, 10), sent: 1, items: { [jobId]: { state: 'running', at: now - 5000 } } }
+        : '{broken\n');
+
+      const createdPre = new Date(now - 20_000).toISOString();
+      const ackPre = 'wake-ack-' + createHash('sha256')
+        .update(JSON.stringify([a.ns, 'handoff', 'disp-pre-guarded', createdPre, a.fromAgent, a.reviewer]))
+        .digest('hex').slice(0, 16);
+      put('wake/' + a.route.name + '.json', {
+        day: new Date(now).toISOString().slice(0, 10),
+        sent: 1,
+        walGen: 1,
+        items: {
+          [ackPre]: { id: 'disp-pre-guarded', from: a.fromAgent, to: a.reviewer, created: now - 20_000, at: now - 15_000, tries: 1, state: 'queued', queued: true, session: a.session },
+        },
+      });
+      put('handoffs/disp-pre-guarded.json', { id: 'disp-pre-guarded', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: sha, createdAt: createdPre, goal: 'Tracked pre-cutover review blocked by running job or malformed ledger' });
+
+      const waitOut = cli(script, 'wait', '--agent', a.reviewer, '--max-min', '0.001');
+      assert.doesNotMatch(waitOut, /disp-pre-guarded/, `${a.label}/${mode}: healthy running-worker wait must honor ${mode} and not expose tracked pre-cutover review`);
+    }
+  }
+});

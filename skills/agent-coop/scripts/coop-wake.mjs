@@ -1893,8 +1893,16 @@ async function main(argv) {
             }
             continue;
           }
+          let confirmedLimitIds = null, confirmedLimitAt = now, confirmedLimitMeta = null, recoveredAckIds = null;
           try {
-            board = splitForDelivery(dir, board, target, now, options, openPrHeads, config.repo, null, agents);
+            let poolCoverage = null;
+            if (waitReceiptTarget) {
+              const waitMemory = readWakeMemory(join(dir, 'wake', target.name + '.json'), null);
+              const recovered = recoverAckedLimitFallbacks(dir, waitMemory, waitReceiptTarget, board, now);
+              ({ confirmedLimitIds, confirmedLimitAt, confirmedLimitMeta, recoveredAckIds } = buildConfirmedLimitInfo(waitMemory, recovered, now));
+              poolCoverage = readSessionFallbackCoverage(dir, target, waitReceiptTarget, confirmedLimitMeta, waitMemory?.items ?? {}, now, recoveredAckIds);
+            }
+            board = splitForDelivery(dir, board, target, now, options, openPrHeads, config.repo, poolCoverage, agents);
           } catch {
             // Local delivery state may become unreadable after the health check.
             // Still honor live board ACKs, provider self-review guard, heldJobs, and supersession from readable review ledger.
@@ -1914,14 +1922,6 @@ async function main(argv) {
               sessionScoped: Boolean(waitReceiptTarget),
             });
             continue;
-          }
-          let confirmedLimitIds = null, confirmedLimitAt = now, confirmedLimitMeta = null, recoveredAckIds = null;
-          if (waitReceiptTarget) {
-            try {
-              const waitMemory = readWakeMemory(join(dir, 'wake', target.name + '.json'), null);
-              const recovered = recoverAckedLimitFallbacks(dir, waitMemory, waitReceiptTarget, board, now);
-              ({ confirmedLimitIds, confirmedLimitAt, confirmedLimitMeta, recoveredAckIds } = buildConfirmedLimitInfo(waitMemory, recovered, now));
-            } catch { /* Handled by scheduleReviews / splitForDelivery above. */ }
           }
           const jobs = scheduleReviews({
             dir, target, board, options, now, dry: true, tasks: new Map(), waitingFor: agents,
