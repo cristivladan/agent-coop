@@ -13654,3 +13654,173 @@ test('regression: repository arguments, URLs, and file/ref paths like --repo own
     }
   }
 });
+
+test('regression: asymmetric slash-spaced PR lists stay conflicts while file paths containing /pull/N (e.g. src/pull/2/test.js) do not invent PR numbers', async (t) => {
+  const { extractPrNumber } = await import('../skills/agent-coop/scripts/wake-reviews.mjs');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  // Asymmetric slash spacing in multi-PR requests MUST remain conflicting (null).
+  for (const goal of [
+    'Review PRs 18 /19',
+    'Review PR18 /PR19',
+    'Review PR18/ PR19',
+    'Review PR 18/ 19',
+    'Review PR #18 /#19',
+    'Review PR #18/ #19',
+    'Review PR #18 /PR #19',
+    'Review PR #18/ PR #19',
+    'Review PR 18 /pull request 19',
+    'Review PR 18/ pull request 19',
+    'Review PR18 /PR19 /20',
+    'Review PR18 /PR19.',
+    'Review #18 /#19',
+    'Review #18/ #19',
+  ]) {
+    assert.equal(extractPrNumber({ id: 'pr18-asym', goal }), null, `expected conflict for: ${goal}`);
+  }
+  assert.equal(extractPrNumber({ id: 'pr19-asym', goal: 'Review #18/ #19' }), null, 'expected conflict for bare-hash trailing slash when id matches second PR');
+
+  // File paths / blob URLs containing /pull/2 MUST NOT invent PR 2, while real PR URLs & standalone /pull/18 still resolve to 18.
+  assert.equal(extractPrNumber({ id: 'pr18-path', goal: 'Review PR #18', verifyCmd: 'node --test src/pull/2/test.js' }), 18);
+  assert.equal(extractPrNumber({ id: 'pr18-path', goal: 'Review PR #18 touching packages/pull/2, /pull/2/test.js, /pull/2.js, and https://github.com/owner/repo/blob/main/src/pull/2/test.js' }), 18);
+  assert.equal(extractPrNumber({ id: 'pr18-url', goal: 'Review https://github.com/owner/repo/pull/18/' }), 18);
+  assert.equal(extractPrNumber({ id: 'pr18-url', goal: 'Review https://github.com/owner/repo/pull/18/files?w=1' }), 18);
+  assert.equal(extractPrNumber({ id: 'pr18-url', goal: 'Review https://github.com/pull/2/pull/18.' }), 18);
+  assert.equal(extractPrNumber({ id: 'pr18-url', goal: 'See /pull/18' }), 18);
+  assert.equal(extractPrNumber({ id: 'pr18-url', goal: 'See /pull/19' }), null);
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-asym-pull', via: 'antigravity', conversation: 'conv-asym-pull', agents: ['antigravity'], directOnly: true }, reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-asym-pull', via: 'codex', thread: 'thread-asym-pull', agents: ['codex'], directOnly: true }, reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    // 1) Asymmetric slash spacing must NOT be discarded when only PR 18 merges.
+    for (const [idx, goal] of ['Review PRs 18 /19', 'Review PR18 /PR19', 'Review PR18/ PR19'].entries()) {
+      const { dir, put } = fixture(t);
+      const now = Date.now();
+      const shaA = '4'.repeat(40);
+      const poolCfg = { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 };
+      put('wake.json', JSON.stringify({ repo: 'owner/repo', targets: [{ ...a.route, reviewPool: poolCfg }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+      put('wake/reviews/' + a.route.name + '.json', { day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} });
+      const id = `pr18-asym-${idx}`;
+      put(`handoffs/${id}.json`, {
+        id, fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review',
+        commitSha: shaA, createdAt: new Date(now - 10_000).toISOString(),
+        goal,
+      });
+      const [dryRow] = (await wake.pass(dir, { 'dry-run': true }, {
+        listPrs: async () => [{ number: 18, state: 'MERGED', headRefOid: shaA, mergedAt: new Date(now - 5_000).toISOString() }],
+      })).report;
+      assert.deepEqual(dryRow.mail, [id], `${a.label} (${goal}): multi-PR request must stay preserved when only PR #18 merges`);
+    }
+
+    // 2) File paths with /pull/2 (e.g. src/pull/2/test.js) must NOT prevent merged PR #18 from settling cleanly.
+    for (const verifyCmd of ['node --test src/pull/2/test.js', 'git diff -- packages/pull/2 /pull/2/test.js /pull/2.js']) {
+      const { dir, put } = fixture(t);
+      const now = Date.now();
+      const shaA = '5'.repeat(40);
+      const poolCfg = { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 };
+      put('wake.json', JSON.stringify({ repo: 'owner/repo', targets: [{ ...a.route, reviewPool: poolCfg }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+      put('wake/reviews/' + a.route.name + '.json', { day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} });
+      put('handoffs/pr18-review.json', {
+        id: 'pr18-review', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review',
+        commitSha: shaA, createdAt: new Date(now - 10_000).toISOString(),
+        goal: 'Review PR #18', verifyCmd,
+      });
+      const [dryRow] = (await wake.pass(dir, { 'dry-run': true }, {
+        listPrs: async () => [{ number: 18, state: 'MERGED', headRefOid: shaA, mergedAt: new Date(now - 5_000).toISOString() }],
+      })).report;
+      assert.deepEqual(dryRow.mail, [], `${a.label} (${verifyCmd}): merged PR #18 must settle cleanly despite /pull/2 in file path`);
+    }
+  }
+});
+
+test('regression: PR URL punctuation (: and !), nested /pull/N/files/test.js paths, and field-boundary /pr2 isolation work across both adapters', async (t) => {
+  const { extractPrNumber } = await import('../skills/agent-coop/scripts/wake-reviews.mjs');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  // 1) Colon, exclamation mark, or em-dash after a PR URL or standalone /pull/N must still extract the PR number (conflict).
+  assert.equal(extractPrNumber({ id: 'pr18-colon', goal: 'Review PR18 and https://github.com/owner/repo/pull/19: check both' }), null);
+  assert.equal(extractPrNumber({ id: 'pr18-bang', goal: 'Review PR18 and https://github.com/owner/repo/pull/19! check both' }), null);
+  assert.equal(extractPrNumber({ id: 'pr18-standalone-colon', goal: 'Review PR18 and /pull/19: check both' }), null);
+  assert.equal(extractPrNumber({ id: 'pr18-standalone-bang', goal: 'Review PR18 and /pull/19! check both' }), null);
+  assert.equal(extractPrNumber({ id: 'pr18-files-colon', goal: 'Review PR18 and https://github.com/owner/repo/pull/19/files: check both' }), null);
+
+  // 2) Nested paths under /pull/N/files/... (or commits/checks/changes/conflicts) must NOT invent PR numbers.
+  assert.equal(extractPrNumber({ id: 'pr18-nested', goal: 'Review PR18', verifyCmd: 'node --test /pull/2/files/test.js' }), 18);
+  assert.equal(extractPrNumber({ id: 'pr18-nested', goal: 'Review PR18', verifyCmd: 'node --test /pull/2/commits/test.js /pull/3/checks/a.js /pull/4/changes/b.js /pull/5/conflicts/c.js' }), 18);
+  assert.equal(extractPrNumber({ id: 'pr18-nested', goal: 'Review PR18', verifyCmd: 'node --test /pull/2/files/abc1234/test.js' }), 18);
+  assert.equal(extractPrNumber({ id: 'pr18-url-commit', goal: 'Review https://github.com/owner/repo/pull/18/commits/abcdef1234' }), 18);
+
+  // 3) Field/line boundaries and stripped tokens must NOT bridge PR18 with a rooted path like /pr2.
+  assert.equal(extractPrNumber({ id: 'pr18-boundary', goal: 'Review PR18', verifyCmd: '/pr2' }), 18);
+  assert.equal(extractPrNumber({ id: 'pr18-boundary', goal: 'Review PR18', verifyCmd: '  /pr2' }), 18);
+  assert.equal(extractPrNumber({ id: 'pr18-boundary', goal: 'Review PR18\n/pr2' }), 18);
+  assert.equal(extractPrNumber({ id: 'pr18-boundary', goal: 'Review PR18 --repo owner/repo /pr2' }), 18);
+  assert.equal(extractPrNumber({ id: 'pr18-boundary', goal: 'Review PR18', verifyCmd: '-R owner/repo /pr2' }), 18);
+  assert.equal(extractPrNumber({ id: 'pr18-boundary', goal: 'Review PR18', verifyCmd: '/ 2' }), 18);
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-punct-bound', via: 'antigravity', conversation: 'conv-punct-bound', agents: ['antigravity'], directOnly: true }, reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-punct-bound', via: 'codex', thread: 'thread-punct-bound', agents: ['codex'], directOnly: true }, reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    // 1) Colon/bang URL conflict must stay preserved when only PR18 merges.
+    for (const [idx, goal] of [
+      'Review PR18 and https://github.com/owner/repo/pull/19: check both',
+      'Review PR18 and https://github.com/owner/repo/pull/19! check both',
+    ].entries()) {
+      const { dir, put } = fixture(t);
+      const now = Date.now();
+      const shaA = '6'.repeat(40);
+      const poolCfg = { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 };
+      put('wake.json', JSON.stringify({ repo: 'owner/repo', targets: [{ ...a.route, reviewPool: poolCfg }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+      put('wake/reviews/' + a.route.name + '.json', { day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} });
+      const id = `pr18-punct-${idx}`;
+      put(`handoffs/${id}.json`, {
+        id, fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review',
+        commitSha: shaA, createdAt: new Date(now - 10_000).toISOString(),
+        goal,
+      });
+      const [dryRow] = (await wake.pass(dir, { 'dry-run': true }, {
+        listPrs: async () => [{ number: 18, state: 'MERGED', headRefOid: shaA, mergedAt: new Date(now - 5_000).toISOString() }],
+      })).report;
+      assert.deepEqual(dryRow.mail, [id], `${a.label} (${goal}): PR18 + PR19 URL conflict must stay preserved when only PR18 merges`);
+    }
+
+    // 2 & 3) Nested /pull/2/files/test.js and separate-field verifyCmd /pr2 must allow merged PR18 to settle cleanly.
+    for (const verifyCmd of ['node --test /pull/2/files/test.js', '/pr2']) {
+      const { dir, put } = fixture(t);
+      const now = Date.now();
+      const shaA = '7'.repeat(40);
+      const poolCfg = { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 };
+      put('wake.json', JSON.stringify({ repo: 'owner/repo', targets: [{ ...a.route, reviewPool: poolCfg }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+      put('wake/reviews/' + a.route.name + '.json', { day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} });
+      put('handoffs/pr18-review.json', {
+        id: 'pr18-review', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review',
+        commitSha: shaA, createdAt: new Date(now - 10_000).toISOString(),
+        goal: 'Review PR18', verifyCmd,
+      });
+      const [dryRow] = (await wake.pass(dir, { 'dry-run': true }, {
+        listPrs: async () => [{ number: 18, state: 'MERGED', headRefOid: shaA, mergedAt: new Date(now - 5_000).toISOString() }],
+      })).report;
+      assert.deepEqual(dryRow.mail, [], `${a.label} (${verifyCmd}): merged PR18 must settle cleanly`);
+    }
+  }
+});
