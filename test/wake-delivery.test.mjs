@@ -14529,6 +14529,7 @@ test('regression: trailing-slash URLs before sentence periods (pull/19/.), Markd
   for (const goal of [
     'Review PR18 and https://github.com/owner/repo/pull/19/.',
     'Review PR18 and /pull/19/files/.',
+    'Review PR18 and /pull/19/. 2 tests failed.',
     'Review PR18\n[second]: ../../../other/repo/pull/19',
     'Review PR18\n[second]: pull/19',
     'Review PR18\n[second]: <pull/19>',
@@ -14541,11 +14542,13 @@ test('regression: trailing-slash URLs before sentence periods (pull/19/.), Markd
     'Review PR18 and https://github.com/owner/repo/blob/main/a.js\u3001https://github.com/owner/repo/pull/19',
     'Review PR18 and https://github.com/owner/repo/blob/main/a.js\u3002https://github.com/owner/repo/pull/19',
     'Review PR18 and https://github.com/owner/repo/blob/main/a.js\uFF08https://github.com/owner/repo/pull/19\uFF09',
+    'Review PR18 and https://github.com/owner/repo/blob/main/a.js:https://github.com/other/repo/pull/19',
+    'Review PR18 and https://github.com/owner/repo/blob/main/a.js!https://github.com/other/repo/pull/19',
   ]) {
     assert.equal(extractPrNumber({ id: 'pr18-refdef', goal }), null, `expected conflict for: ${goal}`);
   }
 
-  // Foreign-repo inline CR links & multiline/list reference labels MUST return null under repo='owner/repo'.
+  // Foreign-repo inline CR links, multiline/list/continuation reference labels, punctuation-adjacent foreign URLs, and long query keys MUST return null under repo='owner/repo'.
   const baseReview = { id: 'pr18-check', fromAgent: 'codex', toAgent: 'antigravity', mode: 'review', commitSha: '5'.repeat(40) };
   for (const goal of [
     'Review [other](\r../../../other/repo/pull/18)',
@@ -14556,7 +14559,11 @@ test('regression: trailing-slash URLs before sentence periods (pull/19/.), Markd
     'Review [other]\n\n+ [other]: ../../fork/pull/18',
     'Review [other]\n\n1. [other]: ../../../other/repo/pull/18',
     'Review [other]\n\n> - [other]: ../../../other/repo/pull/18',
+    '10. See [other]\n\n    [other]: ../../../other/repo/pull/18',
+    'Review https://github.com/owner/repo/blob/main/a.js:https://github.com/other/repo/pull/18',
+    'Review https://github.com/owner/repo/blob/main/a.js\uFF01https://github.com/other/repo/pull/18',
     'Review https://github.com/other/repo/pull/18/files/.',
+    `Review https://github.com/other/repo/pull/18/?${'a'.repeat(200)}=1`,
   ]) {
     assert.equal(reviewHandoffPr({ ...baseReview, goal }, 'owner/repo'), null, `expected foreign-repo conflict for: ${goal}`);
   }
@@ -14572,16 +14579,20 @@ test('regression: trailing-slash URLs before sentence periods (pull/19/.), Markd
     { goal: 'Review PR18', notes: 'Run cp -r /pull/2/files/. /tmp/dst' },
     { goal: 'Review PR18\n\n    [artifact]: pull/2' },
     { goal: 'Review PR18\n\n\t[artifact]: pull/2' },
+    { goal: '10. Review PR18\n\n        [artifact]: pull/2' },
   ]) {
     assert.equal(extractPrNumber({ id: 'pr18-dot-keep', ...hSpec }), 18, `expected PR18 preserved for: ${hSpec.goal} | ${hSpec.notes ?? ''} | ${hSpec.verifyCmd ?? ''}`);
     assert.equal(reviewHandoffPr({ ...baseReview, ...hSpec }, 'owner/repo'), 18, `expected reviewHandoffPr=18 for: ${hSpec.goal} | ${hSpec.notes ?? ''} | ${hSpec.verifyCmd ?? ''}`);
   }
 
-  // Linear-time scaling check on repeated non-PR `pull/2` and single-line `[a]: pull/2` tokens.
+  // Linear-time scaling checks across whitespace-separated, contiguous path-repeated, and unmatched `]: pull/2` inputs.
   const tPerfStart = Date.now();
   assert.equal(extractPrNumber({ id: 'pr18-perf1', goal: 'Review PR18 ' + 'pull/2 '.repeat(8000) }), 18);
   assert.equal(extractPrNumber({ id: 'pr18-perf2', goal: 'Review PR18 ' + '[a]: pull/2 '.repeat(4000) }), 18);
-  assert.ok(Date.now() - tPerfStart < 2000, `expected linear-time parsing, took ${Date.now() - tPerfStart}ms`);
+  assert.equal(extractPrNumber({ id: 'pr18-perf3', goal: 'Review PR18 x' + '/pull/2.diff'.repeat(8000) }), 18);
+  assert.equal(extractPrNumber({ id: 'pr18-perf4', goal: 'Review PR18 ' + '/pull/2.'.repeat(4000) }), null);
+  assert.equal(extractPrNumber({ id: 'pr18-perf5', goal: 'Review PR18 ' + 'x'.repeat(50000) + ']: pull/2 '.repeat(4000) }), 18);
+  assert.ok(Date.now() - tPerfStart < 1500, `expected linear-time parsing, took ${Date.now() - tPerfStart}ms`);
 
   const adapters = [
     { label: 'antigravity', route: { name: 'ag-refdef', via: 'antigravity', conversation: 'conv-refdef', agents: ['antigravity'], directOnly: true }, reviewer: 'antigravity', fromAgent: 'codex' },
@@ -14589,15 +14600,19 @@ test('regression: trailing-slash URLs before sentence periods (pull/19/.), Markd
   ];
 
   for (const a of adapters) {
-    // 1) All regression families (including CR inline foreign links, multiline & list-contained foreign ref defs, foreign /pull/18/files/., and fullwidth-comma blob+PR URLs) MUST stay preserved when local PR18 merges.
+    // 1) All regression families (including CR inline foreign links, multiline/list/continuation foreign ref defs, punctuation-adjacent foreign URLs, sentence-period+digit, foreign /pull/18/files/., and fullwidth-comma blob+PR URLs) MUST stay preserved when local PR18 merges.
     for (const [idx, goal] of [
       'Review PR18 and https://github.com/owner/repo/pull/19/.',
       'Review PR18 and /pull/19/files/.',
+      'Review PR18 and /pull/19/. 2 tests failed.',
       'Review https://github.com/other/repo/pull/18/files/.',
       'Review [other](\r../../../other/repo/pull/18)',
       'Review [foo bar]\n\n[foo\nbar]: ../../fork/pull/18',
       'Review [other]\n\n- [other]: ../../../other/repo/pull/18',
       'Review [other]\n\n1. [other]: ../../fork/pull/18',
+      '10. See [other]\n\n    [other]: ../../../other/repo/pull/18',
+      'Review PR18 and https://github.com/owner/repo/blob/main/a.js:https://github.com/other/repo/pull/19',
+      'Review https://github.com/owner/repo/blob/main/a.js\uFF01https://github.com/other/repo/pull/18',
       'Review PR18\n[second]: ../../../other/repo/pull/19',
       'Review [other]\n\n[other]: ../../../other/repo/pull/18',
       'Review [other]\n\n[other]: ../../another-repo/pull/18',
