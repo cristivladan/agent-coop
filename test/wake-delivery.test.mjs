@@ -7893,3 +7893,109 @@ test('regression: damaged reviews.jsonl honors persisted supersession in dry-run
     assert.deepEqual(revertDry.mail, ['pr18-old']);
   }
 });
+
+test('regression: live supersession during damaged reviews.jsonl persists to review ledger so subsequent listPrs failure still suppresses stale SHA across dry-run, live, and manual wait', async (t) => {
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-dmg-pers-sup', via: 'antigravity', conversation: 'conv-dmg-pers-sup', agents: ['antigravity'], directOnly: true }, reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-dmg-pers-sup', via: 'codex', thread: 'thread-dmg-pers-sup', agents: ['codex'], directOnly: true }, reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    const { dir, put, cli } = fixture(t);
+    const now = Date.now();
+    const oldSha = 'a'.repeat(40);
+    const newSha = 'b'.repeat(40);
+    const route = {
+      ...a.route,
+      reviewPool: { reviewer: a.reviewer, maxParallel: 2, base: 'origin/main', maxPerDay: 5 },
+    };
+    put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+    put('reviews.jsonl', '{broken\n');
+    put('handoffs/pr18-old.json', { id: 'pr18-old', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: oldSha, prNumber: 18, createdAt: new Date(now - 5000).toISOString(), goal: 'Old PR 18 review' });
+    put('handoffs/pr18-new.json', { id: 'pr18-new', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: newSha, prNumber: 18, createdAt: new Date(now - 1000).toISOString(), goal: 'New PR 18 review' });
+
+    // Pass 1 (live, damaged reviews.jsonl, PR lookup returns newSha): delivers pr18-new and MUST persist supersession of pr18-old!
+    const [p1] = (await wake.pass(dir, {}, {
+      send: async () => ({ queued: true }),
+      listPrs: async () => [{ number: 18, state: 'OPEN', headRefOid: newSha }],
+    })).report;
+    assert.equal(p1.action, 'queued');
+    assert.deepEqual(p1.mail, ['pr18-new']);
+
+    // Pass 2: PR lookup now FAILS (offline / empty) — dry-run, live delivery, and manual wait MUST STILL suppress pr18-old!
+    const [dryOffline] = (await wake.pass(dir, { 'dry-run': true }, { listPrs: async () => { throw new Error('offline'); } })).report;
+    assert.equal(dryOffline.action, 'queued', `${a.label}: dry-run after offline PR lookup must not expose superseded pr18-old`);
+    assert.deepEqual(dryOffline.mail, ['pr18-new']);
+
+    let sends2 = 0;
+    const [liveOffline] = (await wake.pass(dir, {}, {
+      send: async () => { sends2++; return { queued: true }; },
+      listPrs: async () => { throw new Error('offline'); },
+    })).report;
+    assert.equal(sends2, 0, `${a.label}: live pass after offline PR lookup must not deliver superseded pr18-old`);
+    assert.deepEqual(liveOffline.mail, ['pr18-new']);
+
+    const waitOut = cli(script, 'wait', '--agent', a.reviewer, '--max-min', '0.001');
+    assert.doesNotMatch(waitOut, /pr18-old/, `${a.label}: manual wait after offline PR lookup must suppress persisted superseded pr18-old`);
+    assert.match(waitOut, /pr18-new/);
+  }
+});
+
+test('regression: healthy pooled scheduling suppresses unacknowledged dispatched review in manual wait once superseded on Antigravity and Codex', async (t) => {
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-sup-wait', via: 'antigravity', conversation: 'conv-sup-wait', agents: ['antigravity'], directOnly: true }, reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-sup-wait', via: 'codex', thread: 'thread-sup-wait', agents: ['codex'], directOnly: true }, reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    const { dir, put, cli } = fixture(t);
+    const now = Date.now();
+    const oldSha = 'a'.repeat(40);
+    const newSha = 'b'.repeat(40);
+    const route = {
+      ...a.route,
+      reviewPool: { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 },
+    };
+    put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+    mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+    writeFileSync(join(dir, 'wake/reviews/' + a.route.name + '.json'), JSON.stringify({ day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} }));
+    put('handoffs/pr18-old.json', { id: 'pr18-old', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: oldSha, prNumber: 18, createdAt: new Date(now - 5000).toISOString(), goal: 'Old PR 18 review' });
+
+    // Pass 1: pr18-old falls back to primary and is queued (unacknowledged).
+    const [p1] = (await wake.pass(dir, {}, {
+      send: async () => ({ queued: true }),
+      listPrs: async () => [{ number: 18, state: 'OPEN', headRefOid: oldSha }],
+    })).report;
+    assert.equal(p1.action, 'queued');
+    assert.deepEqual(p1.mail, ['pr18-old']);
+
+    // Pass 2: pr18-new supersedes pr18-old and persists supersession to wake/reviews/<target>.json.
+    put('handoffs/pr18-new.json', { id: 'pr18-new', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: newSha, prNumber: 18, createdAt: new Date(now - 1000).toISOString(), goal: 'New PR 18 review' });
+    const [p2] = (await wake.pass(dir, {}, {
+      send: async () => ({ queued: true }),
+      listPrs: async () => [{ number: 18, state: 'OPEN', headRefOid: newSha }],
+    })).report;
+    assert.equal(p2.action, 'queued');
+    assert.deepEqual(p2.mail, ['pr18-new']);
+    assert.equal((p2.reviews ?? []).find(r => r.sha === oldSha)?.state, 'superseded');
+
+    // Manual wait on healthy log MUST suppress superseded pr18-old and return ONLY pr18-new!
+    const waitOut = cli(script, 'wait', '--agent', a.reviewer, '--max-min', '0.001');
+    assert.match(waitOut, /pr18-new/, `${a.label}: manual wait must surface current unacknowledged pr18-new`);
+    assert.doesNotMatch(waitOut, /pr18-old/, `${a.label}: manual wait must suppress superseded unacknowledged pr18-old`);
+  }
+});

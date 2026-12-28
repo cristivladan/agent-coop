@@ -18,7 +18,7 @@ import { appendWakeJournal, claimWorker, commitWakeMemory, hasWakeJournal, isLeg
 import { syncState } from './coop-sync.mjs';
 import { atomicWriteJson as write } from './coop.mjs';
 import { canDeliver, codexActivity, deliver, unreachableReason } from './wake-adapters.mjs';
-import { deliveryKey, isHandoffReviewed, pendingReviewPrs, readSessionFallbackCoverage, recordLimitFallbackAccepted, reviewKeysWithOffset, scheduleReviews, splitReviews, validReviewKey } from './wake-reviews.mjs';
+import { deliveryKey, isHandoffReviewed, pendingReviewPrs, readSessionFallbackCoverage, recordLimitFallbackAccepted, reviewKeysWithOffset, scheduleReviews, splitReviews, syncSupersededStates, validReviewKey } from './wake-reviews.mjs';
 
 export { canDeliver, deliver };
 
@@ -1393,6 +1393,13 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
         ? readSessionFallbackCoverage(dir, target, receiptTarget, confirmedLimitMeta, memory?.items ?? {}, now, recoveredAckIds)
         : null;
       const board = splitForDelivery(dir, snapshot, routing, now, options, openPrHeads, config.repo, fallbackCoverage);
+      if (!dry && (board.fallbackSuperseded?.size || board.fallbackClearedSuperseded?.size)) {
+        try {
+          syncSupersededStates(dir, target.name, board.fallbackSuperseded, board.fallbackClearedSuperseded, now);
+        } catch {
+          board.reviewError ??= 'Review state update failed for ' + target.name;
+        }
+      }
       if (pendingLimitFlushFailed) board.reviewError ??= 'Review state update failed for ' + target.name;
       const reviews = routing.reviewPool && !(architectConflict && target.architect)
         ? scheduleReviews({ dir, cwd: resolve(flags.cwd ?? process.cwd()), target, board,

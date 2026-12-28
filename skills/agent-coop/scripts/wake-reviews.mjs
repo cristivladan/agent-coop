@@ -396,6 +396,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
   const pool = target.reviewPool;
   const cutoff = Math.max(parseSince(options.since), parseSince(target.since), now - options.maxAgeHours * 3600000);
   const groups = new Map(), resolved = new Set(), confirmedThrough = new Map(), fallbackLimitIds = new Map(), activeReviewJobIds = new Set();
+  const fallbackSuperseded = new Map(), fallbackClearedSuperseded = new Set();
   const awaitingReceipt = board.awaitingReceipt ? new Set(board.awaitingReceipt) : new Set();
   const selfReviews = new Set();
   const timestamp = h => Date.parse(h.createdAt) || 0;
@@ -520,8 +521,15 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
       if (fallbackCoverage) {
         if (fallbackCoverage.ledgerInvalid) continue;
         const newerThanSaved = Number.isFinite(savedEntry?.supersededByAt) && job.latestExplicitPrCreated >= savedEntry.supersededByAt;
-        const knownSuperseded = job.superseded ?? (matchesSaved && !newerThanSaved && !job.isCurrentHead ? savedEntry : null);
-        if (knownSuperseded) continue;
+        if (job.superseded) {
+          fallbackSuperseded.set(jid, job.superseded);
+          continue;
+        }
+        if ((job.isCurrentHead || newerThanSaved) && matchesSaved) {
+          fallbackClearedSuperseded.add(jid);
+        } else if (matchesSaved) {
+          continue;
+        }
         if (fallbackCoverage.heldJobs?.has(jid)) continue;
         const isDispatched = h => {
           const ack = ackFor?.(h);
@@ -581,6 +589,8 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     resolved,
     selfReviews,
     ...(fallbackLimitIds.size ? { fallbackLimitIds } : {}),
+    ...(fallbackSuperseded.size ? { fallbackSuperseded } : {}),
+    ...(fallbackClearedSuperseded.size ? { fallbackClearedSuperseded } : {}),
     ...(activeReviewJobIds.size ? { activeReviewJobIds } : {}),
     ...(awaitingReceipt.size ? { awaitingReceipt } : {}),
     requests: requests.sort((a, b) => a.created - b.created),
@@ -1081,6 +1091,15 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     // Never re-run an already accepted or ambiguous parent-thread delivery for the current session,
     // including unresolved fallback intents whose original handoff disappeared or was ACKed mid-pass.
     if (dispatchedByAck || (sessionId && unresolvedLimitFallbacks.has(id))) {
+      if (knownSuperseded) {
+        if (entry) {
+          row.state = entry.state;
+          row.currentSha = knownSuperseded.currentSha;
+        } else {
+          Object.assign(row, knownSuperseded, { state: 'superseded' });
+        }
+        continue;
+      }
       row.state = 'primary';
       // Queue acceptance prevents another launch. A manual wait still
       // needs the addressed request until delivery is confirmed, but never
@@ -1291,4 +1310,33 @@ export function recordLimitFallbackAccepted(dir, targetName, entries, fallbackAt
     }
   }
   save(file, state);
+}
+
+/** Persist or clear superseded SHAs in the review ledger during damaged-log fallback processing. */
+export function syncSupersededStates(dir, targetName, supersededMap, clearedSet, now = Date.now()) {
+  if (!supersededMap?.size && !clearedSet?.size) return;
+  const home = join(dir, 'wake', 'reviews');
+  const file = join(home, targetName + '.json');
+  const state = loadJobs(file);
+  let changed = false;
+  for (const [id, info] of supersededMap ?? []) {
+    state.superseded ??= {};
+    const prev = state.superseded[id];
+    const nextByAt = Number.isFinite(info.supersededByAt) ? info.supersededByAt : now;
+    if (!prev || prev.pr !== info.pr || prev.currentSha !== info.currentSha || !Number.isFinite(prev.at) || prev.supersededByAt !== nextByAt) {
+      state.superseded[id] = { pr: info.pr, currentSha: info.currentSha, at: now, supersededByAt: nextByAt };
+      changed = true;
+    }
+  }
+  for (const id of clearedSet ?? []) {
+    if (state.superseded?.[id]) {
+      delete state.superseded[id];
+      changed = true;
+    }
+  }
+  if (state.superseded && Object.keys(state.superseded).length === 0) delete state.superseded;
+  if (changed) {
+    mkdirSync(home, { recursive: true });
+    save(file, state);
+  }
 }
