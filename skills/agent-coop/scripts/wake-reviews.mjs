@@ -397,7 +397,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
   const hasPool = Boolean(pool || fallbackCoverage);
   const cutoff = Math.max(parseSince(options.since), parseSince(target.since), now - options.maxAgeHours * 3600000);
   const groups = new Map(), resolved = new Set(), confirmedThrough = new Map(), fallbackLimitIds = new Map(), activeReviewJobIds = new Set();
-  const fallbackSuperseded = new Map(), fallbackClearedSuperseded = new Set();
+  const fallbackSuperseded = new Map(), fallbackClearedSuperseded = new Map();
   const awaitingReceipt = board.awaitingReceipt ? new Set(board.awaitingReceipt) : new Set();
   const selfReviews = new Set();
   const timestamp = h => Date.parse(h.createdAt) || 0;
@@ -463,8 +463,9 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
       if (jid && !onlyVerdicts) activeReviewJobIds.add(jid);
     }
     const savedEntry = jid ? (persistedSuperseded?.[jid] ?? fallbackCoverage?.superseded?.[jid] ?? null) : null;
-    const validSaved = Number.isInteger(savedEntry?.pr) && savedEntry.pr > 0
-      && typeof savedEntry?.currentSha === 'string' && fullSha.test(savedEntry.currentSha);
+    const validSaved = isValidSavedSuperseded(savedEntry);
+    const explicitByAlias = new Map();
+    const liveSupersededAliases = new Map();
     if (hasPool) {
       // Superseding requires at least one handoff with an explicit/ID PR number (so incidental mentions like
       // 'Fix regression from PR #1151' never trigger supersession alone). Plain follow-ups with no PR ref and
@@ -483,30 +484,49 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
         job.mentionedPrs = allPrs;
         if (idPrs.length > 0 && allPrs.size === 1 && pr) {
         job.pr = pr;
-        job.latestExplicitPrCreated = Math.max(0, ...prHandoffs
-          .filter(h => {
-            const hi = handoffPrInfo(h, false, repo);
-            return hi.kind === 'pr' && hi.pr === pr;
-          })
-          .map(h => Date.parse(h.createdAt) || 0));
+        for (const h of prHandoffs) {
+          const hi = handoffPrInfo(h, false, repo);
+          if (hi.kind === 'pr' && hi.pr === pr) {
+            const t = Date.parse(h.createdAt) || 0;
+            explicitByAlias.set(h.toAgent, Math.max(explicitByAlias.get(h.toAgent) ?? 0, t));
+          }
+        }
+        job.latestExplicitPrCreated = Math.max(0, ...explicitByAlias.values());
         if (openPrHeads?.has(pr)) {
           const currentSha = openPrHeads.get(pr);
           if (currentSha !== job.sha) {
-            // Only supersede when a strictly newer eligible review request for the same PR already targets currentSha.
-            // Use the same explicit-PR timestamp basis as persisted supersession so plain follow-ups produce identical
-            // decisions on the first pass and after persistence.
+            // Only supersede when a strictly newer eligible review request for the same PR already targets currentSha
+            // on the SAME reviewer alias. Track per-alias supersession so one alias never suppresses another alias.
             const latestJobCreated = Math.max(...prHandoffs.map(h => Date.parse(h.createdAt) || 0));
-            const newerHeadTimes = board.handoffs
-              .filter(h => {
-                if (!reviewable(h) || !prHandoffs.some(orig => orig.fromAgent.toLowerCase() === h.fromAgent.toLowerCase() && orig.toAgent === h.toAgent)) return false;
-                if (h.commitSha.toLowerCase() !== currentSha) return false;
-                if (!(Date.parse(h.createdAt) > job.latestExplicitPrCreated)) return false;
-                const hi = handoffPrInfo(h, false, repo);
-                return hi.kind === 'pr' && hi.pr === pr;
-              })
-              .map(h => Date.parse(h.createdAt) || 0);
-            if (newerHeadTimes.length > 0) {
-              job.superseded = { pr, currentSha, supersededByAt: Math.max(...newerHeadTimes) };
+            const byAlias = new Map();
+            for (const orig of prHandoffs) {
+              const list = byAlias.get(orig.toAgent) ?? [];
+              list.push(orig);
+              byAlias.set(orig.toAgent, list);
+            }
+            for (const [alias, aliasOrigs] of byAlias) {
+              const aliasLatest = explicitByAlias.get(alias) ?? 0;
+              const newerHeadTimes = board.handoffs
+                .filter(h => {
+                  if (!reviewable(h) || h.toAgent !== alias) return false;
+                  if (!aliasOrigs.some(orig => orig.fromAgent.toLowerCase() === h.fromAgent.toLowerCase())) return false;
+                  if (h.commitSha.toLowerCase() !== currentSha) return false;
+                  if (!(Date.parse(h.createdAt) > aliasLatest)) return false;
+                  const hi = handoffPrInfo(h, false, repo);
+                  return hi.kind === 'pr' && hi.pr === pr;
+                })
+                .map(h => Date.parse(h.createdAt) || 0);
+              if (newerHeadTimes.length > 0) {
+                liveSupersededAliases.set(alias, Math.max(...newerHeadTimes));
+              }
+            }
+            if (liveSupersededAliases.size > 0) {
+              job.superseded = {
+                pr,
+                currentSha,
+                supersededByAt: Math.max(...liveSupersededAliases.values()),
+                aliases: Object.fromEntries(liveSupersededAliases),
+              };
             }
             job.latestCreated = latestJobCreated;
           } else {
@@ -519,6 +539,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
         job.hasPrConflict = true;
       }
     }
+    job.explicitByAlias = explicitByAlias;
     job.latestCreated ??= Math.max(...prHandoffs.map(h => Date.parse(h.createdAt) || 0));
     job.latestExplicitPrCreated ??= 0;
     const matchesSaved = !job.hasPrConflict && validSaved
@@ -527,23 +548,50 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
       // Authoritative PR lookup confirms a saved PR reverted back to this SHA even after the original PR-prefixed handoff expired.
       job.isCurrentHead = true;
     }
+    const isAliasSavedSuperseded = (alias) => {
+      if (!matchesSaved || job.isCurrentHead) return false;
+      const cutoffAt = savedAliasCutoff(savedEntry, alias);
+      if (!Number.isFinite(cutoffAt)) return false;
+      return (explicitByAlias.get(alias) ?? 0) < cutoffAt;
+    };
+    const isAliasSuperseded = (alias) => liveSupersededAliases.has(alias) || isAliasSavedSuperseded(alias);
     if (onlyVerdicts) {
-      const newerThanSaved = Number.isFinite(savedEntry?.supersededByAt) && job.latestExplicitPrCreated >= savedEntry.supersededByAt;
-      const knownSuperseded = job.superseded ?? (matchesSaved && !newerThanSaved && !job.isCurrentHead ? savedEntry : null);
-      if (!knownSuperseded) handoffs.push(...job.handoffs);
+      const remaining = job.handoffs.filter(h => !isAliasSuperseded(h.toAgent));
+      if (remaining.length) handoffs.push(...remaining);
       continue;
     }
     if (!hasActive) {
-      // Confirmed/consumed groups still participate in supersession persistence and authoritative revert clearing.
+      // Confirmed/consumed groups still participate in alias-scoped supersession persistence and authoritative revert clearing.
       if (hasPool && !fallbackCoverage?.ledgerInvalid) {
-        const newerThanSaved = Number.isFinite(savedEntry?.supersededByAt) && job.latestExplicitPrCreated >= savedEntry.supersededByAt;
         if (job.superseded) {
           fallbackSuperseded.set(jid, job.superseded);
-        } else if ((job.isCurrentHead || newerThanSaved) && matchesSaved) {
-          fallbackClearedSuperseded.add(jid);
+        } else if (matchesSaved) {
+          if (job.isCurrentHead) {
+            fallbackClearedSuperseded.set(jid, null);
+          } else {
+            const clearedAliases = [...explicitByAlias.entries()]
+              .filter(([alias, ts]) => {
+                const cutoffAt = savedAliasCutoff(savedEntry, alias);
+                return Number.isFinite(cutoffAt) && ts >= cutoffAt;
+              })
+              .map(([alias]) => alias);
+            if (clearedAliases.length) fallbackClearedSuperseded.set(jid, clearedAliases);
+          }
         }
       }
       continue;
+    }
+    if (hasPool && !fallbackCoverage?.ledgerInvalid) {
+      const remaining = job.handoffs.filter(h => !isAliasSuperseded(h.toAgent));
+      if (remaining.length > 0 && remaining.length < job.handoffs.length) {
+        // Partial alias supersession: persist superseded aliases without suppressing unsuperseded aliases.
+        if (job.superseded) {
+          fallbackSuperseded.set(jid, job.superseded);
+          delete job.superseded;
+        }
+        job.handoffs = remaining;
+        job.created = Date.parse(job.handoffs[0].createdAt);
+      }
     }
     if (!pool) {
       const pick = (list) => {
@@ -554,14 +602,24 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
       };
       if (fallbackCoverage) {
         if (fallbackCoverage.ledgerInvalid) continue;
-        const newerThanSaved = Number.isFinite(savedEntry?.supersededByAt) && job.latestExplicitPrCreated >= savedEntry.supersededByAt;
-        if (job.superseded) {
+        const activeAliases = [...new Set(job.handoffs.map(h => h.toAgent))];
+        const allSuperseded = activeAliases.every(isAliasSuperseded);
+        if (job.superseded && allSuperseded) {
           fallbackSuperseded.set(jid, job.superseded);
           continue;
         }
-        if ((job.isCurrentHead || newerThanSaved) && matchesSaved) {
-          fallbackClearedSuperseded.add(jid);
-        } else if (matchesSaved) {
+        if (matchesSaved) {
+          if (job.isCurrentHead) {
+            fallbackClearedSuperseded.set(jid, null);
+          } else {
+            const clearedAliases = activeAliases.filter(alias => {
+              const cutoffAt = savedAliasCutoff(savedEntry, alias);
+              return Number.isFinite(cutoffAt) && (explicitByAlias.get(alias) ?? 0) >= cutoffAt;
+            });
+            if (clearedAliases.length) fallbackClearedSuperseded.set(jid, clearedAliases);
+            else if (allSuperseded) continue;
+          }
+        } else if (allSuperseded) {
           continue;
         }
         if (fallbackCoverage.heldJobs?.has(jid)) continue;
@@ -767,6 +825,75 @@ async function runReview({ dir, cwd, job, target, config, session }) {
 // the evidence and hold only this pool. Never reset it or replay the jobs.
 const jobStates = new Set(['running', 'unknown', 'reviewed', 'failed', 'diff-unavailable', 'needs-review']);
 const isPlainObject = v => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+function validSavedAliases(entry) {
+  if (entry?.aliases === undefined) return null;
+  if (!isPlainObject(entry.aliases)) return false;
+  const map = new Map();
+  for (const [alias, at] of Object.entries(entry.aliases)) {
+    if (!alias || !Number.isFinite(at)) return false;
+    map.set(alias, at);
+  }
+  return map.size ? map : false;
+}
+function isValidSavedSuperseded(entry) {
+  return Number.isInteger(entry?.pr) && entry.pr > 0
+    && typeof entry?.currentSha === 'string' && fullSha.test(entry.currentSha)
+    && validSavedAliases(entry) !== false;
+}
+function savedAliasCutoff(entry, alias) {
+  if (!isValidSavedSuperseded(entry)) return null;
+  const map = validSavedAliases(entry);
+  if (map === null) return Number.isFinite(entry.supersededByAt) ? entry.supersededByAt : Infinity;
+  return map.has(alias) ? map.get(alias) : null;
+}
+function mergeSupersededRecord(prev, info, now) {
+  const nextByAt = Number.isFinite(info.supersededByAt) ? info.supersededByAt : now;
+  const sameHead = Boolean(prev && prev.pr === info.pr && prev.currentSha === info.currentSha);
+  let nextAliases;
+  if (isPlainObject(info.aliases) && Object.keys(info.aliases).length) {
+    nextAliases = (sameHead && isPlainObject(prev.aliases)) ? { ...prev.aliases } : {};
+    for (const [alias, ts] of Object.entries(info.aliases)) {
+      if (alias && Number.isFinite(ts)) nextAliases[alias] = Math.max(nextAliases[alias] ?? -Infinity, ts);
+    }
+  }
+  const mergedByAt = sameHead && Number.isFinite(prev.supersededByAt) ? Math.max(prev.supersededByAt, nextByAt) : nextByAt;
+  const aliasesEqual = (a, b) => {
+    if (!a && !b) return true;
+    if (!a || !b) return false;
+    const ka = Object.keys(a), kb = Object.keys(b);
+    return ka.length === kb.length && ka.every(k => a[k] === b[k]);
+  };
+  if (sameHead && Number.isFinite(prev.at) && prev.supersededByAt === mergedByAt && aliasesEqual(prev.aliases, nextAliases)) {
+    return null;
+  }
+  return {
+    pr: info.pr,
+    currentSha: info.currentSha,
+    at: now,
+    supersededByAt: mergedByAt,
+    ...(nextAliases ? { aliases: nextAliases } : {}),
+  };
+}
+function clearSavedSuperseded(state, id, aliasesToClear) {
+  const cur = state.superseded?.[id];
+  if (!cur) return false;
+  if (!aliasesToClear || !isPlainObject(cur.aliases)) {
+    delete state.superseded[id];
+    return true;
+  }
+  let changed = false;
+  for (const alias of aliasesToClear) {
+    if (Object.hasOwn(cur.aliases, alias)) {
+      delete cur.aliases[alias];
+      changed = true;
+    }
+  }
+  if (Object.keys(cur.aliases).length === 0) {
+    delete state.superseded[id];
+    changed = true;
+  }
+  return changed;
+}
 function isValidLimitAcceptedEntry(val) {
   if (Number.isFinite(val)) return true;
   if (!isPlainObject(val)) return false;
@@ -1030,11 +1157,10 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
   const persistSuperseded = (id, info) => {
     if (dry) return;
     state.superseded ??= {};
-    const prev = state.superseded[id];
-    const nextByAt = Number.isFinite(info.supersededByAt) ? info.supersededByAt : now;
-    if (!prev || prev.pr !== info.pr || prev.currentSha !== info.currentSha || !Number.isFinite(prev.at) || prev.supersededByAt !== nextByAt) {
+    const merged = mergeSupersededRecord(state.superseded[id], info, now);
+    if (merged) {
       mkdirSync(home, { recursive: true });
-      state.superseded[id] = { pr: info.pr, currentSha: info.currentSha, at: now, supersededByAt: nextByAt };
+      state.superseded[id] = merged;
       changed = true;
     }
   };
@@ -1043,24 +1169,33 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     const entry = state.items[id];
     const row = { ids: job.handoffs.map(h => h.id), sha: job.sha };
     const savedSuperseded = state.superseded?.[id];
-    const validSaved = Number.isInteger(savedSuperseded?.pr) && savedSuperseded.pr > 0
-      && typeof savedSuperseded?.currentSha === 'string' && fullSha.test(savedSuperseded.currentSha);
+    const validSaved = isValidSavedSuperseded(savedSuperseded);
     const matchesSavedPr = !job.hasPrConflict && validSaved
       && (job.pr != null ? savedSuperseded.pr === job.pr : (!job.mentionedPrs?.size || (job.mentionedPrs.size === 1 && job.mentionedPrs.has(savedSuperseded.pr))));
-    const newerThanSaved = Number.isFinite(savedSuperseded?.supersededByAt) && (job.latestExplicitPrCreated ?? 0) >= savedSuperseded.supersededByAt;
-    let knownSuperseded = job.superseded ?? (matchesSavedPr && !newerThanSaved ? savedSuperseded : null);
+    const activeAliases = [...new Set(job.handoffs.map(h => h.toAgent))];
+    const aliasExplicit = (alias) => job.explicitByAlias?.get(alias) ?? (job.explicitByAlias ? 0 : (job.latestExplicitPrCreated ?? 0));
+    const savedCoversAll = matchesSavedPr && activeAliases.length > 0 && activeAliases.every(alias => {
+      const c = savedAliasCutoff(savedSuperseded, alias);
+      return Number.isFinite(c) && aliasExplicit(alias) < c;
+    });
+    const clearedAliases = matchesSavedPr ? activeAliases.filter(alias => {
+      const c = savedAliasCutoff(savedSuperseded, alias);
+      return Number.isFinite(c) && aliasExplicit(alias) >= c;
+    }) : [];
+    let knownSuperseded = job.superseded ?? (savedCoversAll && !job.isCurrentHead ? savedSuperseded : null);
     if (job.superseded) {
       // Newly established supersession takes precedence over clearing a saved record (e.g. A -> B -> A -> C).
       // Persist supersession independently of existing ledger entries so failed/needs-review/diff-unavailable
       // entries never resume primary fallback after PR close or transient listPrs failure.
       persistSuperseded(id, job.superseded);
-    } else if ((job.isCurrentHead || newerThanSaved) && matchesSavedPr) {
+    } else if (matchesSavedPr && (job.isCurrentHead || clearedAliases.length)) {
       // Clear stale supersession when an authoritative PR lookup shows this SHA is HEAD again
-      // or a fresh explicit re-review request arrives after the superseding request.
+      // or a fresh explicit re-review request arrives after the superseding request for that alias.
       if (!dry) {
-        delete state.superseded[id];
-        if (Object.keys(state.superseded).length === 0) delete state.superseded;
-        changed = true;
+        if (clearSavedSuperseded(state, id, job.isCurrentHead ? null : clearedAliases)) {
+          if (state.superseded && Object.keys(state.superseded).length === 0) delete state.superseded;
+          changed = true;
+        }
       }
       knownSuperseded = null;
     }
@@ -1289,11 +1424,8 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
   }
   if (!dry) {
     for (const [id, info] of board.fallbackSuperseded ?? []) persistSuperseded(id, info);
-    for (const id of board.fallbackClearedSuperseded ?? []) {
-      if (state.superseded?.[id]) {
-        delete state.superseded[id];
-        changed = true;
-      }
+    for (const [id, aliases] of board.fallbackClearedSuperseded ?? []) {
+      if (clearSavedSuperseded(state, id, aliases)) changed = true;
     }
     if (state.superseded && Object.keys(state.superseded).length === 0) delete state.superseded;
   }
@@ -1360,27 +1492,23 @@ export function recordLimitFallbackAccepted(dir, targetName, entries, fallbackAt
   save(file, state);
 }
 
-/** Persist or clear superseded SHAs in the review ledger during damaged-log fallback processing. */
-export function syncSupersededStates(dir, targetName, supersededMap, clearedSet, now = Date.now()) {
-  if (!supersededMap?.size && !clearedSet?.size) return;
+/** Persist or clear alias-scoped superseded SHAs in the review ledger during damaged-log fallback processing. */
+export function syncSupersededStates(dir, targetName, supersededMap, clearedMap, now = Date.now()) {
+  if (!supersededMap?.size && !clearedMap?.size) return;
   const home = join(dir, 'wake', 'reviews');
   const file = join(home, targetName + '.json');
   const state = loadJobs(file);
   let changed = false;
   for (const [id, info] of supersededMap ?? []) {
     state.superseded ??= {};
-    const prev = state.superseded[id];
-    const nextByAt = Number.isFinite(info.supersededByAt) ? info.supersededByAt : now;
-    if (!prev || prev.pr !== info.pr || prev.currentSha !== info.currentSha || !Number.isFinite(prev.at) || prev.supersededByAt !== nextByAt) {
-      state.superseded[id] = { pr: info.pr, currentSha: info.currentSha, at: now, supersededByAt: nextByAt };
+    const merged = mergeSupersededRecord(state.superseded[id], info, now);
+    if (merged) {
+      state.superseded[id] = merged;
       changed = true;
     }
   }
-  for (const id of clearedSet ?? []) {
-    if (state.superseded?.[id]) {
-      delete state.superseded[id];
-      changed = true;
-    }
+  for (const [id, aliases] of clearedMap ?? []) {
+    if (clearSavedSuperseded(state, id, aliases)) changed = true;
   }
   if (state.superseded && Object.keys(state.superseded).length === 0) delete state.superseded;
   if (changed) {

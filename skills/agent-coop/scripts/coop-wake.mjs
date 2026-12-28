@@ -916,11 +916,15 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
       lastActivity = Math.max(lastActivity, lastActive({ events: newEvents, mail: newMail }, target.agents));
     }
     if (target.via === 'codex') lastActivity = Math.max(lastActivity, codexActivity(target.thread));
-    const rev = readNewReviews();
-    if (rev.reset) liveReviewed.clear();
-    for (const r of rev.records) {
-      const k = validReviewKey(r);
-      if (k) liveReviewed.add(k);
+    try {
+      const rev = readNewReviews();
+      if (rev.reset) liveReviewed.clear();
+      for (const r of rev.records) {
+        const k = validReviewKey(r);
+        if (k) liveReviewed.add(k);
+      }
+    } catch {
+      // Unreadable reviews.jsonl (e.g. EACCES / EIO) must never abort ordinary receipt delivery in degraded mode.
     }
   };
   const isReviewedNow = (m) => {
@@ -1720,30 +1724,39 @@ async function main(argv) {
           if (board.reviewError) {
             const waitReceiptTarget = receiptIdentityTarget(target);
             if (!waitReceiptTarget && !target.reviewPool) continue;
-            try {
-              let confirmedLimitMeta = null, recoveredAckIds = null, waitItems = {};
-              if (waitReceiptTarget) {
+            let confirmedLimitMeta = null, recoveredAckIds = null, waitItems = {}, memoryReadable = true;
+            if (waitReceiptTarget) {
+              try {
                 const waitMemory = readWakeMemory(join(dir, 'wake', target.name + '.json'), null);
                 waitItems = waitMemory?.items ?? {};
                 const recovered = recoverAckedLimitFallbacks(dir, waitMemory, waitReceiptTarget, board, now);
                 ({ confirmedLimitMeta, recoveredAckIds } = buildConfirmedLimitInfo(waitMemory, recovered, now));
+              } catch {
+                memoryReadable = false;
+                warnings.push('Delivery state unavailable for ' + target.name);
               }
-              const fallbackCoverage = target.reviewPool
-                ? readSessionFallbackCoverage(dir, target, waitReceiptTarget, confirmedLimitMeta, waitItems, now, recoveredAckIds)
-                : null;
-              if (fallbackCoverage?.ledgerInvalid) {
-                warnings.push('Review state unavailable for ' + target.name + ' (inspect wake/reviews)');
-              }
-              board = splitForDelivery(dir, board, { ...target, reviewPool: undefined }, now, options, openPrHeads, config.repo, fallbackCoverage, agents);
-            } catch {
-              warnings.push('Delivery state unavailable for ' + target.name);
-              board = splitReviews(board, target, now, options, {
-                onlyVerdicts: true,
-                openPrHeads,
-                persistedSuperseded: target.reviewPool ? savedSuperseded(dir, target) : undefined,
-                repo: config.repo,
-              });
             }
+            const fallbackCoverage = target.reviewPool
+              ? readSessionFallbackCoverage(dir, target, memoryReadable ? waitReceiptTarget : null, confirmedLimitMeta, waitItems, now, recoveredAckIds)
+              : null;
+            if (fallbackCoverage?.ledgerInvalid) {
+              warnings.push('Review state unavailable for ' + target.name + ' (inspect wake/reviews)');
+            }
+            if (memoryReadable) {
+              try {
+                board = splitForDelivery(dir, board, { ...target, reviewPool: undefined }, now, options, openPrHeads, config.repo, fallbackCoverage, agents);
+                continue;
+              } catch {
+                warnings.push('Delivery state unavailable for ' + target.name);
+              }
+            }
+            // Receipt memory unreadable: still enforce provider guard, heldJobs, and supersession from readable review ledger.
+            board = splitReviews(board, { ...target, reviewPool: undefined }, now, options, {
+              openPrHeads,
+              repo: config.repo,
+              fallbackCoverage,
+              waitingFor: agents,
+            });
             continue;
           }
           if (!target.reviewPool || !wakeHealth(dir, target.name, now).service.startsWith('Running')) {
@@ -1759,12 +1772,19 @@ async function main(argv) {
             board = splitForDelivery(dir, board, target, now, options, openPrHeads, config.repo);
           } catch {
             // Local delivery state may become unreadable after the health check.
+            // Still enforce provider self-review guard, heldJobs, and supersession from readable review ledger.
             warnings.push('Delivery state unavailable for ' + target.name);
-            board = splitReviews(board, target, now, options, {
-              onlyVerdicts: true,
+            const fallbackCoverage = target.reviewPool
+              ? readSessionFallbackCoverage(dir, target, null, null, {}, now, null)
+              : null;
+            if (fallbackCoverage?.ledgerInvalid) {
+              warnings.push('Review state unavailable for ' + target.name + ' (inspect wake/reviews)');
+            }
+            board = splitReviews(board, { ...target, reviewPool: undefined }, now, options, {
               openPrHeads,
-              persistedSuperseded: target.reviewPool ? savedSuperseded(dir, target) : undefined,
               repo: config.repo,
+              fallbackCoverage,
+              waitingFor: agents,
             });
             continue;
           }
