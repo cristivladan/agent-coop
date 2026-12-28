@@ -250,9 +250,9 @@ function reviewable(h) {
 
 const handoffKey = h => deliveryKey({ id: h.id, from: h.fromAgent, to: h.toAgent, created: Date.parse(h.createdAt) });
 
-const codeBrowserUrlRe = /(?:https?:\/\/[^/\s#?]+|\bgithub\.com)\/[^/\s#?]+\/[^/\s#?]+\/(?:blob|tree|raw|edit|blame)\/(?:[^\s"'`<>()[\]{}|,;—–]|[,;—–](?!(?:\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?\/pull\/|(?:\.{1,2}\/)+pull\/|https?:\/\/|github\.com\/))+/gi;
+const codeBrowserUrlRe = /(?:https?:\/\/[^/\s#?]+|\bgithub\.com)\/[^/\s#?]+\/[^/\s#?]+\/(?:blob|tree|raw|edit|blame)\/(?:[^\s"'`\u2018\u2019\u201A\u201C\u201D\u201E\u00AB\u00BB\u2039\u203A<>()[\]{}|,;—–]|[,;—–](?![*_~]{0,3}(?:(?:\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?\/pull\/|(?:\.{1,2}\/)+(?:[A-Za-z0-9_.-]+\/){0,2}pull\/|https?:\/\/|github\.com\/)))+/gi;
 const fullPrUrlPrefixRe = /(?:https?:\/\/(?:patch-diff\.githubusercontent\.com\/raw|[^/\s#?]+)|\bgithub\.com)\/([^/\s#?]+\/[^/\s#?]+)(?=\/pull\/\d+(?![A-Za-z0-9]))/gi;
-const pathSegStartRe = /^(?:[\p{L}\p{N}_@~+$%=(\[{\/-]|\.[\p{L}\p{N}_]|[:!][\p{L}\p{N}_])/u;
+const pathSegStartRe = /^(?:[\p{L}\p{N}_@~+$%=(\[{\/-]|\.[\p{L}\p{N}_]|\.{1,2}(?=$|[\s/])|[:!][\p{L}\p{N}_])/u;
 const fullUrlTrailEmphRe = /^(?:\*{1,3}|~~|__?)(?![\p{L}\p{N}_*/~]|\.[\p{L}\p{N}_])/u;
 const isNonPathRest = rest => /^_{1,2}(?![\p{L}\p{N}_\/-]|\.[\p{L}\p{N}_])/u.test(rest)
   || !/^(?:[\p{L}\p{N}_\/-]|\.[\p{L}\p{N}_])/u.test(rest);
@@ -294,7 +294,7 @@ function isValidPullPrefix(before, after, hasLeadingSlash) {
   if (/^\/(?:head|merge)\b/i.test(after)) return true;
   if (!before || !/[A-Za-z0-9_./-]$/.test(before)) return true;
   if (/(?<![A-Za-z0-9_./-])(?:\.|\.\.(?:\/\.\.)*)$/.test(before)) return true;
-  if (/(?<=\]\([ \t]*<?)\.\.(?:\/\.\.)*(?:\/(?!\.\.?$)[A-Za-z0-9_.-]+){1,2}$/.test(before)) return true;
+  if (/(?<=\]\(\s*<?)\.\.(?:\/\.\.)*(?:\/(?!\.\.?$)[A-Za-z0-9_.-]+){1,2}$/.test(before)) return true;
   if (/(?<![A-Za-z0-9_./-])\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(before)) return true;
   return false;
 }
@@ -308,7 +308,7 @@ function textPrNumbers(text, { includeBareHash = false } = {}) {
   const pullScan = text
     .replace(codeBrowserUrlRe, '\0')
     .replace(fullPrUrlPrefixRe, '\u0001');
-  for (const m of pullScan.matchAll(/(?:\/|(?<=\]\([ \t]*<?))pull\/(\d+)(?![A-Za-z0-9])/gi)) {
+  for (const m of pullScan.matchAll(/(?:\/|(?<=\]\(\s*<?))pull\/(\d+)(?![A-Za-z0-9])/gi)) {
     const before = pullScan.slice(0, m.index);
     const after = pullScan.slice(m.index + m[0].length);
     const hasLeadingSlash = m[0].startsWith('/');
@@ -364,29 +364,45 @@ export function extractPrNumber(h) {
 }
 
 function handoffMentionedRepos(h) {
-  const text = requestText(h);
   const repos = new Set();
-  const scanText = text.replace(codeBrowserUrlRe, '\0');
-  for (const m of scanText.matchAll(/(?:https?:\/\/(?:patch-diff\.githubusercontent\.com\/raw|[^/\s#?]+)|\bgithub\.com)\/([^/\s#?]+\/[^/\s#?]+)\/pull\/(\d+)(?![A-Za-z0-9])/gi)) {
-    if (isValidPullSuffix(scanText.slice(m.index + m[0].length), true)) {
-      repos.add(m[1].toLowerCase());
+  for (const field of [h.goal, h.notes, h.verifyCmd, h.verify]) {
+    if (typeof field !== 'string' || !field) continue;
+    const scanText = field.replace(codeBrowserUrlRe, '\0');
+    for (const m of scanText.matchAll(/(?:https?:\/\/(?:patch-diff\.githubusercontent\.com\/raw|[^/\s#?]+)|\bgithub\.com)\/([^/\s#?]+\/[^/\s#?]+)\/pull\/(\d+)(?![A-Za-z0-9])/gi)) {
+      if (isValidPullSuffix(scanText.slice(m.index + m[0].length), true)) {
+        repos.add(m[1].toLowerCase());
+      }
     }
-  }
-  const pullScan = scanText.replace(fullPrUrlPrefixRe, '\u0001');
-  for (const m of pullScan.matchAll(/(?<![A-Za-z0-9_./-])\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)(?![A-Za-z0-9])/gi)) {
-    if (isValidPullSuffix(pullScan.slice(m.index + m[0].length), false)) {
-      repos.add(m[1].toLowerCase());
+    const pullScan = scanText.replace(fullPrUrlPrefixRe, '\u0001');
+    for (const m of pullScan.matchAll(/(?<![A-Za-z0-9_./-])\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)(?![A-Za-z0-9])/gi)) {
+      if (isValidPullSuffix(pullScan.slice(m.index + m[0].length), false)) {
+        repos.add(m[1].toLowerCase());
+      }
     }
-  }
-  for (const m of pullScan.matchAll(/(?<=\]\([ \t]*<?)(?:\.\.\/)+(?!\.\.?\/)([A-Za-z0-9_.-]+)\/(?!\.\.?\/)([A-Za-z0-9_.-]+)\/pull\/(\d+)(?![A-Za-z0-9])/gi)) {
-    if (isValidPullSuffix(pullScan.slice(m.index + m[0].length), false)) {
-      repos.add(`${m[1]}/${m[2]}`.toLowerCase());
+    for (const m of pullScan.matchAll(/(?<=\]\(\s*<?)(?:\.\.\/)+(?!\.\.?\/)([A-Za-z0-9_.-]+)\/(?!\.\.?\/)([A-Za-z0-9_.-]+)\/pull\/(\d+)(?![A-Za-z0-9])/gi)) {
+      if (isValidPullSuffix(pullScan.slice(m.index + m[0].length), false)) {
+        repos.add(`${m[1]}/${m[2]}`.toLowerCase());
+      }
     }
-  }
-  for (const [, shortRepo] of text.matchAll(/(?<![\w/.-])([a-z0-9_.-]+\/[a-z0-9_.-]+)#(\d+)\b/gi)) {
-    repos.add(shortRepo.toLowerCase());
+    for (const [, shortRepo] of field.matchAll(/(?<![\w/.-])([a-z0-9_.-]+\/[a-z0-9_.-]+)#(\d+)\b/gi)) {
+      repos.add(shortRepo.toLowerCase());
+    }
   }
   return repos;
+}
+
+function handoffRelativeRepoNames(h) {
+  const names = new Set();
+  for (const field of [h.goal, h.notes, h.verifyCmd, h.verify]) {
+    if (typeof field !== 'string' || !field) continue;
+    const pullScan = field.replace(codeBrowserUrlRe, '\0').replace(fullPrUrlPrefixRe, '\u0001');
+    for (const m of pullScan.matchAll(/(?<=\]\(\s*<?)(?:\.\.\/)+(?!\.\.?\/)([A-Za-z0-9_.-]+)\/pull\/(\d+)(?![A-Za-z0-9])/gi)) {
+      if (isValidPullSuffix(pullScan.slice(m.index + m[0].length), false)) {
+        names.add(m[1].toLowerCase());
+      }
+    }
+  }
+  return names;
 }
 
 /** Classify a handoff's PR scope using one rule: unambiguous PR number, no PR ref, or conflicting/multi-PR ref. */
@@ -394,10 +410,17 @@ function handoffPrInfo(h, groupHasExplicitPr = false, repo = null) {
   const text = requestText(h);
   const sameRepoPrs = [];
   const mentionedRepos = handoffMentionedRepos(h);
+  const relRepoNames = handoffRelativeRepoNames(h);
   if (repo) {
     const expectedRepo = repo.toLowerCase();
     for (const r of mentionedRepos) {
       if (r !== expectedRepo) return { kind: 'conflict' };
+    }
+    const expectedRepoName = expectedRepo.split('/')[1];
+    if (expectedRepoName) {
+      for (const name of relRepoNames) {
+        if (name !== expectedRepoName) return { kind: 'conflict' };
+      }
     }
     // Catch repository-qualified shorthand such as `other/repo#12`, and record matching same-repo `#N`
     // numbers so multi-PR requests like `Review PR #12 and example/repo#13` are always treated as conflicts.
@@ -407,7 +430,11 @@ function handoffPrInfo(h, groupHasExplicitPr = false, repo = null) {
       if (Number.isInteger(n) && n > 0) sameRepoPrs.push(n);
     }
   } else {
-    if (mentionedRepos.size > 1) return { kind: 'conflict' };
+    if (mentionedRepos.size > 1 || relRepoNames.size > 1) return { kind: 'conflict' };
+    if (mentionedRepos.size === 1 && relRepoNames.size === 1) {
+      const expectedName = [...mentionedRepos][0].split('/')[1];
+      if (expectedName && [...relRepoNames][0] !== expectedName) return { kind: 'conflict' };
+    }
     for (const [, , num] of text.matchAll(/(?<![\w/.-])([a-z0-9_.-]+\/[a-z0-9_.-]+)#(\d+)\b/gi)) {
       const n = Number(num);
       if (Number.isInteger(n) && n > 0) sameRepoPrs.push(n);
@@ -637,6 +664,12 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     const lower = targetRepo.toLowerCase();
     for (const r of handoffMentionedRepos(h)) {
       if (r !== lower) return true;
+    }
+    const expectedName = lower.split('/')[1];
+    if (expectedName) {
+      for (const name of handoffRelativeRepoNames(h)) {
+        if (name !== expectedName) return true;
+      }
     }
     return false;
   };
