@@ -347,15 +347,14 @@ export function reviewHandoffPr(h, repo) {
 }
 
 function receiptPr(item, repo) {
-  if (item?.pr === null) return null;
-  if (validPrNumber(item?.pr)) {
-    if (typeof item.prRepo !== 'string' || typeof repo !== 'string' || !repo) return null;
-    return item.prRepo.toLowerCase() === repo.toLowerCase() ? item.pr : null;
-  }
-  if (typeof item?.limitFallbackId === 'string' && item.limitFallbackId && typeof item.id === 'string' && item.id) {
-    return reviewPr({ id: item.id, goal: '', verify: '' }, repo);
-  }
-  return null;
+  if (!validPrNumber(item?.pr) || typeof item.prRepo !== 'string' || typeof repo !== 'string' || !repo) return null;
+  return item.prRepo.toLowerCase() === repo.toLowerCase() ? item.pr : null;
+}
+
+function isReceiptRepoMismatch(item, repo) {
+  return Boolean(typeof item?.prRepo === 'string' && item.prRepo
+    && typeof repo === 'string' && repo
+    && item.prRepo.toLowerCase() !== repo.toLowerCase());
 }
 
 const parseSince = (v) => (typeof v === 'number' && Number.isFinite(v)) ? v : (typeof v === 'string' && Number.isFinite(Date.parse(v)) ? Date.parse(v) : 0);
@@ -363,6 +362,7 @@ const parseSince = (v) => (typeof v === 'number' && Number.isFinite(v)) ? v : (t
 export function pendingReviewPrs(board, targets, now, options, repo, loadSuperseded, loadReceipts) {
   const numbers = new Set();
   const saved = new Map();
+  const mismatchedRepoKeysByTarget = new Map();
   const routes = new Map(targets.flatMap(t => t.agents.map(alias => [alias, t])));
   const cutoff = Math.max(parseSince(options.since), now - options.maxAgeHours * 3600000);
   if (typeof loadReceipts === 'function') {
@@ -377,13 +377,20 @@ export function pendingReviewPrs(board, targets, now, options, repo, loadSuperse
       for (const [ack, item] of Object.entries(items)) {
         if (!item || isUndeliveredReceipt(item) || ['confirmed', 'reviewed'].includes(item.state)) continue;
         if (!(item.session === sessionId || (!item.session && receiptMatchesSession(ack, item, receiptTarget)))) continue;
+        const dk = deliveryKey(item);
+        if (isReceiptRepoMismatch(item, repo)) {
+          let bad = mismatchedRepoKeysByTarget.get(target);
+          if (!bad) { bad = new Set(); mismatchedRepoKeysByTarget.set(target, bad); }
+          bad.add(dk);
+          continue;
+        }
         const itemAgeAt = Math.max(
           Number.isFinite(item.created) ? item.created : -Infinity,
           Number.isFinite(item.at) ? item.at : -Infinity,
         );
         const hasFallback = typeof item.limitFallbackId === 'string' && Boolean(item.limitFallbackId);
         if (!hasFallback && itemAgeAt < cutoff) continue;
-        const onDisk = boardHandoffByKey.get(deliveryKey(item));
+        const onDisk = boardHandoffByKey.get(dk);
         if (onDisk) {
           if (!reviewable(onDisk)) continue;
           const { author, decided } = reviewIdentity(onDisk, target, board.reviewed, target.reviewPool?.authorAliases);
@@ -402,6 +409,7 @@ export function pendingReviewPrs(board, targets, now, options, repo, loadSuperse
     const target = routes.get(h.toAgent);
     if (!target || !reviewable(h)) continue;
     if (!(Date.parse(h.createdAt) > cutoff)) continue;
+    if (mismatchedRepoKeysByTarget.get(target)?.has(handoffKey(h))) continue;
     const { author, decided } = reviewIdentity(h, target, board.reviewed);
     if (decided) continue;
     let pr = reviewPr(h, repo);
@@ -581,6 +589,20 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     }
     return false;
   };
+  const receiptTarget = receiptIdentityTarget(target);
+  const sessionId = receiptSessionId(receiptTarget);
+  const isActiveSessionReceipt = (ack, item) => Boolean(
+    sessionId
+      ? (item.session === sessionId || (!item.session && receiptMatchesSession(ack, item, receiptTarget)))
+      : target.agents.includes(item.to)
+  );
+  const receiptByKey = new Map();
+  if (trackedItems) {
+    for (const [ack, item] of Object.entries(trackedItems)) {
+      if (!item || isUndeliveredReceipt(item) || !isActiveSessionReceipt(ack, item)) continue;
+      if (typeof item.prRepo === 'string' && item.prRepo) receiptByKey.set(deliveryKey(item), item);
+    }
+  }
   const handoffByKey = new Map();
   const handoffs = sortedHandoffs.filter(h => {
     if (h.mode !== 'ack') handoffByKey.set(handoffKey(h), h);
@@ -599,7 +621,8 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     const reviewer = pool ? reviewerFor(target) : (fallbackCoverage?.poolReviewer ?? target.agents[0]);
     const { author, mismatch, decided } = reviewIdentity(h, target, board.reviewed, fallbackCoverage?.authorAliases);
     const sha = h.commitSha.toLowerCase();
-    const closed = board.closedPrs?.size ? board.closedPrs.get(reviewPr(h, repo)) : null;
+    const repoMismatch = isReceiptRepoMismatch(receiptByKey.get(handoffKey(h)), repo);
+    const closed = (!repoMismatch && board.closedPrs?.size) ? board.closedPrs.get(reviewPr(h, repo)) : null;
     const priorRound = closed && Date.parse(h.createdAt) <= Date.parse(closed.mergedAt ?? closed.closedAt);
     if (decided || priorRound || closed?.headRefOid?.toLowerCase() === sha) {
       if (hasPool && !onlyVerdicts && !fallbackCoverage?.ledgerInvalid && openPrHeads?.size) {
@@ -708,8 +731,6 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     return false;
   });
   if (trackedItems) {
-    const receiptTarget = receiptIdentityTarget(target);
-    const sessionId = receiptSessionId(receiptTarget);
     const jobShaByJid = new Map();
     if (hasPool) {
       for (const job of groups.values()) {
@@ -721,9 +742,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     }
     for (const [ack, item] of Object.entries(trackedItems)) {
       if (!item || item.state === 'confirmed' || item.state === 'reviewed') continue;
-      const belongsToTarget = target.agents.includes(item.to)
-        || Boolean(sessionId && (item.session === sessionId || (!item.session && receiptMatchesSession(ack, item, receiptTarget))));
-      if (!belongsToTarget) continue;
+      if (!isActiveSessionReceipt(ack, item)) continue;
       const dk = deliveryKey(item);
       if (resolved.has(dk)) continue;
       const onDisk = handoffByKey.get(dk);
@@ -734,7 +753,8 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
         const aliasDecided = decided
           || board.reviewed.has(key(author, onDisk.toAgent, sha))
           || (hasPool && board.reviewed.has(key(author, routeReviewer, sha)));
-        const closed = board.closedPrs?.size ? board.closedPrs.get(reviewPr(onDisk, repo)) : null;
+        const repoMismatch = isReceiptRepoMismatch(item, repo);
+        const closed = (!repoMismatch && board.closedPrs?.size) ? board.closedPrs.get(reviewPr(onDisk, repo)) : null;
         const priorRound = closed && Date.parse(onDisk.createdAt) <= Date.parse(closed.mergedAt ?? closed.closedAt);
         const sameHead = closed?.headRefOid?.toLowerCase() === sha;
         if (aliasDecided || priorRound || sameHead) {

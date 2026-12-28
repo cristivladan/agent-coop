@@ -1152,14 +1152,12 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
           const fallbackId = m.kind === 'handoff' ? limitFallbackByHandoff.get(m.id) : undefined;
           const handoff = m.kind === 'handoff' ? handoffByAck.get(m.ack) : null;
           const validRepo = typeof config?.repo === 'string' && /^[\w.-]+\/[\w.-]+$/.test(config.repo) ? config.repo.toLowerCase() : null;
-          const rawPr = handoff ? reviewHandoffPr(handoff, validRepo) : undefined;
-          const pr = rawPr === undefined ? undefined : (validRepo ? rawPr : null);
-          const prRepo = (validRepo && typeof pr === 'number') ? validRepo : undefined;
+          const pr = (handoff && validRepo) ? reviewHandoffPr(handoff, validRepo) : null;
+          const prFields = typeof pr === 'number' ? { pr, prRepo: validRepo } : {};
           sendingEntries[m.ack] = { id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt),
             at: batchNow, tries: (items[m.ack]?.tries ?? 0) + 1, state: 'sending', session: sessionId,
             ...(fallbackId ? { limitFallbackId: fallbackId } : {}),
-            ...(pr !== undefined ? { pr } : {}),
-            ...(prRepo ? { prRepo } : {}) };
+            ...prFields };
         }
         const nextSent = memory.sent + 1;
         // Append O(batch) sending intent (including PR throttle when untested PRs ride with this batch) before mutating
@@ -1189,6 +1187,8 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
             item.reason = 'launch-failed';
             item.state = item.tries >= options.maxTries ? 'stuck' : 'failed';
             delete item.limitFallbackId;
+            delete item.pr;
+            delete item.prRepo;
           } else {
             delete item.reason;
             item.state = action;
