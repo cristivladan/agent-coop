@@ -393,13 +393,13 @@ function pickGroupHandoff(groupHandoffs, previousItems, ackFor) {
   return groupHandoffs[0];
 }
 
-export function splitReviews(board, target, now, options, { consumed, confirmedDispatch, onlyVerdicts = false, openPrHeads, persistedSuperseded, repo = board.reviewRepo, trackedItems = null, ackFor = null, fallbackCoverage = null, waitingFor = null, sessionScoped = false, sessionAccepted = null, recoveredAckIds = null, unresolvedFallbacks = null } = {}) {
+export function splitReviews(board, target, now, options, { consumed, confirmedDispatch, onlyVerdicts = false, openPrHeads, persistedSuperseded, repo = board.reviewRepo, trackedItems = null, ackFor = null, fallbackCoverage = null, waitingFor = null, sessionScoped = false, sessionAccepted = null, recoveredAckIds = null, unresolvedFallbacks = null, unresolvedFallbackKeys = null } = {}) {
   const pool = target.reviewPool;
   const hasPool = Boolean(pool || fallbackCoverage);
   const globalCutoff = Math.max(parseSince(options.since), now - options.maxAgeHours * 3600000);
   const cutoff = Math.max(globalCutoff, parseSince(target.since));
   const routeReviewer = pool ? reviewerFor(target) : (fallbackCoverage?.poolReviewer ?? target.agents[0]);
-  const groups = new Map(), resolved = new Set(), confirmedThrough = new Map(), fallbackLimitIds = new Map(), activeReviewJobIds = new Set();
+  const groups = new Map(), resolved = new Set(), closedResolved = new Set(), confirmedThrough = new Map(), fallbackLimitIds = new Map(), activeReviewJobIds = new Set();
   const fallbackSuperseded = new Map(), fallbackClearedSuperseded = new Map();
   const addFallbackSuperseded = (id, info) => {
     const list = fallbackSuperseded.get(id) ?? [];
@@ -414,6 +414,13 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
   const awaitingReceipt = board.awaitingReceipt ? new Set(board.awaitingReceipt) : new Set();
   const selfReviews = new Set();
   const preCutoverReview = new Map();
+  const hasUnresolvedFallback = (jid, set, keyMap) => {
+    if (!jid || !set?.has(jid)) return false;
+    const keys = keyMap?.get(jid);
+    if (!keys?.size) return true;
+    for (const k of keys) if (!resolved.has(k)) return true;
+    return false;
+  };
   const recoveredAcks = recoveredAckIds ?? fallbackCoverage?.recoveredAckIds ?? null;
   const isTrackedDispatched = h => {
     const ack = ackFor?.(h);
@@ -552,7 +559,9 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
           }
         }
       }
-      resolved.add(handoffKey(h));
+      const hk = handoffKey(h);
+      resolved.add(hk);
+      if (!decided && closed?.state === 'CLOSED') closedResolved.add(hk);
       return false;
     }
     // Check provider identity even if a relay would otherwise go straight
@@ -587,13 +596,12 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
         if (isPreCutoverSuperseded(h, author, id, jid, sha, created)) return false;
         if (isTrackedDispatched(h)) {
           if (waitingFor?.includes(h.toAgent)) awaitingReceipt.add(h);
-          preCutoverReview.set(h, id);
+          preCutoverReview.set(h, { id, jid, dispatched: true });
           return true;
         }
-        if (jid && unresolvedFallbacks?.has(jid)) return false;
         const coveredAt = (jid && sessionAccepted) ? sessionAccepted.get(jid) : undefined;
         if (Number.isFinite(coveredAt) && created <= coveredAt) return false;
-        preCutoverReview.set(h, id);
+        preCutoverReview.set(h, { id, jid, dispatched: false });
         return true;
       }
       const needGroup = Boolean(confirmedDispatch || (pool && (persistedSuperseded || openPrHeads?.size)) || sessionAccepted?.size || unresolvedFallbacks?.size);
@@ -630,7 +638,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
           && !fallbackCoverage?.ledgerInvalid && !fallbackCoverage?.heldJobs?.has(jid)
           && !isPreCutoverSuperseded(h, author, id, jid, sha, created)) {
         awaitingReceipt.add(h);
-        preCutoverReview.set(h, id);
+        preCutoverReview.set(h, { id, jid, dispatched: true });
         return true;
       }
       return false;
@@ -647,13 +655,14 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     request.handoffs.push(h);
     return false;
   });
-  if (preCutoverReview.size > 0 && confirmedThrough.size > 0) {
+  if (preCutoverReview.size > 0 && (confirmedThrough.size > 0 || (onlyVerdicts && unresolvedFallbacks?.size))) {
     for (let i = handoffs.length - 1; i >= 0; i--) {
       const h = handoffs[i];
-      const id = preCutoverReview.get(h);
-      if (!id) continue;
-      const through = confirmedThrough.get(id) ?? 0;
-      if (through > 0 && Date.parse(h.createdAt) <= through) {
+      const meta = preCutoverReview.get(h);
+      if (!meta) continue;
+      const through = confirmedThrough.get(meta.id) ?? 0;
+      const blockedFallback = onlyVerdicts && !meta.dispatched && hasUnresolvedFallback(meta.jid, unresolvedFallbacks, unresolvedFallbackKeys);
+      if ((through > 0 && Date.parse(h.createdAt) <= through) || blockedFallback) {
         awaitingReceipt.delete(h);
         handoffs.splice(i, 1);
       }
@@ -1006,7 +1015,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
         }
         continue;
       }
-      if (jid && unresolvedFallbacks?.has(jid)) continue;
+      if (hasUnresolvedFallback(jid, unresolvedFallbacks, unresolvedFallbackKeys)) continue;
       const coveredAt = (jid && sessionAccepted) ? sessionAccepted.get(jid) : undefined;
       if (Number.isFinite(coveredAt)) {
         remaining = remaining.filter(h => Date.parse(h.createdAt) > coveredAt);
@@ -1095,7 +1104,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
             && !fallbackCoverage.recoveredAckIds?.has(ack));
         };
         const hasDispatched = Boolean(trackedItems && typeof ackFor === 'function' && job.handoffs.some(isDispatched));
-        if (hasDispatched || fallbackCoverage.unresolvedFallbacks?.has(jid)) {
+        if (hasDispatched || hasUnresolvedFallback(jid, fallbackCoverage.unresolvedFallbacks, fallbackCoverage.unresolvedFallbackKeys)) {
           if (waitingFor && hasDispatched) {
             const addressed = job.handoffs.filter(h => waitingFor.includes(h.toAgent));
             const pending = addressed.length
@@ -1144,6 +1153,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     ...board,
     handoffs,
     resolved,
+    closedResolved,
     selfReviews,
     ...(fallbackLimitIds.size ? { fallbackLimitIds } : {}),
     ...(fallbackSuperseded.size ? { fallbackSuperseded } : {}),
@@ -1678,6 +1688,7 @@ export function readSessionFallbackCoverage(dir, target, receiptTarget, confirme
     if (['running', 'unknown', 'reviewed'].includes(entry?.state)) heldJobs.add(id);
   }
   const unresolvedFallbacks = new Set();
+  const unresolvedFallbackKeys = new Map();
   if (sessionId) {
     for (const [ack, item] of Object.entries(items ?? {})) {
       if (isUndeliveredReceipt(item)) continue;
@@ -1691,6 +1702,9 @@ export function readSessionFallbackCoverage(dir, target, receiptTarget, confirme
           recordMax(item.limitFallbackId, at);
         } else if (item.state !== 'reviewed') {
           unresolvedFallbacks.add(item.limitFallbackId);
+          const keys = unresolvedFallbackKeys.get(item.limitFallbackId) ?? new Set();
+          keys.add(deliveryKey(item));
+          unresolvedFallbackKeys.set(item.limitFallbackId, keys);
         }
       }
     }
@@ -1700,6 +1714,7 @@ export function readSessionFallbackCoverage(dir, target, receiptTarget, confirme
     sessionAccepted,
     heldJobs,
     unresolvedFallbacks,
+    unresolvedFallbackKeys,
     ...(sessionId ? { sessionScoped: true } : {}),
     ...(state?.superseded ? { superseded: state.superseded } : {}),
     ...(recoveredAckIds?.size ? { recoveredAckIds } : {}),

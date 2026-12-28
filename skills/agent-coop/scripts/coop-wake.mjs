@@ -544,12 +544,14 @@ async function reviewSnapshot(dir, targets, config, options, { listPrs = listPul
               } catch { /* The verified result still applies to this pass. */ }
             }
           }
-        } else if ((!p.state || p.state === 'OPEN') && !config.skipPrs?.includes(p.number)) {
-          openPrHeads.set(p.number, p.headRefOid.toLowerCase());
+        } else if (!p.state || p.state === 'OPEN') {
           if (persist) {
             try { unlinkSync(closedFile(p.number)); } catch { /* Best-effort cleanup. */ }
           }
-          if (architect && !p.reviewOnly) prs.push(p);
+          if (!config.skipPrs?.includes(p.number)) {
+            openPrHeads.set(p.number, p.headRefOid.toLowerCase());
+            if (architect && !p.reviewOnly) prs.push(p);
+          }
         }
       }
       for (const n of numbers) {
@@ -841,7 +843,13 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
   }
   for (const [id, item] of Object.entries(items)) {
     if (item.state !== 'confirmed' && !confirm(id, item)) {
-      if (item.state !== 'reviewed' && board.resolved.has(deliveryKey(item))) {
+      const dk = deliveryKey(item);
+      if (item.state !== 'reviewed' && board.resolved.has(dk)) {
+        if (board.closedResolved?.has(dk) && (item.state === 'failed' || (item.state === 'stuck' && !item.queued))) {
+          delete items[id];
+          dirty = true;
+          continue;
+        }
         item.state = 'reviewed';
         delete item.reason;
         delete item.limitFallbackId;
@@ -1902,6 +1910,7 @@ async function main(argv) {
                 sessionAccepted,
                 recoveredAckIds,
                 unresolvedFallbacks: cov?.unresolvedFallbacks ?? null,
+                unresolvedFallbackKeys: cov?.unresolvedFallbackKeys ?? null,
                 openPrHeads,
                 persistedSuperseded: savedSuperseded(dir, target),
                 repo: config.repo,

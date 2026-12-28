@@ -12040,3 +12040,160 @@ test('regression: clearing last saved PR18 alias before persisting supersession 
     }
   }
 });
+
+test('regression: damaged-log fallback ignores resolved PR18 receipts in unresolvedFallbacks so newer same-SHA PR17 follow-up delivers immediately', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-dmg-res18', via: 'antigravity', conversation: 'conv-dmg-res18', agents: ['antigravity'], directOnly: true }, ns: ['antigravity', 'conv-dmg-res18'], session: 'antigravity:conv-dmg-res18', reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-dmg-res18', via: 'codex', thread: 'thread-dmg-res18', agents: ['codex'], directOnly: true }, ns: 'thread-dmg-res18', session: 'codex:thread-dmg-res18', reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    const { dir, put } = fixture(t);
+    const now = Date.now();
+    const shaA = 'a'.repeat(40);
+    const jobA = createHash('sha256').update(JSON.stringify([a.fromAgent, a.reviewer, shaA]).toLowerCase()).digest('hex');
+    const route = {
+      ...a.route,
+      reviewPool: { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 },
+    };
+    put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+    mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+    put('reviews.jsonl', '{broken\n');
+    put('wake/reviews/' + a.route.name + '.json', { day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} });
+
+    // Unconfirmed PR18 receipt in wake memory holding limitFallbackId = jobA!
+    const created18 = new Date(now - 20_000).toISOString();
+    const ack18 = 'wake-ack-' + createHash('sha256')
+      .update(JSON.stringify([a.ns, 'handoff', 'pr18-unconf', created18, a.fromAgent, a.reviewer]))
+      .digest('hex').slice(0, 16);
+    put('wake/' + a.route.name + '.json', {
+      day: new Date(now).toISOString().slice(0, 10),
+      sent: 1,
+      walGen: 1,
+      items: {
+        [ack18]: { id: 'pr18-unconf', from: a.fromAgent, to: a.reviewer, created: now - 20_000, at: now - 18_000, tries: 1, state: 'queued', queued: true, session: a.session, limitFallbackId: jobA },
+      },
+    });
+    put('handoffs/pr18-unconf.json', { id: 'pr18-unconf', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaA, prNumber: 18, createdAt: created18, goal: 'Closed PR18 A' });
+    put('handoffs/followup-17-now.json', { id: 'followup-17-now', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaA, createdAt: new Date(now - 5000).toISOString(), goal: 'Follow up on PR #17' });
+
+    const listPrs = async () => [
+      { number: 18, state: 'CLOSED', headRefOid: shaA, closedAt: new Date(now - 10_000).toISOString() },
+      { number: 17, state: 'OPEN', headRefOid: shaA },
+    ];
+    const [dryRow] = (await wake.pass(dir, { 'dry-run': true }, { listPrs })).report;
+    assert.deepEqual(dryRow.mail, ['followup-17-now'], `${a.label}: damaged-log dry-run must ignore resolved PR18 receipt in unresolvedFallbacks and select PR17 follow-up immediately`);
+    const [liveRow] = (await wake.pass(dir, {}, { send: async () => ({ queued: true }), listPrs })).report;
+    assert.deepEqual(liveRow.mail, ['followup-17-now'], `${a.label}: damaged-log live pass must deliver PR17 follow-up immediately without waiting for another pass`);
+  }
+});
+
+test('regression: closing a PR retires retryable ENOENT delivery failure without marking it reviewed so reopening PR retries delivery', async (t) => {
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-cls-enoent', via: 'antigravity', conversation: 'conv-cls-enoent', agents: ['antigravity'], directOnly: true }, reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-cls-enoent', via: 'codex', thread: 'thread-cls-enoent', agents: ['codex'], directOnly: true }, reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    for (const damaged of [false, true]) {
+      const { dir, put } = fixture(t);
+      const now = Date.now();
+      const shaA = 'a'.repeat(40);
+      const route = {
+        ...a.route,
+        reviewPool: { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 },
+      };
+      put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [route], options: { quietSec: 0, retryMin: 0, maxTries: 3, maxPerDay: 10, maxAgeHours: 24 } }));
+      mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+      put('reviews.jsonl', damaged ? '{broken\n' : '');
+      put('wake/reviews/' + a.route.name + '.json', { day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} });
+      put('handoffs/pr18-enoent.json', { id: 'pr18-enoent', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaA, prNumber: 18, createdAt: new Date(now - 20_000).toISOString(), goal: 'Review PR #18' });
+
+      // Pass 1 (OPEN): retryable ENOENT delivery failure -> state: 'failed'
+      const enoentErr = Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' });
+      const [p1] = (await wake.pass(dir, {}, {
+        send: async () => { throw enoentErr; },
+        listPrs: async () => [{ number: 18, state: 'OPEN', headRefOid: shaA }],
+      })).report;
+      assert.equal(p1.action, 'failed', `${a.label}/damaged=${damaged}: Pass 1 should record retryable ENOENT failure`);
+
+      // Pass 2 (CLOSED): PR18 closes -> retires failed item without marking it permanently 'reviewed'!
+      const [p2] = (await wake.pass(dir, {}, {
+        send: async () => ({ queued: true }),
+        listPrs: async () => [{ number: 18, state: 'CLOSED', headRefOid: shaA, closedAt: new Date(now - 5000).toISOString() }],
+      })).report;
+      assert.deepEqual(p2.mail, [], `${a.label}/damaged=${damaged}: Pass 2 CLOSED must stay quiet`);
+
+      // Pass 3 (OPEN): PR18 reopens -> MUST retry and deliver!
+      const [p3] = (await wake.pass(dir, {}, {
+        send: async () => ({ queued: true }),
+        listPrs: async () => [{ number: 18, state: 'OPEN', headRefOid: shaA }],
+      })).report;
+      assert.deepEqual(p3.mail, ['pr18-enoent'], `${a.label}/damaged=${damaged}: reopening PR18 after ENOENT failure + CLOSED must retry delivery instead of marking it reviewed`);
+    }
+  }
+});
+
+test('regression: OPEN PR response clears wake/closed cache even when listed in skipPrs so busy reopen followed by offline pass after removing skipPrs delivers', async (t) => {
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-skip-reopen', via: 'antigravity', conversation: 'conv-skip-reopen', agents: ['antigravity'], directOnly: true }, reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-skip-reopen', via: 'codex', thread: 'thread-skip-reopen', agents: ['codex'], directOnly: true }, reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    for (const damaged of [false, true]) {
+      const { dir, put } = fixture(t);
+      const now = Date.now();
+      const shaA = 'a'.repeat(40);
+      const route = {
+        ...a.route,
+        reviewPool: { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 },
+      };
+      put('wake.json', JSON.stringify({ repo: 'owner/test-repo', skipPrs: [18], targets: [route], options: { quietSec: 60, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+      put('reviews.jsonl', damaged ? '{broken\n' : '');
+      put('wake/reviews/' + a.route.name + '.json', { day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} });
+      put('handoffs/pr18-skip-reopen.json', { id: 'pr18-skip-reopen', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaA, prNumber: 18, createdAt: new Date(now - 20_000).toISOString(), goal: 'Review PR #18' });
+
+      // Pass 1 (CLOSED): writes wake/closed cache
+      await wake.pass(dir, {}, {
+        send: async () => ({ queued: true }),
+        listPrs: async () => [{ number: 18, state: 'CLOSED', headRefOid: shaA, closedAt: new Date(now - 10_000).toISOString() }],
+      });
+
+      // Pass 2 (OPEN while skipPrs: [18] and busy): MUST still clear wake/closed cache!
+      put('events.jsonl', JSON.stringify({ type: 'claim_acquired', agent: a.reviewer, ts: new Date(now - 1000).toISOString() }) + '\n');
+      await wake.pass(dir, {}, {
+        send: async () => ({ queued: true }),
+        listPrs: async () => [{ number: 18, state: 'OPEN', headRefOid: shaA }],
+      });
+
+      // Pass 3 (offline, skipPrs removed, no longer busy): MUST deliver pr18-skip-reopen!
+      put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      const [p3] = (await wake.pass(dir, { 'dry-run': true }, { listPrs: async () => { throw new Error('offline'); } })).report;
+      assert.deepEqual(p3.mail, ['pr18-skip-reopen'], `${a.label}/damaged=${damaged}: OPEN response under skipPrs must clear wake/closed cache so subsequent offline pass delivers`);
+    }
+  }
+});
