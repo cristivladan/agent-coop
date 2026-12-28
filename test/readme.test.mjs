@@ -8,6 +8,22 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const readmePath = resolve(root, "README.md");
 const diagramPath = resolve(root, "assets", "how-it-works.svg");
 
+function findUnsafeBashPatterns(block) {
+  const nonCommentLines = block
+    .split(/\r?\n/)
+    .filter((line) => !line.trimStart().startsWith("#"))
+    .join("\n");
+  const violations = [];
+  if (/(?:^|[\s=])<[a-z0-9_|.-]+>/i.test(nonCommentLines)) {
+    violations.push("unquoted-placeholder-redirection");
+  }
+  // `test ... "$(cmd)"` swallows cmd's exit code (e.g., failing `git status` with empty stdout passes `test -z`)
+  if (/\btest\b[^\n]*\$\(/m.test(nonCommentLines)) {
+    violations.push("command-substitution-inside-test");
+  }
+  return violations;
+}
+
 function findUnsafeSvgPatterns(svg) {
   const violations = [];
   if (/<script\b/i.test(svg)) {
@@ -79,34 +95,42 @@ test("README Quick Start separates author and independent reviewer steps and pin
   const codeBlocks = [...readme.matchAll(/```(?:bash|sh)\r?\n([\s\S]*?)```/g)].map((m) => m[1]);
 
   // Guard against copy-pasteable author blocks that unconditionally record a peer's approval,
-  // and reject unquoted <placeholder> tokens that Bash would parse as redirections/pipelines
+  // unquoted <placeholder> shell redirections, command substitutions inside `test`, and hardcoded clone paths
   for (const block of codeBlocks) {
     assert.ok(
       !(block.includes("claim ") && block.includes("review record")),
       "Author workflow snippet must not include peer 'review record' in the same code block",
     );
-    const nonCommentLines = block
-      .split(/\r?\n/)
-      .filter((line) => !line.trimStart().startsWith("#"))
-      .join("\n");
-    assert.doesNotMatch(
-      nonCommentLines,
-      /(?:^|[\s=])<[a-z0-9_|.-]+>/i,
-      `Bash snippet must not contain unquoted <placeholder> redirections:\n${nonCommentLines}`,
+    assert.deepEqual(
+      findUnsafeBashPatterns(block),
+      [],
+      `Unsafe shell pattern found in README bash snippet:\n${block}`,
     );
+    if (block.includes("scripts/coop")) {
+      assert.match(block, /^\s*COOP_ROOT="\$\{COOP_ROOT:-/m, "CLI snippets must honor configurable COOP_ROOT");
+      assert.doesNotMatch(
+        block,
+        /\$HOME\/agent-coop\/skills\/agent-coop\/scripts\//,
+        "CLI snippets must use $COOP_ROOT rather than hardcoding the separate git clone path",
+      );
+    }
   }
 
   // Author pre-edit block must claim scope BEFORE editing/committing
   const claimBlock = codeBlocks.find((b) => b.includes("claim ") && b.includes("init --team"));
   assert.ok(claimBlock, "README must have a dedicated pre-edit block for init --team and claim");
-  assert.match(claimBlock, /test "\$\(git branch --show-current\)" = "feat\/parser"\s*&&[\s\S]*init --team\s*&&[\s\S]*claim\b/);
+  assert.match(
+    claimBlock,
+    /BRANCH=\$\(git branch --show-current\)\s*&&[\s\S]*test "\$BRANCH" = "feat\/parser"\s*&&[\s\S]*init --team\s*&&[\s\S]*claim\b/,
+  );
   assert.ok(
     !claimBlock.includes("git push") && !claimBlock.includes("handoff write"),
     "Claim block must stay separate from post-commit push/handoff so scope is claimed before editing",
   );
   assert.match(readme, /before editing[\s\S]*claim scope BEFORE editing/i);
 
-  // Author post-commit block must verify clean branch, chain tests/preflight/push/Draft PR creation/PR SHA verification/handoff/release
+  // Author post-commit block must verify clean branch fail-closed (capturing STATUS before test -z),
+  // chain tests/preflight/push/Draft PR creation/PR SHA verification/handoff/release
   const authorHandoffBlock = codeBlocks.find(
     (b) => b.includes("handoff write") && b.includes("--mode review") && b.includes("--sha"),
   );
@@ -116,36 +140,55 @@ test("README Quick Start separates author and independent reviewer steps and pin
     /git push(?:\s+-u)?\s+origin feat\/parser\b/,
     "Author snippet must push the resolved REVIEW_SHA explicitly rather than a branch name that could differ from HEAD",
   );
+  assert.match(authorHandoffBlock, /^\s*coop="\$COOP_ROOT\/scripts\/coop\.mjs"/m);
   assert.match(
     authorHandoffBlock,
-    /^\s*coop="[^"]*coop\.mjs"/m,
-  );
-  assert.match(
-    authorHandoffBlock,
-    /test "\$\(git branch --show-current\)" = "feat\/parser"\s*&&[\s\S]*test -z "\$\(git status --porcelain\)"\s*&&[\s\S]*run\b[\s\S]*--slot heavy[\s\S]*&&[\s\S]*preflight\b[\s\S]*&&[\s\S]*REVIEW_SHA=\$\(git rev-parse --verify HEAD\)\s*&&[\s\S]*git push origin "\$REVIEW_SHA:refs\/heads\/feat\/parser"\s*&&[\s\S]*gh pr create --draft[\s\S]*&&[\s\S]*PR_NUM=\$\(gh pr view "\$PR_URL" --json number --jq \.number\)\s*&&[\s\S]*gh pr view "\$PR_NUM" --json isDraft,headRefOid[\s\S]*true:\$REVIEW_SHA[\s\S]*&&[\s\S]*handoff write[\s\S]*--sha "\$REVIEW_SHA"[\s\S]*&&[\s\S]*release\b/,
+    /BRANCH=\$\(git branch --show-current\)\s*&&[\s\S]*test "\$BRANCH" = "feat\/parser"\s*&&[\s\S]*STATUS=\$\(git status --porcelain\)\s*&&[\s\S]*test -z "\$STATUS"\s*&&[\s\S]*run\b[\s\S]*--slot heavy[\s\S]*&&[\s\S]*preflight\b[\s\S]*&&[\s\S]*REVIEW_SHA=\$\(git rev-parse --verify HEAD\)\s*&&[\s\S]*git push origin "\$REVIEW_SHA:refs\/heads\/feat\/parser"\s*&&[\s\S]*gh pr create --draft[\s\S]*&&[\s\S]*PR_NUM=\$\(gh pr view "\$PR_URL" --json number --jq \.number\)\s*&&[\s\S]*PR_META=\$\(gh pr view "\$PR_NUM" --json isDraft,headRefOid[\s\S]*&&[\s\S]*test "\$PR_META" = "true:\$REVIEW_SHA"\s*&&[\s\S]*handoff write[\s\S]*--sha "\$REVIEW_SHA"[\s\S]*&&[\s\S]*release\b/,
   );
 
-  // Independent reviewer blocks must separate handoff read/inspection from review record, initialize $coop, use quoted VERDICT, and pin --sha
+  // Independent reviewer blocks must separate handoff read/inspection from review record, initialize $coop via $COOP_ROOT, use quoted VERDICT, and pin --sha
   const reviewerReadBlock = codeBlocks.find((b) => b.includes("handoff read"));
   assert.ok(reviewerReadBlock, "README must include a reviewer 'handoff read' snippet");
-  assert.match(reviewerReadBlock, /^\s*coop="[^"]*coop\.mjs"/m);
+  assert.match(reviewerReadBlock, /^\s*coop="\$COOP_ROOT\/scripts\/coop\.mjs"/m);
   assert.ok(!reviewerReadBlock.includes("review record"), "Reviewer handoff read should be separate from recording the verdict");
 
   const reviewerRecordBlock = codeBlocks.find((b) => b.includes("review record"));
   assert.ok(reviewerRecordBlock, "README must include a separate independent reviewer verdict snippet");
-  assert.match(reviewerRecordBlock, /^\s*coop="[^"]*coop\.mjs"/m);
+  assert.match(reviewerRecordBlock, /^\s*coop="\$COOP_ROOT\/scripts\/coop\.mjs"/m);
   assert.match(reviewerRecordBlock, /VERDICT="request-changes"/);
   assert.match(reviewerRecordBlock, /review record[\s\S]*--sha\s+"\$REVIEW_SHA"[\s\S]*--verdict\s+"\$VERDICT"/);
   assert.doesNotMatch(reviewerRecordBlock, /--verdict\s+"?approve"?(?:\s|$)/);
   assert.match(readme, /Independent reviewer session[\s\S]*never run by the author/i);
 
-  // Author gate check block must initialize $coop, verify the Draft PR is OPEN, query its actual headRefOid, and chain review check with &&
+  // Author gate check block must initialize $coop, capture PR_STATE fail-closed, query live headRefOid, and chain review check with &&
   const checkBlock = codeBlocks.find((b) => b.includes("review check"));
   assert.ok(checkBlock, "README must include an author 'review check' snippet");
-  assert.match(checkBlock, /^\s*coop="[^"]*coop\.mjs"/m);
+  assert.match(checkBlock, /^\s*coop="\$COOP_ROOT\/scripts\/coop\.mjs"/m);
   assert.match(
     checkBlock,
-    /test "\$\(gh pr view "\$PR_NUM" --json state --jq \.state\)" = "OPEN"\s*&&[\s\S]*PR_HEAD_SHA=\$\(gh pr view "\$PR_NUM" --json headRefOid --jq \.headRefOid\)\s*&&[\s\S]*test -n "\$PR_HEAD_SHA"\s*&&[\s\S]*review check\b[^\n]*--sha\s+"\$PR_HEAD_SHA"/,
+    /PR_STATE=\$\(gh pr view "\$PR_NUM" --json state --jq \.state\)\s*&&[\s\S]*test "\$PR_STATE" = "OPEN"\s*&&[\s\S]*PR_HEAD_SHA=\$\(gh pr view "\$PR_NUM" --json headRefOid --jq \.headRefOid\)\s*&&[\s\S]*test -n "\$PR_HEAD_SHA"\s*&&[\s\S]*review check\b[^\n]*--sha\s+"\$PR_HEAD_SHA"/,
+  );
+});
+
+test("Bash snippet guard rejects command substitution inside test (swallowing exit code on empty stdout)", () => {
+  assert.ok(
+    findUnsafeBashPatterns(`test -z "$(git status --porcelain)" && echo pushed`).includes(
+      "command-substitution-inside-test",
+    ),
+  );
+  assert.ok(
+    findUnsafeBashPatterns(`test "$(git branch --show-current)" = "feat/parser"`).includes(
+      "command-substitution-inside-test",
+    ),
+  );
+  assert.ok(
+    findUnsafeBashPatterns(`node "$coop" review record --verdict <approve|request-changes>`).includes(
+      "unquoted-placeholder-redirection",
+    ),
+  );
+  assert.deepEqual(
+    findUnsafeBashPatterns(`STATUS=$(git status --porcelain) && test -z "$STATUS"`),
+    [],
   );
 });
 

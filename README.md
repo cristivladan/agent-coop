@@ -120,22 +120,25 @@ git clone https://github.com/cristivladan/agent-coop.git "$HOME/agent-coop"
 
 Or copy [skills/agent-coop](skills/agent-coop) (keep `scripts/` and `references/` together):
 
-| Client | Skill folder | Optional rules / snippets |
+| Client / Install method | Skill folder (`COOP_ROOT`) | Optional rules / snippets |
 | --- | --- | --- |
-| **OpenAI Codex / Grok** | `~/.agents/skills/agent-coop/` | [AGENTS snippet](templates/AGENTS.snippet.md) · [GROK snippet](templates/GROK.snippet.md) |
-| **Claude Code** | `~/.claude/skills/agent-coop/` | [CLAUDE snippet](templates/CLAUDE.snippet.md) · [Directory plugin](plugins/agent-coop) |
-| **Antigravity** | Load [SKILL.md](skills/agent-coop/SKILL.md) + scripts | [Shared rules](rules/AGENTS.md) |
+| **OpenAI Codex / Grok / `npx skills add`** | `~/.agents/skills/agent-coop` | [AGENTS snippet](templates/AGENTS.snippet.md) · [GROK snippet](templates/GROK.snippet.md) |
+| **Claude Code** | `~/.claude/skills/agent-coop` | [CLAUDE snippet](templates/CLAUDE.snippet.md) · [Directory plugin](plugins/agent-coop) |
+| **Antigravity / Git clone** | `$HOME/agent-coop/skills/agent-coop` | [SKILL.md](skills/agent-coop/SKILL.md) · [Shared rules](rules/AGENTS.md) |
+
+> Set `COOP_ROOT` once to whichever folder you installed into (defaults below to `$HOME/.agents/skills/agent-coop`; in PowerShell set `$env:COOP_ROOT = "$HOME\.agents\skills\agent-coop"` or `"$HOME\agent-coop\skills\agent-coop"`).
 
 ### 3. Run your first coordinated workflow
 
 **Author session — before editing (in the author's own `git worktree` on branch `feat/parser`):**
 
 ```bash
-coop="$HOME/agent-coop/skills/agent-coop/scripts/coop.mjs"
-# PowerShell: $coop = "$HOME/agent-coop/skills/agent-coop/scripts/coop.mjs"
+COOP_ROOT="${COOP_ROOT:-$HOME/.agents/skills/agent-coop}"
+coop="$COOP_ROOT/scripts/coop.mjs"
 
 # 1. Verify active branch, initialize --team, and claim scope BEFORE editing any files:
-test "$(git branch --show-current)" = "feat/parser" && \
+BRANCH=$(git branch --show-current) && \
+  test "$BRANCH" = "feat/parser" && \
   node "$coop" init --team && \
   node "$coop" claim --agent codex --branch feat/parser --feature parser --files "src/parser,test/parser"
 ```
@@ -143,19 +146,23 @@ test "$(git branch --show-current)" = "feat/parser" && \
 **Author session — after implementing & committing your changes:**
 
 ```bash
-coop="$HOME/agent-coop/skills/agent-coop/scripts/coop.mjs"
+COOP_ROOT="${COOP_ROOT:-$HOME/.agents/skills/agent-coop}"
+coop="$COOP_ROOT/scripts/coop.mjs"
 
 # 2. Verify clean branch state, test in the heavy slot, preflight, push exact HEAD,
 # create the Draft PR, verify its PR number & HEAD SHA, request review, then release claim:
-test "$(git branch --show-current)" = "feat/parser" && \
-  test -z "$(git status --porcelain)" && \
+BRANCH=$(git branch --show-current) && \
+  test "$BRANCH" = "feat/parser" && \
+  STATUS=$(git status --porcelain) && \
+  test -z "$STATUS" && \
   node "$coop" run --agent codex --slot heavy -- npm test && \
   node "$coop" preflight --target origin/main && \
   REVIEW_SHA=$(git rev-parse --verify HEAD) && \
   git push origin "$REVIEW_SHA:refs/heads/feat/parser" && \
   PR_URL=$(gh pr create --draft --base main --head feat/parser --title "feat(parser): add parser" --body "Focused regression tests pass.") && \
   PR_NUM=$(gh pr view "$PR_URL" --json number --jq .number) && \
-  test "$(gh pr view "$PR_NUM" --json isDraft,headRefOid --jq '"\(.isDraft):\(.headRefOid)"')" = "true:$REVIEW_SHA" && \
+  PR_META=$(gh pr view "$PR_NUM" --json isDraft,headRefOid --jq '"\(.isDraft):\(.headRefOid)"') && \
+  test "$PR_META" = "true:$REVIEW_SHA" && \
   node "$coop" handoff write \
     --id "pr${PR_NUM}-review-claude-${REVIEW_SHA:0:8}" \
     --from codex \
@@ -172,7 +179,8 @@ test "$(git branch --show-current)" = "feat/parser" && \
 First read the review handoff and inspect the PR diff and test results on that exact `REVIEW_SHA`:
 
 ```bash
-coop="$HOME/agent-coop/skills/agent-coop/scripts/coop.mjs"
+COOP_ROOT="${COOP_ROOT:-$HOME/.agents/skills/agent-coop}"
+coop="$COOP_ROOT/scripts/coop.mjs"
 PR_NUM="replace-with-pr-number"
 REVIEW_SHA="replace-with-40-char-pr-head-sha"
 node "$coop" handoff read --id "pr${PR_NUM}-review-claude-${REVIEW_SHA:0:8}"
@@ -181,7 +189,8 @@ node "$coop" handoff read --id "pr${PR_NUM}-review-claude-${REVIEW_SHA:0:8}"
 Only *after* completing your independent inspection, set `VERDICT` (`"approve"` or `"request-changes"`) and record it on that exact commit SHA:
 
 ```bash
-coop="$HOME/agent-coop/skills/agent-coop/scripts/coop.mjs"
+COOP_ROOT="${COOP_ROOT:-$HOME/.agents/skills/agent-coop}"
+coop="$COOP_ROOT/scripts/coop.mjs"
 PR_NUM="replace-with-pr-number"
 REVIEW_SHA="replace-with-40-char-pr-head-sha"
 VERDICT="request-changes"   # set to "approve" only after independently verifying diff and tests
@@ -199,9 +208,11 @@ node "$coop" review record \
 ```bash
 # Query the live Draft PR's actual HEAD SHA fail-closed right before checking (never reuse an earlier variable;
 # if the PR is not open, gh fails, or a newer commit was pushed, the gate stops or exits 5 / STALE_REVIEW):
-coop="$HOME/agent-coop/skills/agent-coop/scripts/coop.mjs"
+COOP_ROOT="${COOP_ROOT:-$HOME/.agents/skills/agent-coop}"
+coop="$COOP_ROOT/scripts/coop.mjs"
 PR_NUM="replace-with-pr-number"
-test "$(gh pr view "$PR_NUM" --json state --jq .state)" = "OPEN" && \
+PR_STATE=$(gh pr view "$PR_NUM" --json state --jq .state) && \
+  test "$PR_STATE" = "OPEN" && \
   PR_HEAD_SHA=$(gh pr view "$PR_NUM" --json headRefOid --jq .headRefOid) && \
   test -n "$PR_HEAD_SHA" && \
   node "$coop" review check --author codex --sha "$PR_HEAD_SHA" --json
@@ -210,12 +221,14 @@ test "$(gh pr view "$PR_NUM" --json state --jq .state)" = "OPEN" && \
 ### 4. Open the Live Dashboard & enable instant wake
 
 ```bash
+COOP_ROOT="${COOP_ROOT:-$HOME/.agents/skills/agent-coop}"
+
 # Pin http://127.0.0.1:4317/ in a browser tab (0 tokens; routes: /, /STATUS.md, /api/status, /events):
 # Tip: pass --open to open your browser or --pin-antigravity to auto-pin a Live Status tab in Antigravity.
-node "$HOME/agent-coop/skills/agent-coop/scripts/coop-status.mjs" serve --watch --port 4317
+node "$COOP_ROOT/scripts/coop-status.mjs" serve --watch --port 4317
 
 # Wake an idle agent in <400ms on new handoffs, review requests, or actionable mail:
-node "$HOME/agent-coop/skills/agent-coop/scripts/coop-wake.mjs" wait --agent antigravity
+node "$COOP_ROOT/scripts/coop-wake.mjs" wait --agent antigravity
 ```
 
 Add optional `"title"` and `"link"` (`https:`, `http:`, `codex:`, `claude:`, `antigravity:`) to targets in `wake.json` for clickable links in `STATUS.md` and `STATUS.html`. Tokens, webhook URLs, and command arguments are never exposed.
@@ -241,8 +254,9 @@ Add optional `"title"` and `"link"` (`https:`, `http:`, `codex:`, `claude:`, `an
 Run once per machine with a distinct `AGENT_COOP_NODE` (`--sync` enforces a `15s` minimum pull interval; target PCs must be online to receive wake-ups):
 
 ```bash
-AGENT_COOP_NODE=mac-mini node "$HOME/agent-coop/skills/agent-coop/scripts/coop-wake.mjs" serve --sync --interval 60
-# Manual sync commands: node "$coop" sync | sync status | sync watch --interval 60
+COOP_ROOT="${COOP_ROOT:-$HOME/.agents/skills/agent-coop}"
+AGENT_COOP_NODE=mac-mini node "$COOP_ROOT/scripts/coop-wake.mjs" serve --sync --interval 60
+# Manual sync commands: node "$COOP_ROOT/scripts/coop.mjs" sync | sync status | sync watch --interval 60
 ```
 
 | Synced via `refs/coop/state` | Kept strictly local |
