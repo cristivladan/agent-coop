@@ -588,6 +588,8 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
       continue;
     }
     if (hasPool && !fallbackCoverage?.ledgerInvalid) {
+      const cleared = clearedNonSupersededAliases();
+      if (cleared.length) fallbackClearedSuperseded.set(jid, cleared);
       const remaining = job.handoffs.filter(h => !isAliasSuperseded(h.toAgent));
       if (remaining.length > 0) {
         // Persist any superseded aliases (including acknowledged-only aliases) without suppressing remaining active aliases.
@@ -595,8 +597,6 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
           fallbackSuperseded.set(jid, job.superseded);
           delete job.superseded;
         }
-        const cleared = clearedNonSupersededAliases();
-        if (cleared.length) fallbackClearedSuperseded.set(jid, cleared);
         if (remaining.length < job.handoffs.length) {
           job.handoffs = remaining;
           job.created = Date.parse(job.handoffs[0].createdAt);
@@ -666,7 +666,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
           if (!uncovered.length) continue;
           const chosen = pick(uncovered);
           if (chosen) {
-            if (waitingFor && trackedItems) awaitingReceipt.add(chosen);
+            if (waitingFor && (trackedItems || fallbackCoverage.sessionScoped)) awaitingReceipt.add(chosen);
             handoffs.push(chosen);
             if (!waitingFor && trackedItems) fallbackLimitIds.set(chosen.id, jid);
           }
@@ -674,7 +674,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
         }
         const chosen = pick(job.handoffs);
         if (chosen) {
-          if (waitingFor && trackedItems) awaitingReceipt.add(chosen);
+          if (waitingFor && (trackedItems || fallbackCoverage.sessionScoped)) awaitingReceipt.add(chosen);
           handoffs.push(chosen);
           if (!waitingFor && trackedItems) fallbackLimitIds.set(chosen.id, jid);
         }
@@ -890,7 +890,11 @@ function mergeSupersededRecord(prev, info, now) {
   if (isPlainObject(info.aliases) && Object.keys(info.aliases).length) {
     nextAliases = (samePr && isPlainObject(prev.aliases)) ? { ...prev.aliases } : {};
     for (const [alias, ts] of Object.entries(info.aliases)) {
-      if (alias && Number.isFinite(ts)) nextAliases[alias] = Math.max(nextAliases[alias] ?? -Infinity, ts);
+      if (alias && Number.isFinite(ts)) {
+        const prevCutoff = samePr ? savedAliasCutoff(prev, alias) : null;
+        const floor = Number.isFinite(prevCutoff) ? prevCutoff : -Infinity;
+        nextAliases[alias] = Math.max(nextAliases[alias] ?? -Infinity, floor, ts);
+      }
     }
   } else if (samePr && isPlainObject(prev.aliases)) {
     nextAliases = { ...prev.aliases };
