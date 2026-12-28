@@ -250,8 +250,10 @@ function reviewable(h) {
 
 const handoffKey = h => deliveryKey({ id: h.id, from: h.fromAgent, to: h.toAgent, created: Date.parse(h.createdAt) });
 
-const fullPrUrlRe = /(?:https?:\/\/[^/\s#?]+|\bgithub\.com)\/[^/\s#?]+\/[^/\s#?]+\/pull\/(\d+)(?:\/(?:(?:files|commits|checks|changes|conflicts)(?:\/[a-f0-9]{7,40}(?:\.\.[a-f0-9]{7,40})?)?\/?)?)?(?![A-Za-z0-9_/]|[.-][A-Za-z0-9_])/gi;
-const standalonePullRe = /(?<![A-Za-z0-9_./-])\/pull\/(\d+)(?:\/(?:(?:files|commits|checks|changes|conflicts)\/?)?)?(?![A-Za-z0-9_/]|[.-][A-Za-z0-9_])/gi;
+const prUrlSuffix = '(?:\\.(?:diff|patch)|\\/(?:(?:files|commits|checks|changes|conflicts)(?:\\/[a-f0-9]{7,40}(?:\\.\\.[a-f0-9]{7,40})?)?\\/?)?)?(?![A-Za-z0-9_/]|[.-][A-Za-z0-9_])';
+const fullPrUrlRe = new RegExp(`(?:https?:\\/\\/[^/\\s#?]+|\\bgithub\\.com)\\/[^/\\s#?]+\\/[^/\\s#?]+\\/pull\\/(\\d+)${prUrlSuffix}`, 'gi');
+const standalonePullRe = new RegExp(`(?<![A-Za-z0-9_./-])\\/pull\\/(\\d+)${prUrlSuffix}`, 'gi');
+const gitPullRefRe = /(?<![A-Za-z0-9_./-])refs\/pull\/(\d+)\/(?:head|merge)(?![A-Za-z0-9_/]|[.-][A-Za-z0-9_])/gi;
 const prSegRe = /^(?:prs?[-\s#]?|#)?\d+$/i;
 const priorPrListRe = /(?<![\w/.-])(?:(?:prs?|pull[ \t]+requests?)[- \t#]*|#)\d+(?:[ \t,\/&+;–—-]+(?:(?:and|or)\b[ \t,]*)*(?:(?:prs?|pull[ \t]+requests?)[- \t#]*|#)?\d+)*[ \t]+$/i;
 const priorPrTrailRe = /(?<![\w/.-])(?:(?:prs?|pull[ \t]+requests?)[- \t#]*|#)\d+(?:[ \t,\/&+;–—-]+(?:(?:and|or)\b[ \t,]*)*(?:(?:prs?|pull[ \t]+requests?)[- \t#]*|#)?\d+)*\/$/i;
@@ -260,18 +262,20 @@ const nextPrItemRe = /^[ \t]+(?:(?:prs?|pull[ \t]+requests?)[- \t#]*|#)?\d+\b/i;
 /** Collect PR numbers mentioned in text (`PR #1151`, `PR#1151`, `PR-1151`, `PR #1151 and #1152`, `/pull/1151`). */
 function textPrNumbers(text, { includeBareHash = false } = {}) {
   const found = new Set();
-  // Match full PR URLs (`https://<host>/<owner>/<repo>/pull/<N>` or `github.com/<owner>/<repo>/pull/<N>`)
-  // and standalone `/pull/<N>` references without matching file paths like `src/pull/2/test.js` or `/pull/2/files/test.js`.
+  // Match full PR URLs (`https://<host>/<owner>/<repo>/pull/<N>` or `github.com/<owner>/<repo>/pull/<N>`),
+  // standalone `/pull/<N>` references, and `refs/pull/<N>/(head|merge)` without matching file paths like `src/pull/2/test.js` or `/pull/2/files/test.js`.
   for (const [, num] of text.matchAll(fullPrUrlRe)) {
     const n = Number(num);
     if (Number.isInteger(n) && n > 0) found.add(n);
   }
   const withoutUrls = text
-    .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>()[\]{},;]+/gi, '\0')
-    .replace(/\bgithub\.com\/[^\s"'`<>()[\]{},;]+/gi, '\0');
-  for (const [, num] of withoutUrls.matchAll(standalonePullRe)) {
-    const n = Number(num);
-    if (Number.isInteger(n) && n > 0) found.add(n);
+    .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>()[\]{}]+/gi, '\0')
+    .replace(/\bgithub\.com\/[^\s"'`<>()[\]{}]+/gi, '\0');
+  for (const re of [standalonePullRe, gitPullRefRe]) {
+    for (const [, num] of withoutUrls.matchAll(re)) {
+      const n = Number(num);
+      if (Number.isInteger(n) && n > 0) found.add(n);
+    }
   }
   const freeText = withoutUrls
     .replace(/(?<![\w/.-])[a-z0-9_.-]+\/[a-z0-9_.-]+#\d+\b/gi, '\0')
