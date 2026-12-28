@@ -483,9 +483,10 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     const anchors = getGroupAnchors(id);
     const anchorAllPrs = saved ? anchors.allPrsWithBare : anchors.allPrs;
     const anchorHasConflict = saved ? anchors.hasConflictWithBare : anchors.hasConflict;
+    const allKnownPrePrs = new Set([...anchorAllPrs, ...savedPrMap(saved).keys()]);
     const hi = handoffPrInfo(h, Boolean(saved || anchors.explicitByPr.size > 0), repo);
     if (hi.kind === 'conflict') return false;
-    if (hi.kind === 'none' && (anchorHasConflict || anchorAllPrs.size > 1)) return false;
+    if (hi.kind === 'none' && (anchorHasConflict || allKnownPrePrs.size > 1)) return false;
     if (saved) {
       const savedRec = hi.kind === 'pr'
         ? savedEntryForPr(saved, hi.pr, null)
@@ -735,18 +736,24 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
         }
         return { candPr, candExplicit, candLive, candIsCurrentHead, candSaved, liveInfo };
       };
-      if (!hasActive && !onlyVerdicts && !fallbackCoverage?.ledgerInvalid && job.allHandoffs.length > 1) {
-        const ackHasExplicit = hasValidRawSaved || hasExplicitPrMarker(job.allHandoffs);
-        const ackInfos = job.allHandoffs.map(h => handoffPrInfo(h, ackHasExplicit, repo));
-        const ackConflict = ackInfos.some(i => i.kind === 'conflict');
-        const distinctExplicit = new Set(ackInfos.filter(i => i.kind === 'pr').map(i => i.pr));
-        const ackAllPrs = new Set(ackInfos.filter(i => i.kind === 'pr' || i.kind === 'text-pr').map(i => i.pr));
-        if (distinctExplicit.size > 1 || (distinctExplicit.size >= 1 && (ackConflict || ackAllPrs.size > 1))) {
-          // Evaluate supersession and clearing independently for every acknowledged PR sharing this SHA
-          // so multiple advancing PRs never overwrite or mask each other.
-          for (const candPr of distinctExplicit) evalPrScope(candPr, job.allHandoffs, true);
-          continue;
+      if (!hasActive && !onlyVerdicts && !fallbackCoverage?.ledgerInvalid) {
+        const anchors = getGroupAnchors(job.id);
+        const preOnly = anchors.groupAll.filter(h => !(Date.parse(h.createdAt) > cutoff));
+        const ackAll = preOnly.length ? [...preOnly, ...job.allHandoffs] : job.allHandoffs;
+        if (ackAll.length > 1) {
+          const ackHasExplicit = hasValidRawSaved || hasExplicitPrMarker(ackAll);
+          const ackInfos = ackAll.map(h => handoffPrInfo(h, ackHasExplicit, repo));
+          const ackConflict = ackInfos.some(i => i.kind === 'conflict');
+          const distinctExplicit = new Set(ackInfos.filter(i => i.kind === 'pr').map(i => i.pr));
+          const ackAllPrs = new Set(ackInfos.filter(i => i.kind === 'pr' || i.kind === 'text-pr').map(i => i.pr));
+          if (distinctExplicit.size > 1 || (distinctExplicit.size >= 1 && (ackConflict || ackAllPrs.size > 1))) {
+            // Evaluate supersession and clearing independently for every acknowledged PR sharing this SHA
+            // so multiple advancing PRs never overwrite or mask each other.
+            for (const candPr of distinctExplicit) evalPrScope(candPr, ackAll, true);
+            continue;
+          }
         }
+        if (preOnly.length > 0) prHandoffs = ackAll;
       }
       let allMultiPrSuperseded = null;
       if (hasActive) {
@@ -777,7 +784,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
             if (activeSet.has(h)) return true;
             const hi = handoffPrInfo(h, true, repo);
             if ((hi.kind === 'pr' || hi.kind === 'text-pr') && hi.pr === activePr) return true;
-            if (hi.kind === 'pr' && hi.pr !== activePr && Date.parse(h.createdAt) > cutoff) {
+            if (hi.kind === 'pr' && hi.pr !== activePr) {
               otherAckPrs.add(hi.pr);
               ackOnly.push(h);
             }
@@ -792,7 +799,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
           // and saved byPr coverage so stale PR requests never replay or suppress unrelated plain/text follow-ups.
           const otherAckPrs = new Set();
           const ackOnly = [];
-          for (const h of job.allHandoffs) {
+          for (const h of groupAll) {
             if (activeSet.has(h)) continue;
             const hi = handoffPrInfo(h, true, repo);
             if (hi.kind === 'pr' && !activeKnownPrs.has(hi.pr)) {
@@ -829,46 +836,30 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
           }
           if (remaining.length === 0) {
             allMultiPrSuperseded = lastSupInfo;
-          } else if (remaining.length < job.handoffs.length) {
+          } else {
             job.handoffs = remaining;
             job.created = Date.parse(job.handoffs[0].createdAt);
-            const remInfos = remaining.map(h => handoffPrInfo(h, activeHasExplicit, repo));
-            const remHasConflict = remInfos.some(i => i.kind === 'conflict');
-            const remPrs = new Set(remInfos.filter(i => i.kind === 'pr' || i.kind === 'text-pr').map(i => i.pr));
-            if (remHasConflict) {
-              prHandoffs = remaining;
-            } else if (remPrs.size === 1) {
-              const [remPr] = remPrs;
-              const remSet = new Set(remaining);
-              prHandoffs = groupAll.filter(h => {
-                if (remSet.has(h)) return true;
-                const hi = handoffPrInfo(h, true, repo);
-                return (hi.kind === 'pr' || hi.kind === 'text-pr') && hi.pr === remPr;
-              });
-            } else {
-              prHandoffs = (groupAllPrs.size > 1 || groupHasConflict) ? groupAll : remaining;
-            }
-          } else if (plainAmbiguous && preOnly.length > 0) {
-            prHandoffs = groupAll;
+            job.multiPrEvaluated = true;
           }
         } else {
           // Active plain follow-up(s) or conflicting/unknown-PR active handoffs: retain any pre-cutover
-          // explicit PR anchor for plain follow-ups, and persist/clear acknowledged explicit PRs independently
-          // whenever the active handoffs prevent single-PR persistence below.
-          if (!activeConflict && activePrs.size === 0 && preOnly.length > 0) prHandoffs = groupAll;
-          if (canPersistAck) {
-            const ackOnly = job.allHandoffs.filter(h => !activeSet.has(h));
-            if (ackOnly.length > 0) {
-              const ackExplicitPrs = new Set();
-              for (const h of ackOnly) {
-                const hi = handoffPrInfo(h, true, repo);
-                if (hi.kind === 'pr') ackExplicitPrs.add(hi.pr);
-              }
-              const allGroupPrs = new Set([...ackExplicitPrs, ...groupAllPrs, ...activePrs]);
-              if (ackExplicitPrs.size > 1 || (ackExplicitPrs.size === 1 && (allGroupPrs.size > 1 || activeConflict || groupHasConflict))) {
-                for (const candPr of ackExplicitPrs) evalPrScope(candPr, ackOnly, true);
-              }
+          // explicit PR anchor for unambiguous plain follow-ups, and persist/clear acknowledged explicit PRs
+          // independently whenever multiple PRs or conflicts prevent single-PR evaluation below.
+          const ackOnly = groupAll.filter(h => !activeSet.has(h));
+          const ackExplicitPrs = new Set();
+          for (const h of ackOnly) {
+            const hi = handoffPrInfo(h, true, repo);
+            if (hi.kind === 'pr') ackExplicitPrs.add(hi.pr);
+          }
+          const allGroupPrs = new Set([...ackExplicitPrs, ...groupAllPrs, ...activePrs, ...savedPrMap(rawSavedEntry).keys()]);
+          const multiOrConflict = allGroupPrs.size > 1 || activeConflict || groupHasConflict;
+          if (multiOrConflict) {
+            if (canPersistAck && ackExplicitPrs.size > 0) {
+              for (const candPr of ackExplicitPrs) evalPrScope(candPr, ackOnly, true);
             }
+            job.multiPrEvaluated = true;
+          } else if (!activeConflict && activePrs.size === 0 && preOnly.length > 0) {
+            prHandoffs = groupAll;
           }
         }
       }
@@ -880,6 +871,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
         }
         continue;
       }
+      if (!job.multiPrEvaluated) {
       const groupHasExplicitPr = hasValidRawSaved || hasExplicitPrMarker(prHandoffs);
       const infos = prHandoffs.map(h => handoffPrInfo(h, groupHasExplicitPr, repo));
       const hasConflict = infos.some(i => i.kind === 'conflict');
@@ -942,11 +934,12 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
       } else {
         job.hasPrConflict = true;
       }
+      }
     }
     job.explicitByAlias = explicitByAlias;
     job.latestCreated ??= Math.max(...prHandoffs.map(h => Date.parse(h.createdAt) || 0));
     job.latestExplicitPrCreated ??= 0;
-    const savedEntry = job.hasPrConflict ? null : savedEntryForPr(rawSavedEntry, job.pr, job.mentionedPrs);
+    const savedEntry = (job.hasPrConflict || job.multiPrEvaluated) ? null : savedEntryForPr(rawSavedEntry, job.pr, job.mentionedPrs);
     const matchesSaved = isValidSingleSuperseded(savedEntry);
     if (matchesSaved && openPrHeads?.get(savedEntry.pr) === job.sha) {
       // Authoritative PR lookup confirms a saved PR reverted back to this SHA even after the original PR-prefixed handoff expired.
@@ -1805,7 +1798,7 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     const id = jobId(job);
     const entry = state.items[id];
     const row = { ids: job.handoffs.map(h => h.id), sha: job.sha };
-    const savedSuperseded = job.hasPrConflict ? null : savedEntryForPr(state.superseded?.[id], job.pr, job.mentionedPrs);
+    const savedSuperseded = (job.hasPrConflict || job.multiPrEvaluated) ? null : savedEntryForPr(state.superseded?.[id], job.pr, job.mentionedPrs);
     const matchesSavedPr = isValidSingleSuperseded(savedSuperseded);
     const activeAliases = [...new Set(job.handoffs.map(h => h.toAgent))];
     const aliasExplicit = (alias) => job.explicitByAlias?.get(alias) ?? (job.explicitByAlias ? 0 : (job.latestExplicitPrCreated ?? 0));
