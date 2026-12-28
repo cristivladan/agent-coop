@@ -451,14 +451,18 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
         allPrs.add(chi.pr);
       }
     }
-    if (explicitByPr.size > 0) {
-      for (const cand of groupAll) {
-        const chi = handoffPrInfo(cand, true, repo);
-        if (chi.kind === 'conflict') hasConflict = true;
-        else if (chi.kind === 'text-pr') allPrs.add(chi.pr);
-      }
+    const allPrsWithBare = new Set(allPrs);
+    let hasConflictWithBare = hasConflict;
+    for (const cand of groupAll) {
+      const chi = handoffPrInfo(cand, true, repo);
+      if (chi.kind === 'conflict') hasConflictWithBare = true;
+      else if (chi.kind === 'text-pr') allPrsWithBare.add(chi.pr);
     }
-    const info = { explicitByPr, allPrs, hasConflict, groupAll };
+    if (explicitByPr.size > 0) {
+      hasConflict = hasConflictWithBare;
+      for (const p of allPrsWithBare) allPrs.add(p);
+    }
+    const info = { explicitByPr, allPrs, hasConflict, allPrsWithBare, hasConflictWithBare, groupAll };
     anchorCache.set(id, info);
     return info;
   };
@@ -477,15 +481,17 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     if (!hasPool || fallbackCoverage?.ledgerInvalid) return false;
     const saved = jid ? (persistedSuperseded?.[jid] ?? fallbackCoverage?.superseded?.[jid] ?? null) : null;
     const anchors = getGroupAnchors(id);
+    const anchorAllPrs = saved ? anchors.allPrsWithBare : anchors.allPrs;
+    const anchorHasConflict = saved ? anchors.hasConflictWithBare : anchors.hasConflict;
     const hi = handoffPrInfo(h, Boolean(saved || anchors.explicitByPr.size > 0), repo);
     if (hi.kind === 'conflict') return false;
-    if (hi.kind === 'none' && (anchors.hasConflict || anchors.allPrs.size > 1)) return false;
+    if (hi.kind === 'none' && (anchorHasConflict || anchorAllPrs.size > 1)) return false;
     if (saved) {
       const savedRec = hi.kind === 'pr'
         ? savedEntryForPr(saved, hi.pr, null)
         : hi.kind === 'text-pr'
           ? savedEntryForPr(saved, null, new Set([hi.pr]))
-          : savedEntryForPr(saved, null, anchors.allPrs.size ? anchors.allPrs : null);
+          : savedEntryForPr(saved, null, anchorAllPrs.size ? anchorAllPrs : null);
       const supCutoff = (savedRec && openPrHeads?.get(savedRec.pr) !== sha) ? savedAliasCutoff(savedRec, h.toAgent) : null;
       if (Number.isFinite(supCutoff)) {
         const sameAliasExplicit = (anchors.explicitByPr.get(savedRec.pr) ?? []).filter(a => a.toAgent === h.toAgent);
@@ -499,7 +505,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     let livePr = null;
     if (hi.kind === 'pr') livePr = hi.pr;
     else if (hi.kind === 'text-pr' && anchors.explicitByPr.has(hi.pr)) livePr = hi.pr;
-    else if (hi.kind === 'none' && !anchors.hasConflict && anchors.explicitByPr.size === 1 && anchors.allPrs.size === 1) {
+    else if (hi.kind === 'none' && !anchorHasConflict && anchors.explicitByPr.size === 1 && anchorAllPrs.size === 1) {
       [livePr] = anchors.explicitByPr.keys();
     }
     if (livePr && openPrHeads?.has(livePr)) {
@@ -758,7 +764,12 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
         const activeExplicitPrs = new Set(activeInfos.filter(i => i.kind === 'pr').map(i => i.pr));
         const knownExplicitPrs = new Set([...activeExplicitPrs, ...anchors.explicitByPr.keys(), ...savedPrMap(rawSavedEntry).keys()]);
         const activeKnownPrs = new Set([...activePrs].filter(p => knownExplicitPrs.has(p)));
-        if (!activeConflict && activePrs.size === 1) {
+        const groupAllPrs = hasValidRawSaved ? anchors.allPrsWithBare : anchors.allPrs;
+        const groupHasConflict = hasValidRawSaved ? anchors.hasConflictWithBare : anchors.hasConflict;
+        const hasActivePlain = activeInfos.some(i => i.kind === 'none');
+        const otherGroupPrs = new Set([...groupAllPrs, ...savedPrMap(rawSavedEntry).keys()].filter(p => !activePrs.has(p)));
+        const plainAmbiguous = hasActivePlain && (otherGroupPrs.size > 0 || groupHasConflict);
+        if (!activeConflict && activePrs.size === 1 && !plainAmbiguous) {
           const [activePr] = activePrs;
           const otherAckPrs = new Set();
           const ackOnly = [];
@@ -775,10 +786,10 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
           if (canPersistAck && otherAckPrs.size > 0) {
             for (const otherPr of otherAckPrs) evalPrScope(otherPr, ackOnly, true);
           }
-        } else if ((activePrs.size > 1 || activeConflict) && activeKnownPrs.size >= 1) {
-          // Multiple distinct PRs (or a conflicting multi-PR sibling) simultaneously active on the same SHA:
-          // evaluate every known explicit/persisted PR independently against live HEADs and saved byPr coverage
-          // so stale PR requests never replay over valid sibling PRs, text-only/plain follow-ups, or conflicts.
+        } else if ((activePrs.size > 1 || activeConflict || plainAmbiguous) && activeKnownPrs.size >= 1) {
+          // Multiple distinct PRs, a conflicting multi-PR sibling, or an ambiguous plain request with another
+          // PR on the same SHA: evaluate every known explicit/persisted PR independently against live HEADs
+          // and saved byPr coverage so stale PR requests never replay or suppress unrelated plain/text follow-ups.
           const otherAckPrs = new Set();
           const ackOnly = [];
           for (const h of job.allHandoffs) {
@@ -835,13 +846,16 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
                 return (hi.kind === 'pr' || hi.kind === 'text-pr') && hi.pr === remPr;
               });
             } else {
-              prHandoffs = groupAll;
+              prHandoffs = (groupAllPrs.size > 1 || groupHasConflict) ? groupAll : remaining;
             }
+          } else if (plainAmbiguous && preOnly.length > 0) {
+            prHandoffs = groupAll;
           }
-        } else if (!activeConflict && activePrs.size === 0) {
-          // Active plain follow-up(s): retain any pre-cutover explicit PR anchor on the same SHA,
-          // and persist/clear each acknowledged explicit PR independently when multiple exist.
-          if (preOnly.length > 0) prHandoffs = groupAll;
+        } else {
+          // Active plain follow-up(s) or conflicting/unknown-PR active handoffs: retain any pre-cutover
+          // explicit PR anchor for plain follow-ups, and persist/clear acknowledged explicit PRs independently
+          // whenever the active handoffs prevent single-PR persistence below.
+          if (!activeConflict && activePrs.size === 0 && preOnly.length > 0) prHandoffs = groupAll;
           if (canPersistAck) {
             const ackOnly = job.allHandoffs.filter(h => !activeSet.has(h));
             if (ackOnly.length > 0) {
@@ -850,8 +864,8 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
                 const hi = handoffPrInfo(h, true, repo);
                 if (hi.kind === 'pr') ackExplicitPrs.add(hi.pr);
               }
-              const groupPrs = new Set([...ackExplicitPrs, ...anchors.explicitByPr.keys()]);
-              if (ackExplicitPrs.size > 1 || (ackExplicitPrs.size === 1 && (groupPrs.size > 1 || anchors.hasConflict))) {
+              const allGroupPrs = new Set([...ackExplicitPrs, ...groupAllPrs, ...activePrs]);
+              if (ackExplicitPrs.size > 1 || (ackExplicitPrs.size === 1 && (allGroupPrs.size > 1 || activeConflict || groupHasConflict))) {
                 for (const candPr of ackExplicitPrs) evalPrScope(candPr, ackOnly, true);
               }
             }
