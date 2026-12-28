@@ -1650,7 +1650,7 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
             ...(summary ? { reviews: 'Reviews · ' + summary.slice(0, 240) } : {}) });
         };
         heartbeat();
-        if (!background && reviews.length) finalHeartbeats.push(heartbeat);
+        if (!background && reviews.length) finalHeartbeats.push({ reported, heartbeat });
       }
       } catch (err) {
         failedTargets++;
@@ -1678,13 +1678,21 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
         }
       }
     }
-    if (firstRouteError && failedTargets === targets.length) throw firstRouteError;
     // A one-shot worker has no following pass to publish settled job states.
     // Wait here only after dispatching every route so peers still run together.
     if (finalHeartbeats.length) {
       await Promise.all(tasks.values());
-      for (const heartbeat of finalHeartbeats) heartbeat();
+      for (const { reported, heartbeat } of finalHeartbeats) {
+        try {
+          heartbeat();
+        } catch (err) {
+          if (!reported.heartbeatError) failedTargets++;
+          firstRouteError ??= err;
+          reported.heartbeatError = err.code ?? err.message ?? 'write error';
+        }
+      }
     }
+    if (firstRouteError && failedTargets === targets.length) throw firstRouteError;
     return { report, intervalSec, ...(syncError ? { syncError } : {}) };
   } finally {
     if (!background) await Promise.all(tasks.values());
@@ -1870,6 +1878,7 @@ async function main(argv) {
                 sessionScoped: true,
                 sessionAccepted,
                 recoveredAckIds,
+                unresolvedFallbacks: cov?.unresolvedFallbacks ?? null,
                 openPrHeads,
                 persistedSuperseded: savedSuperseded(dir, target),
                 repo: config.repo,
