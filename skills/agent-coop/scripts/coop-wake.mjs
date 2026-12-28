@@ -765,7 +765,7 @@ export function selectReceiptBatch(target, dir, cli, due, maxChars = MAX_RECEIPT
 // identities nor the target conversation, so obsolete legacy fields are cleared while preserving daily
 // quota (`day`/`sent`) and any unflushed `pendingLimitAccepted` recovery markers. Set `target.since`
 // on the route to bound pre-cutover work if zero replay is desired during upgrade.
-async function receiptPass({ dir, path, target, receiptTarget = target, board, prs = [], globalRecord = null, reviews = [], options, now, config, dry, send }) {
+async function receiptPass({ dir, path, target, receiptTarget = target, board, openPrHeads, prs = [], globalRecord = null, reviews = [], options, now, config, dry, send }) {
   const isArchitect = Boolean(target.architect);
   const sessionId = receiptSessionId(receiptTarget);
   const successAction = (a) => isArchitect ? (a === 'resume_failed' ? 'resume_failed' : 'send') : a;
@@ -921,6 +921,24 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
       dirty = true;
     }
   }
+  const handoffByAck = new Map();
+  for (const h of board.handoffs) {
+    if (h.mode === 'ack') continue;
+    handoffByAck.set(receiptAckId(receiptTarget, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent), h);
+  }
+  // The adapter cannot retract an accepted message, even when resume failed.
+  // Hold later rounds on the board after a failed resume or while offline.
+  // A verified live HEAD can supersede an ordinary queue entry.
+  const validRepo = typeof config?.repo === 'string' && /^[\w.-]+\/[\w.-]+$/.test(config.repo) ? config.repo.toLowerCase() : null;
+  const queuedPrs = new Set();
+  if (validRepo) {
+    for (const [ack, item] of Object.entries(items)) {
+      if (item.queued && !['confirmed', 'reviewed'].includes(item.state)
+          && item.prRepo?.toLowerCase() === validRepo && item.pr
+          && (item.resume === 'failed' || (!openPrHeads?.has(item.pr) && handoffByAck.has(ack)))
+          && receiptMatchesSession(ack, item, receiptTarget)) queuedPrs.add(JSON.stringify([item.to, item.pr]));
+    }
+  }
   const due = [];
   const seenDueAcks = new Set();
   for (const m of all) {
@@ -932,6 +950,10 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
       id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt), session: sessionId,
     })) continue;
     if (!entry || (entry.state === 'failed' && now - entry.at >= options.retryMin * 60000)) {
+      if (validRepo && m.kind === 'handoff') {
+        const pr = reviewHandoffPr(handoffByAck.get(ack), validRepo);
+        if (pr && queuedPrs.has(JSON.stringify([m.to, pr]))) continue;
+      }
       seenDueAcks.add(ack);
       due.push({ ...m, ack });
     }
@@ -970,11 +992,6 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
   const readNewReviews = createLogTail(join(dir, 'reviews.jsonl'), initialReviewState, { verifyFullPrefix: true, includeReset: true, strict: true });
   const liveReviewed = new Set(board.reviewed ?? []);
   let lastActivity = Math.max(lastActive(board, target.agents), target.via === 'codex' ? codexActivity(target.thread) : 0);
-  const handoffByAck = new Map();
-  for (const h of board.handoffs) {
-    if (h.mode === 'ack') continue;
-    handoffByAck.set(receiptAckId(receiptTarget, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent), h);
-  }
   const isStaleHandoff = (m) => {
     if (m.kind !== 'handoff') return false;
     return isHandoffSnapshotStale(handoffByAck.get(m.ack), board.handoffPaths);
@@ -1157,7 +1174,6 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
         for (const m of batch) {
           const fallbackId = m.kind === 'handoff' ? limitFallbackByHandoff.get(m.id) : undefined;
           const handoff = m.kind === 'handoff' ? handoffByAck.get(m.ack) : null;
-          const validRepo = typeof config?.repo === 'string' && /^[\w.-]+\/[\w.-]+$/.test(config.repo) ? config.repo.toLowerCase() : null;
           const pr = (handoff && validRepo) ? reviewHandoffPr(handoff, validRepo) : null;
           const prFields = typeof pr === 'number' ? { pr, prRepo: validRepo } : {};
           sendingEntries[m.ack] = { id: m.id, from: m.from, to: m.to, created: Date.parse(m.createdAt),
@@ -1511,7 +1527,7 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
         };
       } else if (receiptTarget) {
         const delivery = await receiptPass({
-          dir, path, target, receiptTarget, board,
+          dir, path, target, receiptTarget, board, openPrHeads,
           prs: target.architect ? prs : [],
           globalRecord: target.architect ? json(join(home, 'global.json'), null) : null,
           reviews,

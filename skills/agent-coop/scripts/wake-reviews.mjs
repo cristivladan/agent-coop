@@ -1174,6 +1174,28 @@ function handoffRelativeRepoNames(h) {
   return names;
 }
 
+// Legacy generated handoffs put a test report after a SHA-pinned subject.
+// Recognize these reports only when ID, PR, SHA and recipient agree.
+// Examples in that report may themselves contain PR numbers or sample URLs.
+function scopedReviewRequest(h) {
+  const id = /^pr(\d+)-rereview\d+-(.+)-([a-f0-9]{8})$/i.exec(h.id);
+  if (!id || id[2] !== h.toAgent || typeof h.goal !== 'string'
+      || typeof h.commitSha !== 'string' || !fullSha.test(h.commitSha)
+      || !h.commitSha.toLowerCase().startsWith(id[3].toLowerCase())) return h;
+  const title = /^(?:re-review draft )?PR #(\d+)(?: \([\w.-]+\/[\w.-]+#\d+\))? (?:SHA-pinned re-review on|at commit) ([a-f0-9]{8,40}) /i.exec(h.goal);
+  if (!title || title[1] !== id[1] || !h.commitSha.toLowerCase().startsWith(title[2].toLowerCase())) return h;
+  const report = h.goal.slice(title[0].length);
+  if (!report.startsWith('(') || !/\b\d+\/\d+ (?:tests )?pass(?:ed)?\b/i.test(report)) return h;
+  // Mask only incidental examples. Preserve any other PR or repository
+  // references, including those following the report, as possible conflicts.
+  const summary = report
+    .replace(/\bmerged origin\/main PR #\d+ cleanly\b/gi, '')
+    .replace(/\b(?:does not|never) (?:invent|infer|detect|match) PR #?\d+\b/gi, '')
+    .replace(/\(fixing github\.com\/pull\/\d+\/pull\/\d+\)/gi, '')
+    .replace(/\bpreserving PR\d+(?:\/PR\d+)+(?: and PR\d+(?:\/PR\d+)+)* multi-PR conflicts\b/gi, '');
+  return { ...h, goal: title[0] + summary };
+}
+
 /** Classify a handoff's PR scope using one rule: unambiguous PR number, no PR ref, or conflicting/multi-PR ref. */
 function handoffPrInfo(h, groupHasExplicitPr = false, repo = null) {
   const text = requestText(h);
@@ -1255,13 +1277,21 @@ export function isHandoffReviewed(h, target, reviewed) {
 // description is not enough to discard the request or select another repo.
 const validPrNumber = n => Number.isSafeInteger(n) && n > 0 && n <= 2147483647;
 function reviewPr(h, repo) {
-  const info = handoffPrInfo(h, true, repo);
+  const info = handoffPrInfo(scopedReviewRequest(h), true, repo);
   return info.kind === 'pr' && validPrNumber(info.pr) ? info.pr : null;
 }
 
 export function reviewHandoffPr(h, repo) {
   if (!h || !reviewable(h)) return undefined;
   return reviewPr(h, repo);
+}
+
+// A merge is terminal for this repository and PR number, including requests
+// written after merge against a new branch tip. A closed PR can still reopen.
+function retiredByPr(closed, created, sha) {
+  return Boolean(closed && ((closed.state === 'MERGED' && Number.isFinite(Date.parse(closed.mergedAt)))
+    || created <= Date.parse(closed.mergedAt ?? closed.closedAt)
+    || (sha && closed.headRefOid?.toLowerCase() === sha)));
 }
 
 function receiptPr(item, repo) {
@@ -1588,8 +1618,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     const sha = h.commitSha.toLowerCase();
     const repoMismatch = isReceiptRepoMismatch(receiptByKey.get(handoffKey(h)), repo);
     const closed = (!repoMismatch && board.closedPrs?.size) ? board.closedPrs.get(reviewPr(h, repo)) : null;
-    const priorRound = closed && Date.parse(h.createdAt) <= Date.parse(closed.mergedAt ?? closed.closedAt);
-    if (decided || priorRound || closed?.headRefOid?.toLowerCase() === sha) {
+    if (decided || retiredByPr(closed, Date.parse(h.createdAt), sha)) {
       if (hasPool && !onlyVerdicts && !fallbackCoverage?.ledgerInvalid && openPrHeads?.size) {
         const jid = createHash('sha256').update(key(author, reviewer, sha)).digest('hex');
         const saved = persistedSuperseded?.[jid] ?? fallbackCoverage?.superseded?.[jid] ?? null;
@@ -1719,9 +1748,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
           || (hasPool && board.reviewed.has(key(author, routeReviewer, sha)));
         const repoMismatch = isReceiptRepoMismatch(item, repo);
         const closed = (!repoMismatch && board.closedPrs?.size) ? board.closedPrs.get(reviewPr(onDisk, repo)) : null;
-        const priorRound = closed && Date.parse(onDisk.createdAt) <= Date.parse(closed.mergedAt ?? closed.closedAt);
-        const sameHead = closed?.headRefOid?.toLowerCase() === sha;
-        if (aliasDecided || priorRound || sameHead) {
+        if (aliasDecided || retiredByPr(closed, Date.parse(onDisk.createdAt), sha)) {
           resolved.add(dk);
           if (aliasDecided) decidedResolved.add(dk);
           if (!aliasDecided && closed?.state === 'CLOSED') closedResolved.add(dk);
@@ -1732,12 +1759,8 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
       const pr = receiptPr(item, repo);
       const closed = validPrNumber(pr) ? board.closedPrs.get(pr) : null;
       if (!closed) continue;
-      const closedAt = Date.parse(closed.mergedAt ?? closed.closedAt);
-      const itemCreated = Number.isFinite(item.created) ? item.created : NaN;
-      const priorRound = Number.isFinite(itemCreated) && Number.isFinite(closedAt) && itemCreated <= closedAt;
       const jobSha = typeof item.limitFallbackId === 'string' ? jobShaByJid.get(item.limitFallbackId) : null;
-      const sameHead = Boolean(jobSha && closed.headRefOid && closed.headRefOid.toLowerCase() === jobSha);
-      if (priorRound || sameHead) {
+      if (retiredByPr(closed, item.created, jobSha)) {
         resolved.add(dk);
         if (closed.state === 'CLOSED') closedResolved.add(dk);
       }
