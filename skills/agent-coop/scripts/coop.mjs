@@ -3099,6 +3099,7 @@ export {
   buildAdapterArgv,
   buildSummonPrompt,
   evaluateReviews,
+  validateReviewEvent,
   readReviewsStrict,
   recordReview,
   resolveCommitSha,

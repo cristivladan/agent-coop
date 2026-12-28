@@ -2563,3 +2563,423 @@ test('remote name containing / (team/fork/main) resolves via longest remote pref
   }, { cwd: worker });
   assert.equal(row.reviews[0].state, 'reviewed');
 });
+
+test('antigravity route with conversation uses receipt-tracked fallback and never re-launches a dispatched review', async t => {
+  const { dir, configure, put, request, step, sent } = fixture(t);
+  const { cwd, commits: [commitSha] } = repository(dir, 1);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const agPoolRoute = {
+    name: 'ag-pool',
+    via: 'antigravity',
+    conversation: 'conv-pool-1',
+    agents: ['antigravity'],
+    reviewPool: { ...pool, maxParallel: 1 },
+  };
+  configure([agPoolRoute]);
+  const createdAt = new Date(Date.now() - 5000).toISOString();
+  request('pr99-ag-rev', { fromAgent: 'codex', toAgent: 'antigravity', commitSha, createdAt });
+  // Even if antigravity acted after the request, receipt-tracked delivery must not swallow the fallback.
+  put('events.jsonl', JSON.stringify({ ts: new Date(Date.now() - 1000).toISOString(), type: 'handoff_written', fromAgent: 'antigravity', toAgent: 'codex', id: 'other' }) + '\n');
+
+  let launches = 0;
+  const send = async (_, text) => { sent.push(text); return { queued: true }; };
+  const [first] = await step({
+    send,
+    session: async () => { launches++; throw new Error('pool failed'); },
+  }, { cwd });
+  assert.equal(launches, 1);
+  assert.equal(first.reviews[0].state, 'failed');
+
+  // Next pass falls back to primary via receipt tracking (wake-ack-*), not lastActive.
+  const [fallback] = await step({
+    send,
+    session: async () => { launches++; return { sha: commitSha, verdict: 'approve', summary: 'should not run' }; },
+  }, { cwd });
+  assert.equal(launches, 1);
+  assert.equal(fallback.action, 'queued');
+  assert.deepEqual(fallback.mail, ['pr99-ag-rev']);
+  assert.equal(sent.length, 1);
+  const ack = sent[0].match(/wake-ack-[a-f0-9]+/)?.[0];
+  assert.ok(ack, 'antigravity primary fallback must request a wake-ack receipt');
+
+  // Once dispatched to primary, pool must report state=primary and never re-launch or re-send.
+  const [afterDispatch] = await step({
+    send,
+    session: async () => { launches++; return { sha: commitSha, verdict: 'approve', summary: 'should not run' }; },
+  }, { cwd });
+  assert.equal(launches, 1);
+  assert.equal(afterDispatch.reviews[0].state, 'primary');
+  assert.equal(sent.length, 1);
+
+  // Confirming the wake-ack receipt closes the delivery cleanly.
+  request(ack, { mode: 'ack', fromAgent: 'antigravity', toAgent: 'codex', commitSha: undefined });
+  const [confirmed] = await step({ send }, { cwd });
+  assert.equal(confirmed.action, 'none');
+});
+
+test('regression: upgrading real pre-PR Antigravity route flushes pendingLimitAccepted, recovers interrupted in-flight reviews, and transitions cleanly to receipts', async t => {
+  const { dir, configure, put, request, step, sent } = fixture(t);
+  const { cwd, commits: [shaLimit, shaRunning, shaRetry] } = repository(dir, 3);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const base = Date.now();
+  const legacyAt = base - 5000;
+  const agRoute = {
+    name: 'ag-upgrade',
+    via: 'antigravity',
+    conversation: 'conv-upgrade-1',
+    agents: ['antigravity'],
+    reviewPool: { ...pool, since: new Date(base - 30_000).toISOString(), maxPerDay: 3 },
+  };
+  configure([agRoute]);
+  // Review #1: hit pool cap pre-upgrade, accepted by primary at legacyAt, pendingLimitAccepted left unflushed.
+  request('pr44-ag-limit', { fromAgent: 'codex', toAgent: 'antigravity', commitSha: shaLimit, goal: 'Review PR #44', createdAt: new Date(legacyAt - 4000).toISOString() });
+  // Review #2: already in-flight ('running') in wake/reviews/ag-upgrade.json before restart/upgrade.
+  request('pr45-ag-running', { fromAgent: 'codex', toAgent: 'antigravity', commitSha: shaRunning, goal: 'Review PR #45', createdAt: new Date(legacyAt - 3500).toISOString() });
+  // Review #3: already in retryable diff-unavailable state in wake/reviews/ag-upgrade.json and due for retry post-upgrade.
+  request('pr46-ag-retry', { fromAgent: 'codex', toAgent: 'antigravity', commitSha: shaRetry, goal: 'Review PR #46', createdAt: new Date(legacyAt - 3000).toISOString() });
+  const { createHash } = await import('node:crypto');
+  const jobIdFor = (sha) => createHash('sha256').update(JSON.stringify(['codex', 'antigravity', sha]).toLowerCase()).digest('hex');
+  const limitId = jobIdFor(shaLimit);
+  const runningId = jobIdFor(shaRunning);
+  const retryId = jobIdFor(shaRetry);
+  const legacyWork = createHash('sha256').update(JSON.stringify([['pr44-ag-limit'], null])).digest('hex').slice(0, 16);
+  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+  // Real pre-PR origin/main target memory (no conversation field, no items map).
+  put('wake/ag-upgrade.json', {
+    work: legacyWork,
+    tries: 1,
+    at: legacyAt,
+    day: new Date(base).toISOString().slice(0, 10),
+    sent: 1,
+    pendingLimitAccepted: [limitId],
+  });
+  put('wake/reviews/ag-upgrade.json', {
+    day: '2020-01-01',
+    sent: 0,
+    items: {
+      [runningId]: { state: 'running', at: legacyAt - 1000 },
+      [retryId]: { state: 'diff-unavailable', reason: 'missing-commit', at: legacyAt - 1000, attempts: 1, nextRetryAt: base - 1000 },
+    },
+  });
+
+  const launchedShas = [];
+  const send = async (_, text) => { sent.push(text); return { queued: true }; };
+  const [first] = await step({
+    send,
+    session: async (_, __, prompt) => {
+      const m = prompt.match(/\b[a-f0-9]{40}\b/);
+      if (m) launchedShas.push(m[0]);
+      throw new Error('pool review failed post-upgrade');
+    },
+  }, { cwd });
+
+  // Review #1: pendingLimitAccepted flushed to review ledger so pool NEVER duplicate-launches after rollover;
+  // cutover delivers pr44-ag-limit once with per-ID receipt tracking.
+  assert.equal(launchedShas.includes(shaLimit), false, 'flushed pendingLimitAccepted must block duplicate pool review after rollover');
+  assert.equal(first.reviews.find(r => r.sha === shaLimit)?.state, 'primary');
+  assert.equal(first.action, 'queued');
+  assert.deepEqual(first.mail, ['pr44-ag-limit']);
+  assert.equal(sent.length, 1);
+  const limitAck = sent[0].match(/wake-ack-[a-f0-9]+/)?.[0];
+  assert.ok(limitAck);
+  const ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/ag-upgrade.json'), 'utf8'));
+  assert.equal(ledger.limitFallbackAccepted?.[limitId]?.at, legacyAt, 'pendingLimitAccepted must be flushed preserving original legacyAt');
+  assert.ok(Number.isFinite(ledger.limitFallbackAccepted?.[limitId]?.sessions?.['antigravity:conv-upgrade-1']), 'post-upgrade receipt delivery must also record session coverage');
+  const mem = JSON.parse(readFileSync(join(dir, 'wake/ag-upgrade.json'), 'utf8'));
+  assert.equal(mem.pendingLimitAccepted, undefined, 'flushed pendingLimitAccepted must be cleared from target memory');
+  assert.equal(mem.work, undefined);
+
+  // Review #2: interrupted in-flight review recovers as unknown (never silently re-launched or duplicated to primary).
+  assert.equal(launchedShas.includes(shaRunning), false, 'interrupted in-flight review must not be silently re-launched on upgrade');
+  assert.equal(first.reviews.find(r => r.sha === shaRunning)?.state, 'unknown');
+  assert.equal(ledger.items[runningId]?.state, 'unknown');
+
+  // Review #3: existing retryable entry retries in pool after upgrade, and its post-upgrade failure falls back to primary with wake-ack-*.
+  assert.deepEqual(launchedShas, [shaRetry], 'only the due retryable review should launch on upgrade');
+  request(limitAck, { mode: 'ack', fromAgent: 'antigravity', toAgent: 'codex', commitSha: undefined });
+  const [second] = await step({ send }, { cwd });
+  assert.equal(second.action, 'queued');
+  assert.deepEqual(second.mail, ['pr46-ag-retry']);
+  assert.equal(sent.length, 2);
+  const retryAck = sent[1].match(/wake-ack-[a-f0-9]+/)?.[0];
+  assert.ok(retryAck);
+  request(retryAck, { mode: 'ack', fromAgent: 'antigravity', toAgent: 'codex', commitSha: undefined });
+
+  // Board-only receipt durability: deleting target memory still recognizes both board wake-ack-* receipts and never replays.
+  rmSync(join(dir, 'wake/ag-upgrade.json'));
+  const [afterDelete] = await step({
+    send,
+    session: async () => { throw new Error('must not re-launch'); },
+  }, { cwd });
+  assert.equal(afterDelete.action, 'none');
+  assert.equal(sent.length, 2);
+});
+
+test('regression: oversized review fallback marked stuck without sending is not treated as dispatched and recovers in review pool after cap rollover', async t => {
+  const { dir, configure, put, request, step, sent } = fixture(t);
+  const { cwd, commits: [sha] } = repository(dir, 1);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const base = Date.now();
+  const today = new Date(base).toISOString().slice(0, 10);
+  // Enough aliases to push even the compact receipt notice above MAX_RECEIPT_NOTICE_CHARS (16,000 chars)
+  // while keeping handoff filenames short and cross-platform.
+  const manyAgents = ['antigravity', ...Array.from({ length: 1200 }, (_, i) => `ag-alias-${String(i).padStart(6, '0')}`)];
+  configure([{
+    name: 'ag-oversized-review',
+    via: 'antigravity',
+    conversation: 'conv-oversized-rev-1',
+    agents: manyAgents,
+    reviewPool: { ...pool, since: new Date(base - 30_000).toISOString(), maxPerDay: 1 },
+  }]);
+  request('pr90-oversized', { fromAgent: 'codex', toAgent: 'antigravity', commitSha: sha, goal: 'Review PR #90', createdAt: new Date(base - 2000).toISOString() });
+  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+  // Pool daily cap is exhausted today, forcing primary fallback.
+  put('wake/reviews/ag-oversized-review.json', { day: today, sent: 1, items: {} });
+
+  const send = async (_, text) => { sent.push(text); return { queued: true }; };
+  let launches = 0;
+  const session = async () => { launches++; return { sha, verdict: 'approve', summary: 'Pool recovered oversized fallback.' }; };
+
+  const [capped] = await step({ send, session }, { cwd });
+  assert.equal(launches, 0);
+  assert.equal(sent.length, 0, 'oversized fallback must not be sent');
+  assert.equal(capped.action, 'stuck');
+  assert.deepEqual(capped.mail, ['pr90-oversized']);
+  const mem1 = JSON.parse(readFileSync(join(dir, 'wake/ag-oversized-review.json'), 'utf8'));
+  const stuckEntry = Object.values(mem1.items).find(i => i.id === 'pr90-oversized');
+  assert.equal(stuckEntry?.state, 'stuck');
+  assert.equal(stuckEntry?.reason, 'oversized');
+
+  // Next day rollover resets pool quota; oversized undelivered entry must NOT count as dispatched so pool recovers it.
+  const ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/ag-oversized-review.json'), 'utf8'));
+  ledger.day = '2020-01-01';
+  put('wake/reviews/ag-oversized-review.json', ledger);
+  const [recovered] = await step({ send, session }, { cwd });
+  assert.equal(launches, 1, 'pool must recover oversized review fallback after daily cap rollover');
+  assert.equal(recovered.reviews.find(r => r.sha === sha)?.state, 'reviewed');
+  assert.equal(sent.length, 0);
+
+  // Subsequent pass marks the stuck ledger item as reviewed once the verdict is recorded.
+  const [settled] = await step({ send, session }, { cwd });
+  assert.equal(settled.action, 'none');
+  const mem2 = JSON.parse(readFileSync(join(dir, 'wake/ag-oversized-review.json'), 'utf8'));
+  assert.equal(Object.values(mem2.items).find(i => i.id === 'pr90-oversized')?.state, 'reviewed');
+});
+
+test('regression: changing Antigravity conversation while retaining route memory does not carry old-session dispatch into new session', async t => {
+  const { dir, configure, put, request, step, sent } = fixture(t);
+  const { cwd, commits: [sha] } = repository(dir, 1);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const base = Date.now();
+  const today = new Date(base).toISOString().slice(0, 10);
+  const baseRoute = {
+    name: 'ag-conv-retain',
+    via: 'antigravity',
+    conversation: 'conv-retain-1',
+    agents: ['antigravity'],
+    reviewPool: { ...pool, since: new Date(base - 30_000).toISOString(), maxPerDay: 1 },
+  };
+  configure([baseRoute]);
+  request('pr91-retain', { fromAgent: 'codex', toAgent: 'antigravity', commitSha: sha, goal: 'Review PR #91', createdAt: new Date(base - 2000).toISOString() });
+  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+  // Exhaust pool cap so pr91-retain is dispatched to primary conv-retain-1 and recorded in wake/ag-conv-retain.json.
+  put('wake/reviews/ag-conv-retain.json', { day: today, sent: 1, items: {} });
+
+  const send = async (_, text) => { sent.push(text); return { queued: true }; };
+  let launches = 0;
+  const session = async () => { launches++; return { sha, verdict: 'approve', summary: 'Reviewed in pool after session change.' }; };
+
+  const [first] = await step({ send, session }, { cwd });
+  assert.equal(launches, 0);
+  assert.equal(first.action, 'queued');
+  assert.equal(sent.length, 1);
+
+  // Switch conversation to conv-retain-2 WITHOUT deleting wake/ag-conv-retain.json, and roll over pool quota.
+  // Old-session dispatch from conv-retain-1 must NOT block conv-retain-2's pool or primary handling.
+  configure([{ ...baseRoute, conversation: 'conv-retain-2' }]);
+  const ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/ag-conv-retain.json'), 'utf8'));
+  ledger.day = '2020-01-01';
+  put('wake/reviews/ag-conv-retain.json', ledger);
+
+  const [second] = await step({ send, session }, { cwd });
+  assert.equal(launches, 1, 'old-session dispatch in retained route memory must not block new session');
+  assert.equal(second.reviews.find(r => r.sha === sha)?.state, 'reviewed');
+});
+
+test('regression: repeated ENOENT launch failures reaching stuck do not count as dispatched and recover in pool after quota rollover', async t => {
+  const { dir, configure, put, request, step, sent } = fixture(t);
+  const { cwd, commits: [sha] } = repository(dir, 1);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const base = Date.now();
+  const today = new Date(base).toISOString().slice(0, 10);
+  configure([{
+    name: 'ag-enoent-stuck',
+    via: 'antigravity',
+    conversation: 'conv-enoent-1',
+    agents: ['antigravity'],
+    reviewPool: { ...pool, since: new Date(base - 30_000).toISOString(), maxPerDay: 1 },
+  }], { maxTries: 2, retryMin: 1 });
+  request('pr92-enoent', { fromAgent: 'codex', toAgent: 'antigravity', commitSha: sha, goal: 'Review PR #92', createdAt: new Date(base - 2000).toISOString() });
+  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+  put('wake/reviews/ag-enoent-stuck.json', { day: today, sent: 1, items: {} });
+
+  const failEnoent = async () => { throw Object.assign(new Error('language_server.exe missing'), { code: 'ENOENT' }); };
+  let launches = 0;
+  const session = async () => { launches++; return { sha, verdict: 'approve', summary: 'Pool recovered after ENOENT stuck.' }; };
+
+  // Attempt 1: ENOENT -> failed.
+  const [try1] = await step({ send: failEnoent, session }, { cwd });
+  assert.equal(try1.action, 'failed');
+  assert.equal(launches, 0);
+
+  // Age past retryMin so Attempt 2 hits maxTries (2) -> stuck with reason 'launch-failed'.
+  const memPath = join(dir, 'wake/ag-enoent-stuck.json');
+  const mem1 = JSON.parse(readFileSync(memPath, 'utf8'));
+  for (const item of Object.values(mem1.items)) item.at -= 120_000;
+  put('wake/ag-enoent-stuck.json', mem1);
+
+  const [try2] = await step({ send: failEnoent, session }, { cwd });
+  assert.equal(try2.action, 'stuck');
+  assert.equal(launches, 0);
+  const mem2 = JSON.parse(readFileSync(memPath, 'utf8'));
+  const stuckItem = Object.values(mem2.items).find(i => i.id === 'pr92-enoent');
+  assert.equal(stuckItem?.state, 'stuck');
+  assert.equal(stuckItem?.reason, 'launch-failed');
+  assert.equal(stuckItem?.queued, undefined);
+
+  // Quota rolls over: definitively undelivered launch-failed item must NOT count as dispatched so pool recovers it.
+  const ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/ag-enoent-stuck.json'), 'utf8'));
+  ledger.day = '2020-01-01';
+  put('wake/reviews/ag-enoent-stuck.json', ledger);
+
+  const [recovered] = await step({ send: async (_, text) => { sent.push(text); return { queued: true }; }, session }, { cwd });
+  assert.equal(launches, 1, 'pool must recover review after repeated ENOENT stuck + daily rollover');
+  assert.equal(recovered.reviews.find(r => r.sha === sha)?.state, 'reviewed');
+  assert.equal(sent.length, 0);
+
+  const [settled] = await step({ send: async () => { throw new Error('should not send'); }, session }, { cwd });
+  assert.equal(settled.action, 'none');
+  const mem3 = JSON.parse(readFileSync(memPath, 'utf8'));
+  const resolvedItem = Object.values(mem3.items).find(i => i.id === 'pr92-enoent');
+  assert.equal(resolvedItem?.state, 'reviewed');
+  assert.equal(resolvedItem?.reason, undefined);
+});
+
+test('regression: pre-upgrade Codex stuck entry without reason or queued flag is excluded from dispatched and recovers in pool after rollover', async t => {
+  const { dir, configure, put, request, step, sent } = fixture(t);
+  const { cwd, commits: [sha] } = repository(dir, 1);
+  const base = Date.now();
+  const createdAt = new Date(base - 4000).toISOString();
+  configure([{
+    ...route,
+    reviewPool: { ...pool, since: new Date(base - 30_000).toISOString(), maxPerDay: 1 },
+  }]);
+  request('pr93-legacy-codex-stuck', { fromAgent: 'alice', toAgent: 'codex', commitSha: sha, goal: 'Review PR #93', createdAt });
+  const { createHash } = await import('node:crypto');
+  const ack = 'wake-ack-' + createHash('sha256')
+    .update(JSON.stringify([route.thread, 'handoff', 'pr93-legacy-codex-stuck', createdAt, 'alice', 'codex']))
+    .digest('hex').slice(0, 16);
+  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+  // Seed pre-upgrade Codex target memory written after exhausting known launch failures (no `reason`, no `queued`).
+  put('wake/audit.json', {
+    day: new Date(base).toISOString().slice(0, 10),
+    sent: 3,
+    items: {
+      [ack]: { id: 'pr93-legacy-codex-stuck', from: 'alice', to: 'codex', created: Date.parse(createdAt), at: base - 2000, tries: 3, state: 'stuck' },
+    },
+  });
+  put('wake/reviews/audit.json', { day: '2020-01-01', sent: 1, items: {} });
+
+  let launches = 0;
+  const session = async () => { launches++; return { sha, verdict: 'approve', summary: 'Pool recovered pre-upgrade Codex stuck item.' }; };
+  const [recovered] = await step({ send: async (_, text) => { sent.push(text); return { queued: true }; }, session }, { cwd });
+  assert.equal(launches, 1, 'pre-upgrade Codex stuck entry without queued must not block pool recovery after rollover');
+  assert.equal(recovered.reviews.find(r => r.sha === sha)?.state, 'reviewed');
+  assert.equal(sent.length, 0);
+});
+
+test('regression: multi-handoff fallback failing with ENOENT preserves selected handoff, retry backoff, and attempt count even if an earlier handoff arrives later', async t => {
+  const { dir, configure, put, request, step, sent } = fixture(t);
+  const { cwd, commits: [sha] } = repository(dir, 1);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const base = Date.now();
+  const today = new Date(base).toISOString().slice(0, 10);
+  configure([{
+    name: 'ag-multi-enoent',
+    via: 'antigravity',
+    conversation: 'conv-multi-enoent-1',
+    agents: ['antigravity'],
+    reviewPool: { ...pool, since: new Date(base - 30_000).toISOString(), maxPerDay: 1 },
+  }], { retryMin: 5, maxTries: 2 });
+  // Pass 1 starts with pr94-second as the sole handoff; ENOENT leaves it failed with tries=1.
+  request('pr94-second', { fromAgent: 'codex', toAgent: 'antigravity', commitSha: sha, goal: 'Review PR #94 second', createdAt: new Date(base - 2000).toISOString() });
+  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+  put('wake/reviews/ag-multi-enoent.json', { day: today, sent: 1, items: {} });
+
+  let attempts = 0;
+  const failEnoent = async (_, text) => {
+    attempts++;
+    sent.push(text);
+    throw Object.assign(new Error('missing language_server.exe'), { code: 'ENOENT' });
+  };
+
+  const [pass1] = await step({ send: failEnoent }, { cwd });
+  assert.equal(pass1.action, 'failed');
+  assert.deepEqual(pass1.mail, ['pr94-second']);
+  assert.equal(attempts, 1);
+
+  // Even if an earlier-timestamped handoff for the same review job appears (e.g. synced from another node),
+  // Pass 2 before retryMin must stay pinned to pr94-second and respect backoff instead of switching to pr94-earlier.
+  request('pr94-earlier', { fromAgent: 'codex', toAgent: 'antigravity', commitSha: sha, goal: 'Review PR #94 earlier', createdAt: new Date(base - 4000).toISOString() });
+  const [pass2] = await step({ send: failEnoent }, { cwd });
+  assert.equal(pass2.action, 'failed');
+  assert.deepEqual(pass2.mail, ['pr94-second']);
+  assert.equal(attempts, 1, 'must not switch to pr94-earlier and bypass retryMin backoff');
+
+  // Age pr94-second past retryMin: Pass 3 retries pr94-second and increments tries to 2 (reaching maxTries=2 -> stuck).
+  const memPath = join(dir, 'wake/ag-multi-enoent.json');
+  const mem = JSON.parse(readFileSync(memPath, 'utf8'));
+  for (const item of Object.values(mem.items)) item.at -= 6 * 60_000;
+  put('wake/ag-multi-enoent.json', mem);
+
+  const [pass3] = await step({ send: failEnoent }, { cwd });
+  assert.equal(pass3.action, 'stuck');
+  assert.deepEqual(pass3.mail, ['pr94-second']);
+  assert.equal(attempts, 2);
+  const finalMem = JSON.parse(readFileSync(memPath, 'utf8'));
+  assert.equal(Object.keys(finalMem.items).length, 1, 'must not create a duplicate item for pr94-earlier');
+  const only = Object.values(finalMem.items)[0];
+  assert.equal(only.id, 'pr94-second');
+  assert.equal(only.tries, 2);
+  assert.equal(only.state, 'stuck');
+});

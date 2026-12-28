@@ -483,7 +483,7 @@ function gather(dir, flags, now = Date.now()) {
     const config = loadWakeConfig(dir);
     wakeConfig = 'wake.json · ' + config.targets.length + ' routes';
     targets = summarizeWakeTargets(config).map((t, i) => {
-      const health = wakeHealth(dir, config.targets[i].name, now);
+      const health = wakeHealth(dir, config.targets[i].name, now, config.targets[i]);
       return { ...t, service: clean(health.service, 100), delivery: clean(health.delivery, 320), receipt: clean(health.receipt, 150) };
     });
   } catch (e) { wakeConfig = e.message; }
