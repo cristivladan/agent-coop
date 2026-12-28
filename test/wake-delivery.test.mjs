@@ -13507,6 +13507,8 @@ test('regression: textPrNumbers excludes repository names like owner/pr2#18 and 
     { label: 'url-repo-pr2', repo: 'owner/pr2', goal: 'Review https://github.com/owner/pr2/pull/18' },
     { label: 'shorthand-owner-pr2', repo: 'pr2/pr-3', goal: 'Review pr2/pr-3#18' },
     { label: 'url-owner-pr2', repo: 'pr2/pr-3', goal: 'Review https://github.com/pr2/pr-3/pull/18' },
+    { label: 'url-owner-pull-repo-2', repo: 'pull/2', goal: 'Review https://github.com/pull/2/pull/18' },
+    { label: 'shorthand-owner-pull-repo-2', repo: 'pull/2', goal: 'Review pull/2#18' },
   ];
 
   for (const a of adapters) {
@@ -13545,6 +13547,49 @@ test('regression: textPrNumbers excludes repository names like owner/pr2#18 and 
         const [dryRow] = (await wake.pass(dir, { 'dry-run': true }, {})).report;
         assert.deepEqual(dryRow.mail, ['pr18-fresh-pr2'], `${a.label}/damaged=${damaged}/${f.label}: stale ${f.goal} must be suppressed (not treated as PR 2 vs 18 conflict) so pr18-fresh-pr2 delivers`);
       }
+    }
+  }
+});
+
+test('regression: slash-separated multi-PR syntax (PR8/PR9 and PR18/PR19) remains a conflict and is never truncated or dropped when one PR merges', async (t) => {
+  const { extractPrNumber } = await import('../skills/agent-coop/scripts/wake-reviews.mjs');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  // Direct parser check: neither PR8/PR9 nor PR18/PR19 may collapse to a single PR or truncated PR 1.
+  assert.equal(extractPrNumber({ id: 'pr8-multi', goal: 'Review PR8/PR9' }), null, 'PR8/PR9 must be treated as conflict, not PR 8 alone');
+  assert.equal(extractPrNumber({ id: 'pr18-multi', goal: 'Review PR18/PR19' }), null, 'PR18/PR19 must be treated as conflict, not truncated PR 1 or PR 18');
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-slash-pr', via: 'antigravity', conversation: 'conv-slash-pr', agents: ['antigravity'], directOnly: true }, reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-slash-pr', via: 'codex', thread: 'thread-slash-pr', agents: ['codex'], directOnly: true }, reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    for (const caseSpec of [
+      { id: 'pr8-slash', goal: 'Review PR8/PR9', mergedPr: 8 },
+      { id: 'pr18-slash', goal: 'Review PR18/PR19', mergedPr: 18 },
+    ]) {
+      const { dir, put } = fixture(t);
+      const now = Date.now();
+      const shaA = '2'.repeat(40);
+      const poolCfg = { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 };
+      put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [{ ...a.route, reviewPool: poolCfg }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+      put('wake/reviews/' + a.route.name + '.json', { day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} });
+      put('handoffs/' + caseSpec.id + '.json', {
+        id: caseSpec.id, fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review',
+        commitSha: shaA, createdAt: new Date(now - 10_000).toISOString(), goal: caseSpec.goal,
+      });
+
+      const [dryRow] = (await wake.pass(dir, { 'dry-run': true }, {
+        listPrs: async () => [{ number: caseSpec.mergedPr, state: 'MERGED', headRefOid: shaA, mergedAt: new Date(now - 5_000).toISOString() }],
+      })).report;
+      assert.deepEqual(dryRow.mail, [caseSpec.id], `${a.label}/${caseSpec.id}: ${caseSpec.goal} must stay preserved when only PR #${caseSpec.mergedPr} merges`);
     }
   }
 });

@@ -253,18 +253,18 @@ const handoffKey = h => deliveryKey({ id: h.id, from: h.fromAgent, to: h.toAgent
 /** Collect PR numbers mentioned in text (`PR #1151`, `PR#1151`, `PR-1151`, `PR #1151 and #1152`, `/pull/1151`). */
 function textPrNumbers(text, { includeBareHash = false } = {}) {
   const found = new Set();
-  for (const [, num] of text.matchAll(/\/pull\/(\d+)\b/gi)) {
-    const n = Number(num);
-    if (Number.isInteger(n) && n > 0) found.add(n);
-  }
   const freeText = text
     .replace(/\bgithub\.com\/[^/\s#?]+\/[^/\s#?]+/gi, ' ')
     .replace(/(?<![\w/.-])[a-z0-9_.-]+\/[a-z0-9_.-]+#\d+\b/gi, ' ');
-  for (const [span] of freeText.matchAll(/(?<![\w/])(?:PRs?|pull\s+requests?)[-\s#]*\d+(?!\/[A-Za-z_.-])(?:\s*(?:[,\/&+;–—-]|\band\b|\bor\b)(?:\s*(?:,|and\b|or\b))*\s*#?\d+(?!\/[A-Za-z_.-]))*/gi)) {
+  for (const [span] of freeText.matchAll(/\b(?:PRs?|pull\s+requests?)[-\s#]*\d+(?:\s*(?:[,\/&+;–—-]|\band\b|\bor\b)(?:\s*(?:,|and\b|or\b))*\s*#?\d+)*/gi)) {
     for (const [, num] of span.matchAll(/#?(\d+)\b/g)) {
       const n = Number(num);
       if (Number.isInteger(n) && n > 0) found.add(n);
     }
+  }
+  for (const [, num] of freeText.matchAll(/\/pull\/(\d+)\b/gi)) {
+    const n = Number(num);
+    if (Number.isInteger(n) && n > 0) found.add(n);
   }
   if (includeBareHash) {
     for (const [, num] of freeText.matchAll(/(?<![A-Za-z0-9_])#(\d+)\b/g)) {
