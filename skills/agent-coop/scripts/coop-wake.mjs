@@ -569,20 +569,34 @@ function readSessionAcceptedMap(dir, target, receiptTarget, fallbackCoverage) {
   return null;
 }
 
-function liveBoardConfirmedDispatch(dir, board, receiptTarget, sessionAccepted = null) {
+function buildConfirmedDispatch(dir, board, receiptTarget, items = null, sessionAccepted = null) {
   if (!receiptTarget) return undefined;
   const ackFor = (h) => receiptAckId(receiptTarget, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent);
   const acks = new Map(board.handoffs.filter(h => h.mode === 'ack').map(h => [h.id, h]));
   return (h, jid = null) => {
     const id = ackFor(h);
+    const entry = items?.[id];
+    const createdAt = Date.parse(h.createdAt);
+    const minAt = Number.isFinite(entry?.at) ? entry.at : createdAt;
+    const persistedAt = (jid && sessionAccepted) ? sessionAccepted.get(jid) : undefined;
+    if (entry?.state === 'confirmed') {
+      if (Number.isFinite(entry.at)) return entry.at;
+      const ackBound = Number.isFinite(entry.confirmedAt) ? entry.confirmedAt : Infinity;
+      if (Number.isFinite(persistedAt) && persistedAt >= createdAt && persistedAt <= ackBound) return persistedAt;
+      return Number.isFinite(entry.confirmedAt) ? entry.confirmedAt : createdAt;
+    }
     const reply = resolveLiveAck(dir, id, acks, board.handoffPaths);
     const replyAt = reply ? Date.parse(reply.createdAt) : NaN;
     if (reply?.fromAgent === h.toAgent && reply.toAgent === h.fromAgent
-        && Number.isFinite(replyAt) && replyAt >= Date.parse(h.createdAt)) {
-      const persistedAt = (jid && sessionAccepted) ? sessionAccepted.get(jid) : undefined;
-      return (Number.isFinite(persistedAt) && persistedAt <= replyAt) ? persistedAt : replyAt;
+        && Number.isFinite(replyAt) && replyAt >= minAt) {
+      if (Number.isFinite(entry?.at)) return entry.at;
+      return (Number.isFinite(persistedAt) && persistedAt >= createdAt && persistedAt <= replyAt) ? persistedAt : replyAt;
     }
   };
+}
+
+function liveBoardConfirmedDispatch(dir, board, receiptTarget, sessionAccepted = null) {
+  return buildConfirmedDispatch(dir, board, receiptTarget, null, sessionAccepted);
 }
 
 function splitForDelivery(dir, board, target, now, options, openPrHeads, repo, fallbackCoverage = null, waitingFor = null) {
@@ -614,26 +628,7 @@ function splitForDelivery(dir, board, target, now, options, openPrHeads, repo, f
   const items = readWakeMemory(join(dir, 'wake', target.name + '.json'), {}).items ?? {};
   const sessionAccepted = readSessionAcceptedMap(dir, target, receiptTarget, fallbackCoverage);
   const ackFor = (h) => receiptAckId(receiptTarget, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent);
-  const acks = new Map(freshBoard.handoffs.filter(h => h.mode === 'ack').map(h => [h.id, h]));
-  const confirmedDispatch = (h, jid = null) => {
-    const id = ackFor(h);
-    const entry = items[id];
-    const minAt = Number.isFinite(entry?.at) ? entry.at : Date.parse(h.createdAt);
-    if (entry?.state === 'confirmed') {
-      if (Number.isFinite(entry.at)) return entry.at;
-      const persistedAt = (jid && sessionAccepted) ? sessionAccepted.get(jid) : undefined;
-      if (Number.isFinite(persistedAt)) return persistedAt;
-      return Number.isFinite(entry.confirmedAt) ? entry.confirmedAt : Date.parse(h.createdAt);
-    }
-    const reply = resolveLiveAck(dir, id, acks, freshBoard.handoffPaths);
-    const replyAt = reply ? Date.parse(reply.createdAt) : NaN;
-    if (reply?.fromAgent === h.toAgent && reply.toAgent === h.fromAgent
-        && Number.isFinite(replyAt) && replyAt >= minAt) {
-      if (Number.isFinite(entry?.at)) return entry.at;
-      const persistedAt = (jid && sessionAccepted) ? sessionAccepted.get(jid) : undefined;
-      return (Number.isFinite(persistedAt) && persistedAt <= replyAt) ? persistedAt : replyAt;
-    }
-  };
+  const confirmedDispatch = buildConfirmedDispatch(dir, freshBoard, receiptTarget, items, sessionAccepted);
   return splitReviews(freshBoard, target, now, options, {
     confirmedDispatch,
     openPrHeads,
@@ -1388,9 +1383,12 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
     });
     const report = [];
     const finalHeartbeats = [];
+    let firstRouteError = null;
+    let failedTargets = 0;
     for (const target of targets) {
       const path = join(home, target.name + '.json');
       const now = Date.now();
+      try {
       const receiptTarget = receiptIdentityTarget(target);
       const memory = readWakeMemory(path, null);
       const fallbackAcceptedAt = Number.isFinite(memory?.pendingLimitAcceptedAt) && memory.pendingLimitAcceptedAt > 0
@@ -1653,7 +1651,29 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
         heartbeat();
         if (!background && reviews.length) finalHeartbeats.push(heartbeat);
       }
+      } catch (err) {
+        failedTargets++;
+        firstRouteError ??= err;
+        report.push({
+          target: target.name,
+          action: 'blocked',
+          why: 'Delivery state unavailable for ' + target.name,
+          mail: [],
+          prs: [],
+          ...(dry ? wakeHealth(dir, target.name, now, target) : {}),
+        });
+        if (!dry) {
+          try {
+            write(join(home, target.name + '.service.json'), {
+              at: Date.now(), pid: process.pid, intervalSec,
+              action: 'blocked · check worker state',
+              session: receiptSessionId(target),
+            });
+          } catch { /* Heartbeat unavailable; do not abort sibling targets. */ }
+        }
+      }
     }
+    if (firstRouteError && failedTargets === targets.length) throw firstRouteError;
     // A one-shot worker has no following pass to publish settled job states.
     // Wait here only after dispatching every route so peers still run together.
     if (finalHeartbeats.length) {
@@ -1817,12 +1837,35 @@ async function main(argv) {
           }
           const health = wakeHealth(dir, target.name, now);
           if (health.service !== 'Invalid worker state' && !health.service.startsWith('Running')) {
-            board = splitReviews(board, target, now, options, {
-              onlyVerdicts: true,
-              openPrHeads,
-              persistedSuperseded: savedSuperseded(dir, target),
-              repo: config.repo,
-            });
+            if (waitReceiptTarget) {
+              let confirmedDispatch, trackedItems = null;
+              const sessionAccepted = readSessionAcceptedMap(dir, target, waitReceiptTarget, null);
+              try {
+                const items = readWakeMemory(join(dir, 'wake', target.name + '.json'), {}).items ?? {};
+                trackedItems = items;
+                confirmedDispatch = buildConfirmedDispatch(dir, board, waitReceiptTarget, items, sessionAccepted);
+              } catch {
+                warnings.push('Delivery state unavailable for ' + target.name);
+                confirmedDispatch = liveBoardConfirmedDispatch(dir, board, waitReceiptTarget, sessionAccepted);
+              }
+              board = splitReviews(board, target, now, options, {
+                onlyVerdicts: true,
+                confirmedDispatch,
+                trackedItems,
+                waitingFor: agents,
+                sessionScoped: true,
+                openPrHeads,
+                persistedSuperseded: savedSuperseded(dir, target),
+                repo: config.repo,
+              });
+            } else {
+              board = splitReviews(board, target, now, options, {
+                onlyVerdicts: true,
+                openPrHeads,
+                persistedSuperseded: savedSuperseded(dir, target),
+                repo: config.repo,
+              });
+            }
             continue;
           }
           try {

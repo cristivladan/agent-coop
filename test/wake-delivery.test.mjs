@@ -9471,3 +9471,273 @@ test('regression: unrelated earlier acknowledged PR sharing the same commit SHA 
     }
   }
 });
+
+test('regression: stopped-worker manual wait on receipt route honors receipt ACKs and awaitingReceipt for relayed and regular reviews', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-stop-rcpt', via: 'antigravity', conversation: 'conv-stop-rcpt', agents: ['antigravity'], directOnly: true }, ns: ['antigravity', 'conv-stop-rcpt'], reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-stop-rcpt', via: 'codex', thread: 'thread-stop-rcpt', agents: ['codex'], directOnly: true }, ns: 'thread-stop-rcpt', reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    const { dir, put, cli } = fixture(t);
+    const now = Date.now();
+    const shaRelay = '1'.repeat(40);
+    const shaReg = '2'.repeat(40);
+    const route = {
+      ...a.route,
+      reviewPool: { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 5 },
+    };
+    put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+    mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+    put('reviews.jsonl', '');
+    // Stopped worker (no .service.json heartbeat!), readable receipt memory!
+    put('wake/' + a.route.name + '.json', { day: new Date(now).toISOString().slice(0, 10), sent: 1, walGen: 1, items: {} });
+
+    const createdRelayOrig = new Date(now - 30_000).toISOString();
+    const ackRelayOrig = 'wake-ack-' + createHash('sha256')
+      .update(JSON.stringify([a.ns, 'handoff', 'stop-relay-orig', createdRelayOrig, 'relay-bot', a.reviewer]))
+      .digest('hex').slice(0, 16);
+    put('handoffs/stop-relay-orig.json', { id: 'stop-relay-orig', fromAgent: 'relay-bot', toAgent: a.reviewer, mode: 'review', commitSha: shaRelay, createdAt: createdRelayOrig, goal: 'Relayed review --author alice' });
+    put(`handoffs/${ackRelayOrig}.json`, { id: ackRelayOrig, fromAgent: a.reviewer, toAgent: 'relay-bot', mode: 'ack', createdAt: new Date(now - 10_000).toISOString(), goal: 'ACK relay' });
+    put('handoffs/stop-relay-fu.json', { id: 'stop-relay-fu', fromAgent: 'relay-bot', toAgent: a.reviewer, mode: 'review', commitSha: shaRelay, createdAt: new Date(now - 5000).toISOString(), goal: 'Relayed follow-up --author alice' });
+
+    const createdRegOrig = new Date(now - 30_000).toISOString();
+    const ackRegOrig = 'wake-ack-' + createHash('sha256')
+      .update(JSON.stringify([a.ns, 'handoff', 'stop-reg-orig', createdRegOrig, a.fromAgent, a.reviewer]))
+      .digest('hex').slice(0, 16);
+    put('handoffs/stop-reg-orig.json', { id: 'stop-reg-orig', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaReg, createdAt: createdRegOrig, goal: 'Regular review' });
+    put(`handoffs/${ackRegOrig}.json`, { id: ackRegOrig, fromAgent: a.reviewer, toAgent: a.fromAgent, mode: 'ack', createdAt: new Date(now - 10_000).toISOString(), goal: 'ACK regular' });
+    put('handoffs/stop-reg-fu.json', { id: 'stop-reg-fu', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaReg, createdAt: new Date(now - 5000).toISOString(), goal: 'Regular follow-up' });
+
+    // Unrelated recipient activity after both follow-ups!
+    put('events.jsonl', JSON.stringify({ type: 'claim_acquired', agent: a.reviewer, ts: new Date(now - 1000).toISOString() }) + '\n');
+
+    const waitOut = cli(script, 'wait', '--agent', a.reviewer, '--max-min', '0.001');
+    assert.match(waitOut, /stop-relay-fu/, `${a.label}: stopped-worker wait must surface unacknowledged relayed follow-up despite unrelated activity`);
+    assert.match(waitOut, /stop-reg-fu/, `${a.label}: stopped-worker wait must surface unacknowledged regular follow-up despite unrelated activity`);
+    assert.doesNotMatch(waitOut, /stop-relay-orig/, `${a.label}: stopped-worker wait must NOT replay acknowledged relay`);
+    assert.doesNotMatch(waitOut, /stop-reg-orig/, `${a.label}: stopped-worker wait must NOT replay acknowledged regular review`);
+  }
+});
+
+test('regression: manual wait on receipt route honors receipt ACKs and awaitingReceipt for SHA-range review handoffs on healthy and damaged logs', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-range-wait', via: 'antigravity', conversation: 'conv-range-wait', agents: ['antigravity'], directOnly: true }, ns: ['antigravity', 'conv-range-wait'], reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-range-wait', via: 'codex', thread: 'thread-range-wait', agents: ['codex'], directOnly: true }, ns: 'thread-range-wait', reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    for (const damaged of [false, true]) {
+      const { dir, put, cli } = fixture(t);
+      const now = Date.now();
+      const shaA = 'a'.repeat(40);
+      const shaB = 'b'.repeat(40);
+      const route = {
+        ...a.route,
+        reviewPool: { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 5 },
+      };
+      put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+      mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+      put('reviews.jsonl', damaged ? '{broken\n' : '');
+      put('wake/' + a.route.name + '.service.json', { pid: process.pid, intervalSec: 60, at: now });
+      put('wake/' + a.route.name + '.json', { day: new Date(now).toISOString().slice(0, 10), sent: 1, walGen: 1, items: {} });
+
+      // SHA range in goal makes reviewable(h) return false!
+      const createdOrig = new Date(now - 30_000).toISOString();
+      const ackOrig = 'wake-ack-' + createHash('sha256')
+        .update(JSON.stringify([a.ns, 'handoff', 'range-orig', createdOrig, a.fromAgent, a.reviewer]))
+        .digest('hex').slice(0, 16);
+      put('handoffs/range-orig.json', { id: 'range-orig', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaB, createdAt: createdOrig, goal: `Review ${shaA}..${shaB}` });
+      put(`handoffs/${ackOrig}.json`, { id: ackOrig, fromAgent: a.reviewer, toAgent: a.fromAgent, mode: 'ack', createdAt: new Date(now - 10_000).toISOString(), goal: 'ACK range-orig' });
+      put('handoffs/range-fu.json', { id: 'range-fu', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaB, createdAt: new Date(now - 5000).toISOString(), goal: `Follow-up ${shaA}..${shaB}` });
+      // Unrelated recipient activity after range-fu!
+      put('events.jsonl', JSON.stringify({ type: 'claim_acquired', agent: a.reviewer, ts: new Date(now - 1000).toISOString() }) + '\n');
+
+      const waitOut = cli(script, 'wait', '--agent', a.reviewer, '--max-min', '0.001');
+      assert.match(waitOut, /range-fu/, `${a.label}/damaged=${damaged}: SHA-range review follow-up must stay visible after unrelated activity`);
+      assert.doesNotMatch(waitOut, /range-orig/, `${a.label}/damaged=${damaged}: acknowledged SHA-range review must NOT replay`);
+
+      rmSync(join(dir, 'handoffs/range-fu.json'));
+      const waitOnlyAck = cli(script, 'wait', '--agent', a.reviewer, '--max-min', '0.001');
+      assert.doesNotMatch(waitOnlyAck, /range-orig/, `${a.label}/damaged=${damaged}: acknowledged SHA-range review alone must stay suppressed`);
+    }
+  }
+});
+
+test('regression: stale session acceptance predating an acknowledged handoff is never used as its dispatch cutoff', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-stale-acc', via: 'antigravity', conversation: 'conv-stale-acc', agents: ['antigravity'], directOnly: true }, ns: ['antigravity', 'conv-stale-acc'], session: 'antigravity:conv-stale-acc', reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-stale-acc', via: 'codex', thread: 'thread-stale-acc', agents: ['codex'], directOnly: true }, ns: 'thread-stale-acc', session: 'codex:thread-stale-acc', reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    for (const damaged of [false, true]) {
+      const { dir, put, cli } = fixture(t);
+      const now = Date.now();
+      const sha = damaged ? 'e'.repeat(40) : 'f'.repeat(40);
+      const jobId = createHash('sha256').update(JSON.stringify([a.fromAgent, a.reviewer, sha]).toLowerCase()).digest('hex');
+      const route = {
+        ...a.route,
+        reviewPool: { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 5 },
+      };
+      put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+      mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+      put('reviews.jsonl', damaged ? '{broken\n' : '');
+      put('wake/' + a.route.name + '.service.json', { pid: process.pid, intervalSec: 60, at: now });
+      // STALE session acceptance at -60s predating h2 (-30s)! Local receipt memory is missing!
+      put('wake/reviews/' + a.route.name + '.json', {
+        day: new Date(now).toISOString().slice(0, 10),
+        sent: 1,
+        items: {},
+        limitFallbackAccepted: { [jobId]: { sessions: { [a.session]: now - 60_000 } } },
+      });
+
+      const createdH2 = new Date(now - 30_000).toISOString();
+      const ackH2 = 'wake-ack-' + createHash('sha256')
+        .update(JSON.stringify([a.ns, 'handoff', 'h2-acked', createdH2, a.fromAgent, a.reviewer]))
+        .digest('hex').slice(0, 16);
+      put('handoffs/h2-acked.json', { id: 'h2-acked', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: sha, createdAt: createdH2, goal: 'Acknowledged h2' });
+      put('handoffs/h2-dup.json', { id: 'h2-dup', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: sha, createdAt: new Date(now - 25_000).toISOString(), goal: 'Older duplicate before ACK' });
+      put(`handoffs/${ackH2}.json`, { id: ackH2, fromAgent: a.reviewer, toAgent: a.fromAgent, mode: 'ack', createdAt: new Date(now - 10_000).toISOString(), goal: 'ACK h2' });
+      put('handoffs/h3-post-ack.json', { id: 'h3-post-ack', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: sha, createdAt: new Date(now - 5000).toISOString(), goal: 'Genuine post-ACK follow-up' });
+
+      const waitOut = cli(script, 'wait', '--agent', a.reviewer, '--max-min', '0.001');
+      assert.match(waitOut, /h3-post-ack/, `${a.label}/damaged=${damaged}: wait must select genuine post-ACK follow-up h3-post-ack`);
+      assert.doesNotMatch(waitOut, /h2-acked|h2-dup/, `${a.label}/damaged=${damaged}: wait must suppress h2-dup predating ACK when session acceptance predates h2`);
+
+      const [dryRow] = (await wake.pass(dir, { 'dry-run': true }, {})).report;
+      assert.deepEqual(dryRow.mail, ['h3-post-ack'], `${a.label}/damaged=${damaged}: dry-run must select h3-post-ack instead of h2-dup`);
+
+      const [liveRow] = (await wake.pass(dir, {}, { send: async () => ({ queued: true }) })).report;
+      assert.deepEqual(liveRow.mail, ['h3-post-ack'], `${a.label}/damaged=${damaged}: live delivery must deliver h3-post-ack instead of h2-dup`);
+    }
+  }
+});
+
+test('regression: corrupt receipt memory on one route fails closed for that route without aborting subsequent healthy routes in dry-run and live pass', async (t) => {
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const { dir, put } = fixture(t);
+  const now = Date.now();
+  const corruptRoute = { name: 'ag-corrupt-first', via: 'antigravity', conversation: 'conv-corrupt-first', agents: ['antigravity'], directOnly: true };
+  const healthyRoute = { name: 'cx-healthy-second', via: 'codex', thread: 'thread-healthy-second', agents: ['codex'], directOnly: true };
+  put('wake.json', JSON.stringify({ targets: [corruptRoute, healthyRoute], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+  mkdirSync(join(dir, 'wake'), { recursive: true });
+  put('wake/ag-corrupt-first.json', '{broken\n');
+  put('handoffs/for-corrupt.json', { id: 'for-corrupt', fromAgent: 'codex', toAgent: 'antigravity', mode: 'handoff', createdAt: new Date(now - 5000).toISOString(), goal: 'Must fail closed' });
+  put('handoffs/for-healthy.json', { id: 'for-healthy', fromAgent: 'antigravity', toAgent: 'codex', mode: 'handoff', createdAt: new Date(now - 4000).toISOString(), goal: 'Must still deliver' });
+
+  const dryReport = (await wake.pass(dir, { 'dry-run': true }, {})).report;
+  assert.equal(dryReport.length, 2, 'dry-run must report both corrupt and subsequent healthy route');
+  assert.equal(dryReport[0].target, 'ag-corrupt-first');
+  assert.equal(dryReport[0].action, 'blocked');
+  assert.deepEqual(dryReport[0].mail, []);
+  assert.equal(dryReport[1].target, 'cx-healthy-second');
+  assert.equal(dryReport[1].action, 'send');
+  assert.deepEqual(dryReport[1].mail, ['for-healthy']);
+
+  const sentTargets = [];
+  const liveReport = (await wake.pass(dir, {}, {
+    send: async (target) => { sentTargets.push(target.name); return { queued: true }; },
+  })).report;
+  assert.deepEqual(sentTargets, ['cx-healthy-second'], 'live pass must fail closed on corrupt route and still deliver healthy subsequent route');
+  assert.equal(liveReport[0].action, 'blocked');
+  assert.equal(liveReport[1].action, 'queued');
+  assert.deepEqual(liveReport[1].mail, ['for-healthy']);
+  const hbCorrupt = JSON.parse(readFileSync(join(dir, 'wake/ag-corrupt-first.service.json'), 'utf8'));
+  const hbHealthy = JSON.parse(readFileSync(join(dir, 'wake/cx-healthy-second.service.json'), 'utf8'));
+  assert.match(hbCorrupt.action, /^blocked/);
+  assert.equal(hbHealthy.action, 'queued');
+});
+
+test('regression: fully acknowledged multi-PR group persists supersession for actively superseded PR18 even when newer acknowledged PR17 shares the same SHA', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-multiack-pr', via: 'antigravity', conversation: 'conv-multiack-pr', agents: ['antigravity'], directOnly: true }, ns: ['antigravity', 'conv-multiack-pr'], reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-multiack-pr', via: 'codex', thread: 'thread-multiack-pr', agents: ['codex'], directOnly: true }, ns: 'thread-multiack-pr', reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    for (const damaged of [false, true]) {
+      const { dir, put } = fixture(t);
+      const now = Date.now();
+      const shaA = 'a'.repeat(40);
+      const shaB = 'b'.repeat(40);
+      const jobA = createHash('sha256').update(JSON.stringify([a.fromAgent, a.reviewer, shaA]).toLowerCase()).digest('hex');
+      const route = {
+        ...a.route,
+        reviewPool: { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 },
+      };
+      put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+      const ledgerPath = join(dir, 'wake/reviews/' + a.route.name + '.json');
+      put('reviews.jsonl', damaged ? '{broken\n' : '');
+      writeFileSync(ledgerPath, JSON.stringify({ day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} }));
+
+      // Acknowledged PR18 A (-40s) followed by NEWER acknowledged PR17 A (-30s), plus active PR18 B (-10s)!
+      const createdPr18A = new Date(now - 40_000).toISOString();
+      const ackPr18A = 'wake-ack-' + createHash('sha256').update(JSON.stringify([a.ns, 'handoff', 'pr18-a', createdPr18A, a.fromAgent, a.reviewer])).digest('hex').slice(0, 16);
+      const createdPr17A = new Date(now - 30_000).toISOString();
+      const ackPr17A = 'wake-ack-' + createHash('sha256').update(JSON.stringify([a.ns, 'handoff', 'pr17-a', createdPr17A, a.fromAgent, a.reviewer])).digest('hex').slice(0, 16);
+      const tPr18B = now - 10_000;
+      put('handoffs/pr18-a.json', { id: 'pr18-a', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaA, prNumber: 18, createdAt: createdPr18A, goal: 'Acknowledged PR18 A' });
+      put(`handoffs/${ackPr18A}.json`, { id: ackPr18A, fromAgent: a.reviewer, toAgent: a.fromAgent, mode: 'ack', createdAt: new Date(now - 35_000).toISOString(), goal: 'ACK pr18-a' });
+      put('handoffs/pr17-a.json', { id: 'pr17-a', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaA, prNumber: 17, createdAt: createdPr17A, goal: 'Newer acknowledged PR17 A' });
+      put(`handoffs/${ackPr17A}.json`, { id: ackPr17A, fromAgent: a.reviewer, toAgent: a.fromAgent, mode: 'ack', createdAt: new Date(now - 25_000).toISOString(), goal: 'ACK pr17-a' });
+      put('handoffs/pr18-b.json', { id: 'pr18-b', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaB, prNumber: 18, createdAt: new Date(tPr18B).toISOString(), goal: 'PR18 HEAD B' });
+
+      // Pass 1: both PR17 (still shaA) and PR18 (now shaB) are open -> MUST persist PR18 supersession for shaA!
+      await wake.pass(dir, {}, {
+        send: async () => ({ queued: true }),
+        listPrs: async () => [
+          { number: 17, state: 'OPEN', headRefOid: shaA },
+          { number: 18, state: 'OPEN', headRefOid: shaB },
+        ],
+      });
+      const ledger = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+      assert.equal(ledger.superseded?.[jobA]?.pr, 18, `${a.label}/damaged=${damaged}: PR18 supersession must be persisted despite newer acknowledged PR17 A`);
+      assert.equal(ledger.superseded?.[jobA]?.aliases?.[a.reviewer], tPr18B);
+
+      // Pass 2 offline: late stale PR18 A request (-20s < tPr18B) MUST remain suppressed!
+      put('handoffs/pr18-a-late.json', { id: 'pr18-a-late', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaA, prNumber: 18, createdAt: new Date(now - 20_000).toISOString(), goal: 'Late stale PR18 A' });
+      const [dryOffline] = (await wake.pass(dir, { 'dry-run': true }, { listPrs: async () => { throw new Error('offline'); } })).report;
+      assert.equal(dryOffline.mail.includes('pr18-a-late'), false, `${a.label}/damaged=${damaged}: late stale PR18 A must stay suppressed offline`);
+    }
+  }
+});

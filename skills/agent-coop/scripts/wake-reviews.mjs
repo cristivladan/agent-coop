@@ -402,7 +402,17 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
   const selfReviews = new Set();
   const timestamp = h => Date.parse(h.createdAt) || 0;
   const handoffs = [...board.handoffs].sort((a, b) => timestamp(a) - timestamp(b)).filter(h => {
-    if (!target.agents.includes(h.toAgent) || !reviewable(h)) return true;
+    if (!target.agents.includes(h.toAgent)) return true;
+    if (!reviewable(h)) {
+      if (waitingFor && !['ack', 'status'].includes(h.mode) && !target.agents.includes(h.fromAgent)) {
+        if (Number.isFinite(confirmedDispatch?.(h, null))) return false;
+        if ((trackedItems || sessionScoped || fallbackCoverage?.sessionScoped)
+            && waitingFor.includes(h.toAgent) && Date.parse(h.createdAt) > cutoff) {
+          awaitingReceipt.add(h);
+        }
+      }
+      return true;
+    }
     const reviewer = pool ? reviewerFor(target) : (fallbackCoverage?.poolReviewer ?? target.agents[0]);
     const { author, mismatch, decided } = reviewIdentity(h, target, board.reviewed, fallbackCoverage?.authorAliases);
     const sha = h.commitSha.toLowerCase();
@@ -431,14 +441,21 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     // is offline. Leave non-superseded pending requests with the caller,
     // while still honoring persisted/live supersession for review-pool routes.
     if (onlyVerdicts) {
-      if (!pool || (!persistedSuperseded && !openPrHeads?.size)) return true;
       const created = Date.parse(h.createdAt);
       if (!(created > cutoff)) return true;
+      const needGroup = Boolean(confirmedDispatch || (pool && (persistedSuperseded || openPrHeads?.size)));
+      if (!needGroup) return true;
       const id = key(author, reviewer, sha);
       const request = groups.get(id) ?? { id, author, reviewer, sha, handoffs: [], allHandoffs: [] };
-      request.handoffs.push(h);
-      request.allHandoffs.push(h);
       groups.set(id, request);
+      request.allHandoffs.push(h);
+      const jid = hasPool ? createHash('sha256').update(id).digest('hex') : null;
+      const sentAt = confirmedDispatch?.(h, jid);
+      if (Number.isFinite(sentAt)) {
+        confirmedThrough.set(id, Math.max(confirmedThrough.get(id) ?? 0, sentAt));
+        return false;
+      }
+      request.handoffs.push(h);
       return false;
     }
     const created = Date.parse(h.createdAt);
@@ -506,17 +523,46 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
         const ackExplicit = [];
         for (let idx = 0; idx < job.allHandoffs.length; idx++) {
           const hi = ackInfos[idx];
-          if (hi.kind === 'pr') ackExplicit.push({ pr: hi.pr, at: Date.parse(job.allHandoffs[idx].createdAt) || 0 });
+          if (hi.kind === 'pr') ackExplicit.push({ pr: hi.pr, at: Date.parse(job.allHandoffs[idx].createdAt) || 0, h: job.allHandoffs[idx] });
         }
         const ackAllPrs = new Set(ackInfos.filter(i => i.kind === 'pr' || i.kind === 'text-pr').map(i => i.pr));
         if (ackExplicit.length > 0 && (ackConflict || ackAllPrs.size > 1)) {
           const distinctExplicit = new Set(ackExplicit.map(x => x.pr));
+          // Prefer an open PR that actually has a strictly newer live HEAD handoff superseding it
+          // so an unrelated newer acknowledged PR sharing the same SHA never masks supersession persistence.
+          const liveSupersededPrs = [];
+          for (const candidatePr of distinctExplicit) {
+            if (!openPrHeads?.has(candidatePr)) continue;
+            const headSha = openPrHeads.get(candidatePr);
+            if (headSha === job.sha) continue;
+            const candItems = ackExplicit.filter(x => x.pr === candidatePr);
+            const byAlias = new Map();
+            for (const x of candItems) {
+              const cur = byAlias.get(x.h.toAgent) ?? { latest: 0, froms: new Set() };
+              if (x.at > cur.latest) cur.latest = x.at;
+              cur.froms.add(x.h.fromAgent.toLowerCase());
+              byAlias.set(x.h.toAgent, cur);
+            }
+            let maxHeadAt = 0;
+            for (const bh of board.handoffs) {
+              if (!reviewable(bh) || bh.commitSha.toLowerCase() !== headSha) continue;
+              const info = byAlias.get(bh.toAgent);
+              if (!info || !info.froms.has(bh.fromAgent.toLowerCase())) continue;
+              const bCreated = Date.parse(bh.createdAt);
+              if (!(bCreated > cutoff) || !(bCreated > info.latest)) continue;
+              const bhi = handoffPrInfo(bh, false, repo);
+              if (bhi.kind === 'pr' && bhi.pr === candidatePr && bCreated > maxHeadAt) maxHeadAt = bCreated;
+            }
+            if (maxHeadAt > 0) liveSupersededPrs.push({ pr: candidatePr, at: maxHeadAt });
+          }
           const openMatching = ackExplicit.filter(x => openPrHeads?.has(x.pr));
-          const targetPr = openMatching.length
-            ? openMatching.sort((a, b) => a.at - b.at).at(-1).pr
+          const targetPr = liveSupersededPrs.length
+            ? liveSupersededPrs.sort((a, b) => a.at - b.at).at(-1).pr
             : (validSaved && distinctExplicit.has(savedEntry.pr)
               ? savedEntry.pr
-              : ackExplicit.sort((a, b) => a.at - b.at).at(-1).pr);
+              : (openMatching.length
+                ? openMatching.sort((a, b) => a.at - b.at).at(-1).pr
+                : ackExplicit.sort((a, b) => a.at - b.at).at(-1).pr));
           prHandoffs = job.allHandoffs.filter(h => {
             const hi = handoffPrInfo(h, true, repo);
             return (hi.kind === 'pr' || hi.kind === 'text-pr') && hi.pr === targetPr;
@@ -621,7 +667,14 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     };
     if (onlyVerdicts) {
       const remaining = job.handoffs.filter(h => !isAliasSuperseded(h.toAgent));
-      if (remaining.length) handoffs.push(...remaining);
+      if (remaining.length) {
+        if (waitingFor && (trackedItems || sessionScoped)) {
+          for (const h of remaining) {
+            if (waitingFor.includes(h.toAgent)) awaitingReceipt.add(h);
+          }
+        }
+        handoffs.push(...remaining);
+      }
       continue;
     }
     if (!hasActive) {
