@@ -250,10 +250,12 @@ function reviewable(h) {
 
 const handoffKey = h => deliveryKey({ id: h.id, from: h.fromAgent, to: h.toAgent, created: Date.parse(h.createdAt) });
 
-const prUrlSuffix = '(?:\\.(?:diff|patch)|\\/(?:(?:files|commits|checks|changes|conflicts)(?:\\/[a-f0-9]{7,40}(?:\\.\\.[a-f0-9]{7,40})?)?\\/?)?)?(?![A-Za-z0-9_/]|[.-][A-Za-z0-9_])';
-const fullPrUrlRe = new RegExp(`(?:https?:\\/\\/[^/\\s#?]+|\\bgithub\\.com)\\/[^/\\s#?]+\\/[^/\\s#?]+\\/pull\\/(\\d+)${prUrlSuffix}`, 'gi');
-const standalonePullRe = new RegExp(`(?<![A-Za-z0-9_./-])\\/pull\\/(\\d+)${prUrlSuffix}`, 'gi');
-const gitPullRefRe = /(?<![A-Za-z0-9_./-])refs\/pull\/(\d+)\/(?:head|merge)(?![A-Za-z0-9_/]|[.-][A-Za-z0-9_])/gi;
+const urlEndChar = '[\\s"\'`>\\)\\]},;?#|—–]';
+const urlTerm = `(?=$|${urlEndChar}|[.:!]+(?=$|${urlEndChar}))`;
+const prUrlSuffix = `(?:\\.(?:diff|patch)|\\/(?:(?:files|commits|checks|changes|conflicts)(?:\\/[a-f0-9]{7,40}(?:\\.\\.[a-f0-9]{7,40})?)?\\/?)?)?${urlTerm}`;
+const fullPrUrlRe = new RegExp(`(?:https?:\\/\\/(?:patch-diff\\.githubusercontent\\.com\\/raw|[^/\\s#?]+)|\\bgithub\\.com)\\/[^/\\s#?]+\\/[^/\\s#?]+\\/pull\\/(\\d+)${prUrlSuffix}`, 'gi');
+const standalonePullRe = new RegExp(`(?<![A-Za-z0-9_./-])(?:\\/[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+)?\\/pull\\/(\\d+)${prUrlSuffix}`, 'gi');
+const gitPullRefRe = new RegExp(`(?<![A-Za-z0-9_/-])(?<!(?<!\\.)\\.)refs\\/pull\\/(\\d+)\\/(?:head|merge)(?=$|${urlEndChar}|[~^:]|\\.\\.|[.:!]+(?=$|${urlEndChar}))`, 'gi');
 const prSegRe = /^(?:prs?[-\s#]?|#)?\d+$/i;
 const priorPrListRe = /(?<![\w/.-])(?:(?:prs?|pull[ \t]+requests?)[- \t#]*|#)\d+(?:[ \t,\/&+;–—-]+(?:(?:and|or)\b[ \t,]*)*(?:(?:prs?|pull[ \t]+requests?)[- \t#]*|#)?\d+)*[ \t]+$/i;
 const priorPrTrailRe = /(?<![\w/.-])(?:(?:prs?|pull[ \t]+requests?)[- \t#]*|#)\d+(?:[ \t,\/&+;–—-]+(?:(?:and|or)\b[ \t,]*)*(?:(?:prs?|pull[ \t]+requests?)[- \t#]*|#)?\d+)*\/$/i;
@@ -280,7 +282,7 @@ function textPrNumbers(text, { includeBareHash = false } = {}) {
   const freeText = withoutUrls
     .replace(/(?<![\w/.-])[a-z0-9_.-]+\/[a-z0-9_.-]+#\d+\b/gi, '\0')
     .replace(/(?<=^|[\s"'`(])(?:--[Rr][Ee][Pp][Oo](?:=|[ \t]+)|-R(?:=|[ \t]*))['"]?[^/\s'");]+(?:\/[^/\s'");]+)+['"]?/g, '\0')
-    .replace(/[A-Za-z0-9_#.-]*\/[A-Za-z0-9_#./-]*/g, (m, offset, str) => {
+    .replace(/[A-Za-z0-9_#.-]*\/[A-Za-z0-9_#./@-]*/g, (m, offset, str) => {
       if (m === '/') return m;
       const trail = m.match(/\.+$/)?.[0] ?? '';
       const core = trail ? m.slice(0, -trail.length) : m;
