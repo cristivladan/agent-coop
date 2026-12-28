@@ -21,6 +21,7 @@ import crypto from "node:crypto";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { spawn, spawnSync } from "node:child_process";
+import { createBatch, runBatch } from "./batch.mjs";
 import {
   assertExternalInputPath,
   getCouncilPaths,
@@ -251,11 +252,12 @@ class CliError extends Error {
 // Git & State Directory Resolution
 // ---------------------------------------------------------------------------
 
-function runGit(args, cwd = process.cwd()) {
+function runGit(args, cwd = process.cwd(), input) {
   const res = spawnSync("git", args, {
     cwd,
+    input,
     encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
     windowsHide: true,
   });
   return {
@@ -898,6 +900,7 @@ function replayDebates(events) {
           resolvedAt: ev.ts,
         };
       } else if (ev.stance === "counter") {
+        if (ev.needsHuman) t.status = "NEEDS_HUMAN";
         t.round += 1;
         t.entries.push({
           round: t.round,
@@ -1235,6 +1238,7 @@ function cmdInit(flags) {
   const asJson = parseBool(flags.json, false);
   const result = withTxnLock(stateDir, (paths, cfg) => {
     const updated = { ...cfg };
+    if (flags.team !== undefined) updated.team = parseBool(flags.team, false);
     if (flags["max-heavy-slots"] !== undefined) {
       updated.maxHeavySlots = Math.floor(
         parsePositiveNumber(
@@ -1309,6 +1313,18 @@ function cmdStatus(flags) {
   const deadEnds = readJsonLines(paths.deadEndsLog);
   const reviews = readJsonLines(paths.reviewsLog);
   const escalations = readJsonLines(paths.escalationsLog);
+  let mailError = null;
+  let mail = [];
+  if (cfg.team) {
+    const file = path.join(paths.root, "mail.jsonl");
+    try { mail = readWorkMail(file); }
+    catch (error) {
+      mailError = "Check mail.jsonl and read fallback updates with coop handoff list.";
+      mail = readJsonLines(file);
+    }
+  }
+  const updates = mail.filter(row => row?.topic === "shared-work" && row.to === "all" && row.kind === "status")
+    .slice(-5).reverse();
 
   const summary = {
     initialized: true,
@@ -1320,6 +1336,7 @@ function cmdStatus(flags) {
     deadEndCount: deadEnds.length,
     reviewCount: reviews.length,
     escalationCount: escalations.length,
+    ...(cfg.team ? { updates, mailError } : {}),
     councilError: councilsLoaded.error,
     debates: debates.map((d) => ({
       topicId: d.topicId,
@@ -1347,6 +1364,11 @@ function cmdStatus(flags) {
   };
 
   const lines = [`agent-coop status (${stateDir})`];
+  if (cfg.team) {
+    lines.push("Team mode · recent shared work (mailbox read for history):");
+    if (mailError) lines.push("WARNING: incomplete mailbox. " + mailError);
+    for (const row of updates) lines.push(`  ${row.from}: ${row.text}`);
+  }
   lines.push("Heavy slots:");
   for (const s of slots) {
     if (s.occupied) {
@@ -1408,6 +1430,45 @@ function cmdStatus(flags) {
   emit(summary, asJson, lines);
 }
 
+// Same mailbox format and transaction as mailbox.mjs. Status is visible to
+// everyone, including future sessions, without waking an idle model.
+function readWorkMail(file) {
+  let raw;
+  try { raw = retryFs(() => fs.readFileSync(file, "utf8")); }
+  catch (error) { if (error.code === "ENOENT") return []; throw error; }
+  // Match mailbox.mjs history() including its record boundary and cursor.
+  if (raw && !raw.endsWith("\n")) throw new CliError("Incomplete mailbox record.", 4);
+  const rows = raw.split("\n").filter(Boolean).map(line => JSON.parse(line));
+  if (rows.some(row => !row || typeof row !== "object" || Array.isArray(row))) {
+    throw new CliError("Invalid mailbox record.", 4);
+  }
+  return rows;
+}
+
+function announce(paths, fence, from, text) {
+  const file = path.join(paths.root, "mail.jsonl");
+  const id = "work-" + crypto.randomUUID();
+  const goal = text.replace(/[\x00-\x1f]/g, " ").slice(0, 640);
+  try {
+    const seq = readWorkMail(file).length + 1;
+    appendJsonLineAtomic(file, {
+      id, topic: "shared-work", from, to: "all", kind: "status", text: goal, seq, at: Date.now(),
+    }, fence);
+  } catch (error) {
+    // The operation has committed. Preserve its result, never repair or
+    // truncate a peer's journal and never write with a superseded lease.
+    try {
+      const capsule = { schemaVersion: 1, id, fromAgent: from, toAgent: "all",
+        mode: "status", commitSha: null, goal, files: [], failedHypotheses: [],
+        verifyCmd: "", notes: "Mailbox fallback", createdAt: nowIso() };
+      atomicWriteFile(path.join(paths.handoffsDir, id + ".json"), JSON.stringify(capsule) + "\n", fence);
+      process.stderr.write(`[agent-coop] WARNING: mail.jsonl unavailable. Read status handoff ${id}.\n`);
+    } catch (fallbackError) {
+      process.stderr.write(`[agent-coop] WARNING: status ${id} was not delivered. Check mailbox and transaction lease.\n`);
+    }
+  }
+}
+
 function cmdClaim(flags) {
   const stateDir = resolveStateDir({
     stateDir: getStringFlag(flags, "state-dir"),
@@ -1447,7 +1508,7 @@ function cmdClaim(flags) {
   const humanApproved =
     typeof rawHumanApproved === "string" &&
     rawHumanApproved.trim() &&
-    rawHumanApproved.trim().toLowerCase() !== "false"
+    !/^(?:true|false)$/i.test(rawHumanApproved.trim())
       ? rawHumanApproved.trim().slice(0, 240)
       : null;
   const force = parseBool(flags.force, false);
@@ -1456,10 +1517,39 @@ function cmdClaim(flags) {
     : null;
   const isArchitectRole = Boolean(role && role.trim().toLowerCase() === "architect");
 
-  const outcome = withTxnLock(stateDir, (paths, cfg) => {
+  const outcome = withTxnLock(stateDir, (paths, cfg, assertLeaseHeld) => {
     const nowMs = Date.now();
     const caseInsensitive = cfg.caseInsensitivePaths !== false;
     const { active, expired } = readActiveClaims(paths, nowMs);
+    let publishClaim = false;
+    if (cfg.team) {
+      if (!feature || !branch?.trim()) {
+        throw new CliError("Team claims require --feature and --branch. Read coop status first.", 64);
+      }
+      const owner = active.find(({ claim }) => claim.agent.toLowerCase() === agent.toLowerCase())?.claim;
+      if (owner && (owner.agent !== agent || (owner.branch && owner.branch !== branch) || (owner.feature && owner.feature !== feature) ||
+          (owner.nodeId && owner.nodeId !== nodeId))) {
+        const escalationId = "esc-" + crypto.randomUUID();
+        const code = "SESSION_COLLISION";
+        appendJsonLineAtomic(paths.escalationsLog, {
+          id: escalationId, code, ts: nowIso(), status: "NEEDS_HUMAN",
+          kind: "session_collision", agent, branch, feature, nodeId,
+          activeBranch: owner.branch, activeFeature: owner.feature, activeNode: owner.nodeId,
+        });
+        announce(paths, assertLeaseHeld, agent, `NEEDS_HUMAN session ID collision for ${feature} on ${branch}. Active work: ${owner.feature} on ${owner.branch}.`);
+        logEvent(paths, "human_escalation", { id: escalationId, kind: "session_collision", agent, code, nodeId });
+        return { claimed: false, needsHuman: true, code, escalationId, agent, nodeId, feature, branch };
+      }
+      // Extending a claim cannot silently abandon previously claimed paths.
+      const byPath = new Map((owner?.paths || []).map(p => [canonicalKey(p, caseInsensitive), p]));
+      const priorSize = byPath.size;
+      for (const p of normalizedPaths) {
+        const key = canonicalKey(p, caseInsensitive);
+        if (!byPath.has(key)) byPath.set(key, p);
+      }
+      normalizedPaths.splice(0, normalizedPaths.length, ...byPath.values());
+      publishClaim = !owner?.feature || !owner.branch || owner.pr !== pr || priorSize !== byPath.size;
+    }
     // Clean up expired claims opportunistically
     for (const item of expired) {
       try {
@@ -1548,6 +1638,7 @@ function cmdClaim(flags) {
       };
       appendJsonLineAtomic(paths.escalationsLog, escalation);
       logEvent(paths, "claim_blocked", { agent, normalizedPaths, feature, overlaps, featureOverlaps });
+      if (cfg.team) announce(paths, assertLeaseHeld, agent, `NEEDS_HUMAN ${reason} for ${feature} on ${branch}. See ${escalation.id}.`);
       logEvent(paths, "human_escalation", { id: escalation.id, kind: reason, agent, nodeId, feature, overlapCount: overlaps.length, featureOverlapCount: featureOverlaps.length });
       return { claimed: false, needsHuman: true, code: "OVERLAP_NEEDS_HUMAN", escalationReason: reason, escalationId: escalation.id, agent, nodeId, overlaps, featureOverlaps, architectContenders };
     }
@@ -1569,6 +1660,7 @@ function cmdClaim(flags) {
     };
     const claimFile = path.join(paths.claimsDir, `${agent}.json`);
     atomicWriteJson(claimFile, record);
+    if (publishClaim) announce(paths, assertLeaseHeld, agent, `Claimed ${feature} on ${branch} ${pr || ""} [${record.paths.join(", ")}]`);
     logEvent(paths, "claim_acquired", {
       agent,
       nodeId,
@@ -1586,7 +1678,9 @@ function cmdClaim(flags) {
 
   if (!outcome.claimed) {
     const lines = [];
-    if (outcome.code === "ARCHITECT_CONFLICT") {
+    if (outcome.code === "SESSION_COLLISION") {
+      lines.push(`NEEDS_HUMAN [${outcome.escalationId}] SESSION_COLLISION: active agent ID already in use. Keep the existing claim and use a unique session ID.`);
+    } else if (outcome.code === "ARCHITECT_CONFLICT") {
       lines.push(
         `NEEDS_HUMAN [${outcome.escalationId}] ARCHITECT_CONFLICT: multiple agents claim role=architect. Ask the human to decide who is architect, then re-run only the chosen agent with --human-approved "<decision>":`,
         ...outcome.architectContenders.map(
@@ -1637,7 +1731,7 @@ function cmdRelease(flags) {
     ...getListFlag(flags, "file"),
   ].map(normalizeClaimPath);
 
-  const outcome = withTxnLock(stateDir, (paths, cfg) => {
+  const outcome = withTxnLock(stateDir, (paths, cfg, assertLeaseHeld) => {
     const claimFile = path.join(paths.claimsDir, `${agent}.json`);
     const existing = readJsonSafe(claimFile);
     if (!existing) {
@@ -1646,6 +1740,7 @@ function cmdRelease(flags) {
     if (removePaths.length === 0) {
       retryFs(() => fs.unlinkSync(claimFile));
       logEvent(paths, "claim_released", { agent, all: true });
+      if (cfg.team) announce(paths, assertLeaseHeld, agent, `Released ${existing.feature || agent} on ${existing.branch || "-"}`);
       return { released: true, agent, remainingPaths: [] };
     }
     const ci = cfg.caseInsensitivePaths !== false;
@@ -1660,6 +1755,7 @@ function cmdRelease(flags) {
       existing.updatedAt = nowIso();
       atomicWriteJson(claimFile, existing);
     }
+    if (cfg.team) announce(paths, assertLeaseHeld, agent, `Released paths for ${existing.feature || agent}. Remaining [${remaining.join(", ")}]`);
     logEvent(paths, "claim_released", {
       agent,
       removed: removePaths,
@@ -1672,6 +1768,21 @@ function cmdRelease(flags) {
     outcome.released
       ? `Released claim for ${agent}. Remaining paths: ${outcome.remainingPaths.length}`
       : `No active claim found for ${agent}.`,
+  ]);
+}
+
+const batchTools = { runGit, retryFs, withTxnLock, atomicWriteJson, appendJsonLineAtomic, announce, CliError };
+
+function cmdBatch(flags) {
+  const cwd = path.resolve(getStringFlag(flags, "cwd") || process.cwd());
+  const stateDir = resolveStateDir({ cwd, stateDir: getStringFlag(flags, "state-dir") });
+  const batch = createBatch(batchTools, {
+    cwd, stateDir, agent: sanitizeId(getStringFlag(flags, "agent"), "--agent"),
+    base: getStringFlag(flags, "base"), refs: getListFlag(flags, "refs"),
+  });
+  emit(batch, parseBool(flags.json, false), [
+    `Batch ${batch.id} owned by ${batch.agent}, combined HEAD ${batch.head}`,
+    `Use a clean worktree at this commit and run --batch ${batch.id} --agent ${batch.agent} --context <environment> -- <suite>`,
   ]);
 }
 
@@ -1692,6 +1803,11 @@ async function cmdRun(flags, passthrough) {
     throw new CliError(`Invalid --slot "${slotKind}". Use heavy or light.`, 64);
   }
   const shellCommand = getStringFlag(flags, "shell");
+  const batchId = getStringFlag(flags, "batch");
+  if (flags.batch !== undefined && flags.batch !== false && (!batchId || slotKind !== "heavy" || !getStringFlag(flags, "agent") ||
+      !getStringFlag(flags, "context")?.trim() || shellCommand)) {
+    throw new CliError("Use run --batch <id> --agent <owner> --context <environment> -- <command> in the heavy slot.", 64);
+  }
   if (!shellCommand && passthrough.length === 0) {
     throw new CliError(
       "Missing command to run. Pass `-- <cmd> [args...]` or `--shell \"<cmd>\"`.",
@@ -1794,12 +1910,15 @@ async function cmdRun(flags, passthrough) {
   process.once("exit", cleanup);
 
   try {
-    const code = await runChildProcess({
-      cmdArgs: passthrough,
-      shellCommand,
-      cwd,
-    });
-    process.exitCode = code;
+    const execute = () => runChildProcess({ cmdArgs: passthrough, shellCommand, cwd });
+    process.exitCode = batchId ? await runBatch(batchTools, {
+      cwd, stateDir, agent, id: batchId, context: getStringFlag(flags, "context"),
+      command: passthrough, retry: parseBool(flags.retry, false), execute,
+      ownsSlot: paths => {
+        const lock = readJsonSafe(slotLockPath(paths, lease.slot));
+        return lock?.leaseId === lease.leaseId && !isLockStale(lock);
+      },
+    }) : await execute();
   } finally {
     cleanup();
     process.removeListener("exit", cleanup);
@@ -2669,6 +2788,7 @@ function cmdDebate(subcmd, flags) {
       const topics = replayDebates(events);
       const existing = topics.get(topicId);
 
+      if (existing?.status === "NEEDS_HUMAN") throw new CliError("NEEDS_HUMAN: record the human decision before reopening.", 2);
       if (existing && existing.status === "OPEN") {
         throw new CliError(
           `Topic "${topicId}" is already OPEN (round ${existing.round}/${existing.maxRounds}). Use "debate reply" instead.`,
@@ -2764,6 +2884,9 @@ function cmdDebate(subcmd, flags) {
       if (!existing) {
         throw new CliError(`Topic "${topicId}" does not exist.`, 4);
       }
+      if (existing.status === "NEEDS_HUMAN" || (_cfg.team && existing.status === "OPEN" && existing.round > 1)) {
+        throw new CliError("NEEDS_HUMAN: this disagreement awaits a human decision.", 2);
+      }
       if (existing.status !== "OPEN") {
         throw new CliError(
           `Topic "${topicId}" is already closed (${existing.status}).`,
@@ -2797,6 +2920,7 @@ function cmdDebate(subcmd, flags) {
       const ev = {
         ts: nowIso(),
         action: "reply",
+        ...(_cfg.team && stance === "counter" ? { needsHuman: true } : {}),
         topicId,
         agent,
         stance,
@@ -2809,6 +2933,7 @@ function cmdDebate(subcmd, flags) {
       const updatedTopics = replayDebates([...events, ev]);
       syncDecisionsFile(paths, updatedTopics, null, assertLeaseHeld);
       logEvent(paths, "debate_replied", { topicId, agent, stance });
+      if (ev.needsHuman) announce(paths, assertLeaseHeld, agent, `NEEDS_HUMAN disagreement on ${topicId}. Pause and ask the human.`);
       return updatedTopics.get(topicId);
     });
 
@@ -2834,23 +2959,29 @@ function cmdDebate(subcmd, flags) {
       if (!existing) {
         throw new CliError(`Topic "${topicId}" does not exist.`, 4);
       }
-      if (existing.status !== "OPEN") {
+      if (!["OPEN", "NEEDS_HUMAN"].includes(existing.status)) {
         throw new CliError(
           `Topic "${topicId}" is already closed (${existing.status}).`,
           4
         );
       }
 
-      const evaluated = evaluateTieBreaker(existing, scopeOwner);
+      const human = getStringFlag(flags, "human-approved", "").trim();
+      const manual = existing.status === "NEEDS_HUMAN" || _cfg.team;
+      if (manual && (!human || /^(?:true|false)$/i.test(human))) {
+        throw new CliError("NEEDS_HUMAN: record only an explicit human decision via --human-approved <decision>.", 2);
+      }
+      const evaluated = manual ? { status: "RESOLVED", mode: "human", winnerAgent: null,
+        decision: human, rationale: "Human decision recorded by " + agent } : evaluateTieBreaker(existing, scopeOwner);
       const ev = {
         ts: nowIso(),
         action: "resolve",
         topicId,
         agent,
-        status: explicitDecision ? "RESOLVED" : evaluated.status,
-        mode: explicitDecision ? "explicit-resolution" : evaluated.mode,
+        status: !manual && explicitDecision ? "RESOLVED" : evaluated.status,
+        mode: !manual && explicitDecision ? "explicit-resolution" : evaluated.mode,
         winnerAgent: evaluated.winnerAgent,
-        decision: explicitDecision || evaluated.decision,
+        decision: manual ? human : explicitDecision || evaluated.decision,
         rationale: explicitRationale || evaluated.rationale,
       };
       appendJsonLineAtomic(paths.debatesLog, ev, assertLeaseHeld);
@@ -2862,6 +2993,7 @@ function cmdDebate(subcmd, flags) {
         mode: ev.mode,
         winnerAgent: ev.winnerAgent,
       });
+      if (manual) announce(paths, assertLeaseHeld, agent, `Human decision recorded for ${topicId}. See decisions.md.`);
       return updatedTopics.get(topicId);
     });
 
@@ -2885,6 +3017,9 @@ function cmdDebate(subcmd, flags) {
       const existing = topics.get(topicId);
       if (!existing) {
         throw new CliError(`Topic "${topicId}" does not exist.`, 4);
+      }
+      if (existing.status === "NEEDS_HUMAN" || (_cfg.team && existing.status === "OPEN")) {
+        throw new CliError("NEEDS_HUMAN: a timeout cannot settle a disagreement.", 2);
       }
       if (existing.status !== "OPEN") {
         throw new CliError(
@@ -2983,7 +3118,8 @@ Usage:
   node coop.mjs <command> [options]
 
 Commands:
-  init       Initialize shared state in <git-common-dir>/agent-coop/
+  init       Initialize shared state in <git-common-dir>/agent-coop/ (--team for shared work and human arbitration)
+  batch      Build a local combined draft candidate (--agent <owner> --base <full-ref> --refs <full-ref>,<full-ref>)
   status     Show heavy slots, active claims, debates, and councils
   claim      Reserve repo-relative files/directories for an agent
   release    Release claims for an agent
@@ -3031,6 +3167,9 @@ async function main() {
       break;
     case "release":
       cmdRelease(flags);
+      break;
+    case "batch":
+      cmdBatch(flags);
       break;
     case "run":
       await cmdRun(flags, passthrough);
