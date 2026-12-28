@@ -719,6 +719,7 @@ const isRetryableDiff = entry => entry?.state === 'diff-unavailable'
 export function scheduleReviews(args) {
   const savedHandoffLen = args.board.handoffs.length;
   const savedPathKeys = args.board.handoffPaths ? new Set(args.board.handoffPaths.keys()) : null;
+  const savedFallbackIds = args.board.fallbackLimitIds ? new Map(args.board.fallbackLimitIds) : null;
   const savedAwaiting = args.board.awaitingReceipt ? new Set(args.board.awaitingReceipt) : null;
   const savedReviewLimit = args.board.reviewLimit;
   try { return scheduleJobs(args); }
@@ -729,6 +730,8 @@ export function scheduleReviews(args) {
         if (!savedPathKeys.has(h)) args.board.handoffPaths.delete(h);
       }
     }
+    if (savedFallbackIds) args.board.fallbackLimitIds = savedFallbackIds;
+    else delete args.board.fallbackLimitIds;
     if (savedAwaiting) args.board.awaitingReceipt = savedAwaiting;
     else delete args.board.awaitingReceipt;
     if (savedReviewLimit !== undefined) args.board.reviewLimit = savedReviewLimit;
@@ -976,7 +979,9 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
         board.handoffs.push(pickGroupHandoff(job.handoffs, previousItems, handoffAckId));
         jobs.push({ ...row, state: 'primary', fallback: 'primary', limitFallbackId: id });
       } else {
-        board.handoffs.push(pickGroupHandoff(job.handoffs, previousItems, handoffAckId));
+        const chosen = pickGroupHandoff(job.handoffs, previousItems, handoffAckId);
+        board.handoffs.push(chosen);
+        if (sessionId) (board.fallbackLimitIds ??= new Map()).set(chosen.id, id);
       }
       continue;
     }

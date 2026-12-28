@@ -90,16 +90,25 @@ function validateReceiptItem(ack, item, errName, { requireAt = false } = {}) {
   }
 }
 
-function validateArchitectPr(val, errName) {
+function validateArchitectPrEntry(val, errName) {
   if (!isPlainObject(val)) throw new Error(errName);
   for (const k of Object.keys(val)) {
-    if (!['work', 'tries', 'at', 'session'].includes(k)) throw new Error(errName);
+    if (!['work', 'tries', 'at'].includes(k)) throw new Error(errName);
   }
   if (typeof val.work !== 'string' || !val.work
       || !Number.isSafeInteger(val.tries) || val.tries < 1
-      || !Number.isFinite(val.at)
-      || !isValidReceiptSession(val.session)) {
+      || !Number.isFinite(val.at)) {
     throw new Error(errName);
+  }
+}
+
+function validateArchitectPrs(val, errName) {
+  if (!isPlainObject(val)) throw new Error(errName);
+  const entries = Object.entries(val);
+  if (!entries.length) throw new Error(errName);
+  for (const [session, entry] of entries) {
+    if (!isValidReceiptSession(session)) throw new Error(errName);
+    validateArchitectPrEntry(entry, errName);
   }
 }
 
@@ -146,8 +155,8 @@ function validateWakeMemory(mem, fileName) {
   if (mem.at !== undefined && !Number.isFinite(mem.at)) {
     throw new Error(errName);
   }
-  if (mem.architectPr !== undefined) {
-    validateArchitectPr(mem.architectPr, errName);
+  if (mem.architectPrs !== undefined) {
+    validateArchitectPrs(mem.architectPrs, errName);
   }
   if (mem.pendingLimitAccepted !== undefined
       && (!Array.isArray(mem.pendingLimitAccepted) || !mem.pendingLimitAccepted.every(s => typeof s === 'string' && s))) {
@@ -171,7 +180,7 @@ function validateWalRecord(rec, walName) {
   const errName = walName + ': invalid record';
   if (!isPlainObject(rec)) throw new Error(errName);
   for (const k of Object.keys(rec)) {
-    if (!['gen', 'day', 'sent', 'items', 'architectPr', 'pendingLimitAccepted', 'pendingLimitAcceptedAt', 'pendingLimitAcceptedMeta'].includes(k)) {
+    if (!['gen', 'day', 'sent', 'items', 'architectPrs', 'pendingLimitAccepted', 'pendingLimitAcceptedAt', 'pendingLimitAcceptedMeta'].includes(k)) {
       throw new Error(errName);
     }
   }
@@ -184,8 +193,8 @@ function validateWalRecord(rec, walName) {
   if (rec.sent !== undefined && (!Number.isSafeInteger(rec.sent) || rec.sent < 0)) {
     throw new Error(errName);
   }
-  if (rec.architectPr !== undefined) {
-    validateArchitectPr(rec.architectPr, errName);
+  if (rec.architectPrs !== undefined) {
+    validateArchitectPrs(rec.architectPrs, errName);
   }
   if (rec.pendingLimitAccepted !== undefined
       && (!Array.isArray(rec.pendingLimitAccepted) || !rec.pendingLimitAccepted.length
@@ -205,7 +214,7 @@ function validateWalRecord(rec, walName) {
     for (const [ack, item] of entries) {
       validateReceiptItem(ack, item, errName, { requireAt: true });
     }
-  } else if (rec.architectPr === undefined) {
+  } else if (rec.architectPrs === undefined) {
     throw new Error(errName);
   }
 }
@@ -285,8 +294,9 @@ export function readWakeMemory(path, fallback) {
         base.pendingLimitAcceptedMeta[id] = cur;
       }
     }
-    if (rec.architectPr !== undefined) {
-      base.architectPr = rec.architectPr;
+    if (rec.architectPrs !== undefined) {
+      if (!isPlainObject(base.architectPrs)) base.architectPrs = {};
+      Object.assign(base.architectPrs, rec.architectPrs);
     }
     if (hadLegacyBase) {
       if (base.pendingLimitAccepted?.length && Number.isFinite(base.at) && base.at > 0) {

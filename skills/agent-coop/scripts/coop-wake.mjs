@@ -137,6 +137,7 @@ function createLogTail(filePath, initialState = null, { verifyFullPrefix = false
   let lastMtimeNs = null;
   let lastAnchor = Buffer.alloc(0);
   let prefixHash = null;
+  let pendingReset = false;
   if (initialState && typeof initialState === 'object') {
     offset = Number.isSafeInteger(initialState.offset) && initialState.offset >= 0 ? initialState.offset : 0;
     lastIno = initialState.ino ?? null;
@@ -159,8 +160,8 @@ function createLogTail(filePath, initialState = null, { verifyFullPrefix = false
     try { st = statSync(filePath, { bigint: true }); }
     catch (e) {
       if (e.code === 'ENOENT') {
-        const hadData = offset > 0 || lastIno !== null || prefixHash !== null;
-        offset = 0; lastIno = null; lastMtimeNs = null; lastAnchor = Buffer.alloc(0); prefixHash = null;
+        const hadData = offset > 0 || lastIno !== null || prefixHash !== null || pendingReset;
+        offset = 0; lastIno = null; lastMtimeNs = null; lastAnchor = Buffer.alloc(0); prefixHash = null; pendingReset = false;
         return result([], hadData);
       }
       throw e;
@@ -171,8 +172,8 @@ function createLogTail(filePath, initialState = null, { verifyFullPrefix = false
     try { fd = openSync(filePath, 'r'); }
     catch (e) {
       if (e.code === 'ENOENT') {
-        const hadData = offset > 0 || lastIno !== null || prefixHash !== null;
-        offset = 0; lastIno = null; lastMtimeNs = null; lastAnchor = Buffer.alloc(0); prefixHash = null;
+        const hadData = offset > 0 || lastIno !== null || prefixHash !== null || pendingReset;
+        offset = 0; lastIno = null; lastMtimeNs = null; lastAnchor = Buffer.alloc(0); prefixHash = null; pendingReset = false;
         return result([], hadData);
       }
       throw e;
@@ -208,11 +209,14 @@ function createLogTail(filePath, initialState = null, { verifyFullPrefix = false
         lastAnchor = Buffer.alloc(0);
         prefixHash = null;
         verifiedHasher = null;
+        pendingReset = true;
       }
       if (fdSize <= offset) {
         lastIno = fdSt.ino;
         lastMtimeNs = fdSt.mtimeNs;
-        return result([], rewritten);
+        const didReset = rewritten || pendingReset;
+        pendingReset = false;
+        return result([], didReset);
       }
       const len = fdSize - offset;
       const buf = Buffer.alloc(len);
@@ -225,6 +229,7 @@ function createLogTail(filePath, initialState = null, { verifyFullPrefix = false
       const valid = buf.subarray(0, bytesRead);
       const { records, consumed, invalid } = parseLogBuffer(valid, { strict });
       if (strict && invalid) {
+        // Keep pendingReset intact so a subsequent in-place repair still signals a full rebuild.
         return result([], false);
       }
       if (consumed > 0) {
@@ -242,7 +247,9 @@ function createLogTail(filePath, initialState = null, { verifyFullPrefix = false
       }
       lastIno = fdSt.ino;
       lastMtimeNs = fdSt.mtimeNs;
-      return result(records, rewritten);
+      const didReset = rewritten || pendingReset;
+      pendingReset = false;
+      return result(records, didReset);
     } finally {
       closeSync(fd);
     }
@@ -854,13 +861,13 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
   const rawPrKey = isArchitect && prs?.length ? prKey(prs) : null;
   const allUntested = rawPrKey !== null && globalRecord?.key !== rawPrKey ? prs : [];
   const prWork = allUntested.length ? hash([[], rawPrKey]) : null;
-  const prState = memory.architectPr ?? null;
-  const prSame = prWork !== null && prState?.session === sessionId && prState?.work === prWork;
+  const prState = memory.architectPrs?.[sessionId] ?? null;
+  const prSame = prWork !== null && prState?.work === prWork;
   const prTries = prSame ? (prState.tries ?? 0) : 0;
   const prStuck = prSame && prTries >= options.maxTries;
   const prWaiting = prSame && !prStuck && now - prState.at < options.retryMin * 60_000;
   const prDue = allUntested.length > 0 && !prStuck && !prWaiting;
-  const prThrottle = prDue ? { work: prWork, tries: prTries + 1, at: now, session: sessionId } : null;
+  const prThrottle = prDue ? { work: prWork, tries: prTries + 1, at: now } : null;
   const untestedPrNums = allUntested.map(p => p.number);
 
   const open = Object.entries(items)
@@ -1047,7 +1054,7 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
         const batchIds = batch.map(m => m.id);
         const batchUntested = includeUntested ? untestedPending : [];
         const batchPrNums = batchUntested.map(p => p.number);
-        const batchPrWal = (batchUntested.length && prThrottle) ? { architectPr: prThrottle } : {};
+        const batchPrWal = (batchUntested.length && prThrottle) ? { architectPrs: { [sessionId]: prThrottle } } : {};
         if (!attempted) {
           if (busy) return { mail: batchIds, prs: batchPrNums, action: 'busy' };
           if (memory.sent >= options.maxPerDay) return { mail: batchIds, prs: batchPrNums, action: 'limit' };
@@ -1073,7 +1080,10 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
         // in-memory ledger or spawning, so a failed WAL append cannot poison the finally snapshot or waste quota.
         appendWakeJournal(path, { gen: walGen, day: memory.day, sent: nextSent, items: sendingEntries, ...batchPrWal });
         Object.assign(items, sendingEntries);
-        if (batchUntested.length && prThrottle) memory.architectPr = prThrottle;
+        if (batchUntested.length && prThrottle) {
+          memory.architectPrs ??= {};
+          memory.architectPrs[sessionId] = prThrottle;
+        }
         memory.sent = nextSent;
         dirty = true;
         attempted = true;
@@ -1178,8 +1188,9 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
         }
         if (canSendPrOnly) {
           const nextSent = memory.sent + 1;
-          appendWakeJournal(path, { gen: walGen, day: memory.day, sent: nextSent, architectPr: prThrottle });
-          memory.architectPr = prThrottle;
+          appendWakeJournal(path, { gen: walGen, day: memory.day, sent: nextSent, architectPrs: { [sessionId]: prThrottle } });
+          memory.architectPrs ??= {};
+          memory.architectPrs[sessionId] = prThrottle;
           memory.sent = nextSent;
           dirty = true;
           attempted = true;
@@ -1461,7 +1472,7 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
             if (memory?.items && typeof memory.items === 'object' && !Array.isArray(memory.items)) mem.items = memory.items;
             if (memory?.lastReceipt) mem.lastReceipt = memory.lastReceipt;
             if (memory?.lastReceipts) mem.lastReceipts = memory.lastReceipts;
-            if (memory?.architectPr) mem.architectPr = memory.architectPr;
+            if (memory?.architectPrs) mem.architectPrs = memory.architectPrs;
             if (!Number.isSafeInteger(mem.walGen) && Number.isSafeInteger(memory?.walGen) && memory.walGen > 0) mem.walGen = memory.walGen;
             return mem;
           };

@@ -4636,10 +4636,11 @@ test('regression: PR-only ENOENT in architect mode enforces retry backoff and ma
   assert.equal(p2.action, 'waiting', 'PR-only ENOENT must enforce retryMin backoff');
   assert.equal(attempts, 1);
 
-  // Age architectPr.at past retryMin -> second ENOENT reaches maxTries=2 -> stuck.
+  // Age architectPrs[session].at past retryMin -> second ENOENT reaches maxTries=2 -> stuck.
   const memPath = join(dir, 'wake/ag-pr-enoent.json');
   const mem = JSON.parse(readFileSync(memPath, 'utf8'));
-  mem.architectPr.at -= 15 * 60_000;
+  const prKeyEntry = Object.values(mem.architectPrs)[0];
+  prKeyEntry.at -= 15 * 60_000;
   writeFileSync(memPath, JSON.stringify(mem));
   const [p3] = (await wake.pass(dir, {}, { send: failEnoent, listPrs: async () => prs })).report;
   assert.equal(p3.action, 'stuck');
@@ -7110,5 +7111,167 @@ test('regression: architectPr throttling is scoped to underlying receipt session
     assert.equal(pSwitch.action, 'send', `${a.label}: switching architect conversation/thread must deliver PRs not yet sent to new session`);
     assert.deepEqual(pSwitch.prs, [701]);
     assert.equal(sends, 2);
+  }
+});
+
+test('regression: fresh prePool delivery records session coverage so removing ACKed original prevents same-SHA sibling from requeuing or becoming pool-ready across reviewPool.since on Antigravity and Codex', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-fresh-pp', via: 'antigravity', conversation: 'conv-fresh-pp', agents: ['antigravity'], directOnly: true }, ns: ['antigravity', 'conv-fresh-pp'], reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-fresh-pp', via: 'codex', thread: 'thread-fresh-pp', agents: ['codex'], directOnly: true }, ns: 'thread-fresh-pp', reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    const { dir, put } = fixture(t);
+    const now = Date.now();
+    const sha = 'a'.repeat(40);
+    const route = {
+      ...a.route,
+      // Cutoff sits between `one` (-30s, prePool) and `two` (-2s, post-since)!
+      reviewPool: { reviewer: a.reviewer, maxParallel: 2, base: 'origin/main', maxPerDay: 5, since: new Date(now - 10_000).toISOString() },
+    };
+    put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+    const created1 = new Date(now - 30_000).toISOString();
+    const created2 = new Date(now - 2000).toISOString();
+    put('handoffs/one.json', { id: 'one', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: sha, createdAt: created1, goal: 'Pre-pool original' });
+    put('handoffs/two.json', { id: 'two', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: sha, createdAt: created2, goal: 'Same-SHA sibling across since cutoff' });
+
+    let primarySends = 0;
+    const [p1] = (await wake.pass(dir, {}, { send: async () => { primarySends++; return { queued: true }; } })).report;
+    assert.equal(p1.action, 'queued');
+    assert.deepEqual(p1.mail, ['one']);
+    assert.equal(primarySends, 1);
+
+    // Agent ACKs `one` and `one` disappears from handoffs/ -> `two` was created BEFORE Pass 1 dispatch!
+    const ack1 = 'wake-ack-' + createHash('sha256')
+      .update(JSON.stringify([a.ns, 'handoff', 'one', created1, a.fromAgent, a.reviewer]))
+      .digest('hex').slice(0, 16);
+    put(`handoffs/${ack1}.json`, { id: ack1, fromAgent: a.reviewer, toAgent: a.fromAgent, mode: 'ack', createdAt: new Date(Date.now() + 1000).toISOString(), goal: 'Received one' });
+    rmSync(join(dir, 'handoffs/one.json'));
+
+    const [dryAfter] = (await wake.pass(dir, { 'dry-run': true }, {})).report;
+    assert.equal((dryAfter.reviews ?? []).find(r => r.sha === sha)?.state, 'primary', `${a.label}: covered sibling two across reviewPool.since must NOT become pool-ready after fresh prePool ACK/removal`);
+    let poolLaunches = 0;
+    const [p2] = (await wake.pass(dir, {}, {
+      send: async () => { primarySends++; return { queued: true }; },
+      session: async () => { poolLaunches++; return JSON.stringify({ sha, verdict: 'approve', summary: 'duplicate' }); },
+    })).report;
+    assert.equal(poolLaunches, 0);
+    assert.equal(primarySends, 1, `${a.label}: covered sibling two must NOT requeue on primary`);
+    assert.equal(p2.action, 'none');
+  }
+});
+
+test('regression: malformed rewrite of reviews.jsonl followed by same-inode in-place repair still resets liveReviewed and delivers pending handoff', async (t) => {
+  const { dir, put } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const sha = '3'.repeat(40);
+  const otherSha = '4'.repeat(40);
+  const route = {
+    name: 'ag-malformed-repair',
+    via: 'antigravity',
+    conversation: 'conv-mal-rep',
+    agents: ['antigravity'],
+    directOnly: true,
+  };
+  put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 20 } }));
+  const revPath = join(dir, 'reviews.jsonl');
+  writeFileSync(revPath, '');
+  // Span 4 batches so Batch 1 adds verdict, Batch 2 corrupts reviews.jsonl in place, Batch 3 repairs in place without verdict, Batch 4 evaluates rev-after-repair.
+  for (let i = 0; i < 400; i++) {
+    put(`handoffs/m-${String(i).padStart(3, '0')}.json`, {
+      id: `m-${String(i).padStart(3, '0')}`,
+      fromAgent: 'codex',
+      toAgent: 'antigravity',
+      mode: 'handoff',
+      createdAt: new Date(now - 90_000 + i * 10).toISOString(),
+      goal: 'Batch filler ' + 'z'.repeat(240),
+    });
+  }
+  put('handoffs/rev-after-repair.json', {
+    id: 'rev-after-repair',
+    fromAgent: 'codex',
+    toAgent: 'antigravity',
+    mode: 'review',
+    commitSha: sha,
+    createdAt: new Date(now - 5000).toISOString(),
+    goal: 'Review pending after malformed rewrite + in-place repair',
+  });
+
+  const notices = [];
+  const [row] = (await wake.pass(dir, {}, {
+    send: async (_, text) => {
+      notices.push(text);
+      if (notices.length === 1) {
+        // Batch 1: write verdict for sha -> loaded into liveReviewed before Batch 2.
+        writeFileSync(revPath, JSON.stringify({
+          schemaVersion: 1, reviewId: 'r-removed', ts: new Date(now).toISOString(),
+          author: 'codex', reviewer: 'antigravity', commitSha: sha, verdict: 'approve', summary: 'Temporary',
+        }) + '\n');
+      } else if (notices.length === 2) {
+        // Batch 2: overwrite same inode with malformed JSON -> triggers rewritten + invalid!
+        writeFileSync(revPath, '{broken\n');
+      } else if (notices.length === 3) {
+        // Batch 3: repair same inode with a DIFFERENT verdict (removing sha's verdict!).
+        writeFileSync(revPath, JSON.stringify({
+          schemaVersion: 1, reviewId: 'r-other', ts: new Date(now).toISOString(),
+          author: 'codex', reviewer: 'antigravity', commitSha: otherSha, verdict: 'approve', summary: 'Other SHA',
+        }) + '\n');
+      }
+      return { queued: true };
+    },
+  })).report;
+  assert.ok(notices.length >= 4, `must span at least 4 batches (got ${notices.length})`);
+  assert.equal(row.mail.includes('rev-after-repair'), true, 'in-place repair after malformed rewrite must still reset liveReviewed and deliver rev-after-repair');
+});
+
+test('regression: architectPrs tracks throttling per receipt session so switching A to B to A preserves session A maxTries=1 without resending PRs on Antigravity and Codex', async (t) => {
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', base: { name: 'ag-pr-aba', via: 'antigravity', conversation: 'conv-aba-A', agents: ['antigravity'], directOnly: true }, sessB: { conversation: 'conv-aba-B' } },
+    { label: 'codex', base: { name: 'cx-pr-aba', via: 'codex', thread: 'thread-aba-A', agents: ['codex'], directOnly: true }, sessB: { thread: 'thread-aba-B' } },
+  ];
+
+  for (const a of adapters) {
+    const { dir, put } = fixture(t);
+    const prs = [{ number: 801, headRefOid: '8'.repeat(40), title: 'PR 801', isDraft: false }];
+    let sends = 0;
+
+    // Session A: delivers PR #801 and reaches maxTries=1.
+    put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [{ ...a.base, architect: true }], options: { quietSec: 0, retryMin: 10, maxTries: 1, maxPerDay: 10 } }));
+    const [pA1] = (await wake.pass(dir, {}, { send: async () => { sends++; return { queued: true }; }, listPrs: async () => prs })).report;
+    assert.equal(pA1.action, 'send');
+    assert.equal(sends, 1);
+
+    // Session B: receives PR #801 once.
+    put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [{ ...a.base, ...a.sessB, architect: true }], options: { quietSec: 0, retryMin: 10, maxTries: 1, maxPerDay: 10 } }));
+    const [pB] = (await wake.pass(dir, {}, { send: async () => { sends++; return { queued: true }; }, listPrs: async () => prs })).report;
+    assert.equal(pB.action, 'send');
+    assert.equal(sends, 2);
+
+    // Back to Session A (A -> B -> A): MUST stay stuck at maxTries=1 and NOT resend PR #801!
+    put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [{ ...a.base, architect: true }], options: { quietSec: 0, retryMin: 10, maxTries: 1, maxPerDay: 10 } }));
+    const [pA2] = (await wake.pass(dir, {}, { send: async () => { sends++; return { queued: true }; }, listPrs: async () => prs })).report;
+    assert.equal(pA2.action, 'stuck', `${a.label}: switching A -> B -> A must retain Session A PR throttling under maxTries=1`);
+    assert.equal(sends, 2, `${a.label}: Session A must not resend identical PR #801 after returning from Session B`);
   }
 });
