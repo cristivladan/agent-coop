@@ -231,15 +231,36 @@ test("Bash snippet guard and live shell regression reject failing git status wit
   });
   assert.notEqual(dirtyStatus.status, 0);
 
-  // Atomic PR_INFO parser fails closed on CLOSED, empty SHA, missing colon, and gh failure
-  const prGate = `PR_INFO="$1"; PR_HEAD_SHA="\${PR_INFO#OPEN:}" && test "$PR_INFO" = "OPEN:$PR_HEAD_SHA" && test -n "$PR_HEAD_SHA"`;
-  assert.equal(spawnSync(sh, ["-c", prGate, "--", "OPEN:abcdef1234"], { encoding: "utf8" }).status, 0);
-  for (const bad of ["CLOSED:abcdef1234", "OPEN:", "OPEN", ""]) {
-    assert.notEqual(
-      spawnSync(sh, ["-c", prGate, "--", bad], { encoding: "utf8" }).status,
-      0,
-      `Atomic PR_INFO check must reject "${bad}"`,
+  // Behavioral shell regression on the actual Author gate check block extracted from README.md
+  const codeBlocks = [...readme.matchAll(/```(?:bash|sh)\r?\n([\s\S]*?)```/g)].map((m) => m[1]);
+  const extractedCheckBlock = codeBlocks.find((b) => b.includes("review check"));
+  assert.ok(extractedCheckBlock, "README must contain the Author gate check block");
+
+  const runExtractedGate = (ghBody) =>
+    spawnSync(
+      sh,
+      [
+        "-c",
+        `gh() { ${ghBody}; }; node() { printf 'REVIEW_CHECK_CALLED:%s\\n' "$*"; return 0; }; ${extractedCheckBlock}`,
+      ],
+      { encoding: "utf8" },
     );
+
+  // Valid OPEN:<sha> with exit 0 invokes review check with the exact SHA
+  const openRun = runExtractedGate(`printf 'OPEN:abcdef1234\\n'; return 0`);
+  assert.equal(openRun.status, 0);
+  assert.match(openRun.stdout, /REVIEW_CHECK_CALLED:[^\n]*--sha abcdef1234\b/);
+
+  // Failing gh (nonzero exit) MUST skip review check even when gh emits valid-looking OPEN:<sha> stdout
+  const failingGh = runExtractedGate(`printf 'OPEN:abcdef1234\\n'; return 1`);
+  assert.equal(failingGh.status, 1, "Nonzero gh exit must stop the chain even with OPEN:<sha> stdout");
+  assert.doesNotMatch(failingGh.stdout, /REVIEW_CHECK_CALLED/, "review check must be skipped when gh fails");
+
+  // Malformed or non-OPEN outputs with exit 0 MUST also fail closed and skip review check
+  for (const bad of ["CLOSED:abcdef1234", "OPEN:", "OPEN", ""]) {
+    const res = runExtractedGate(`printf '%s\\n' '${bad}'; return 0`);
+    assert.notEqual(res.status, 0, `Extracted PR gate must reject "${bad}"`);
+    assert.doesNotMatch(res.stdout, /REVIEW_CHECK_CALLED/, `review check must be skipped for "${bad}"`);
   }
 });
 
