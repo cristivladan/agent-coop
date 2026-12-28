@@ -14531,7 +14531,10 @@ test('regression: trailing-slash URLs before sentence periods (pull/19/.), Markd
     'Review PR18 and /pull/19/files/.',
     'Review PR18 and /pull/19/. 2 tests failed.',
     'Review PR18 and /pull/19/. **Next steps**',
+    'Review PR18 and /pull/19/. **iOS** tests failed.',
+    'Review PR18 and /pull/19/. iOS tests failed.',
     'Review PR18/' + ' '.repeat(80) + '19',
+    'Review PR18 /pull request' + ' '.repeat(80) + '19',
     'Review PR18' + ' '.repeat(300) + '/19',
     'Review PR18\n[second]: ../../../other/repo/pull/19',
     'Review PR18\n[second]: pull/19',
@@ -14546,6 +14549,8 @@ test('regression: trailing-slash URLs before sentence periods (pull/19/.), Markd
     'Review PR18 and https://github.com/owner/repo/blob/main/a.js\u3002https://github.com/owner/repo/pull/19',
     'Review PR18 and https://github.com/owner/repo/blob/main/a.js\u3002/pull/19',
     'Review PR18 and https://github.com/owner/repo/blob/main/a.js\uFF08https://github.com/owner/repo/pull/19\uFF09',
+    'Review PR18 and https://github.com/owner/repo/blob/main/a.js\uFF08/other/repo/pull/19\uFF09',
+    'Review PR18 and \uFF08https://github.com/owner/repo/blob/main/a.js\uFF09/pull/19',
     'Review PR18 and https://github.com/owner/repo/blob/main/a.js:https://github.com/other/repo/pull/19',
     'Review PR18 and https://github.com/owner/repo/blob/main/a.js!https://github.com/other/repo/pull/19',
   ]) {
@@ -14564,11 +14569,13 @@ test('regression: trailing-slash URLs before sentence periods (pull/19/.), Markd
     'Review [other]\n\n1. [other]: ../../../other/repo/pull/18',
     'Review [other]\n\n> - [other]: ../../../other/repo/pull/18',
     '10. See [other]\n\n    [other]: ../../../other/repo/pull/18',
+    '10. See [other]\nfor details.\n\n    [other]: ../../../other/repo/pull/18',
     '10. See [other]\n\n\t[other]: ../../../other/repo/pull/18',
     '- 10. See [other]\n\n      [other]: ../../../other/repo/pull/18',
     'Review https://github.com/owner/repo/blob/main/a.js:https://github.com/other/repo/pull/18',
     'Review https://github.com/owner/repo/blob/main/a.js\uFF01https://github.com/other/repo/pull/18',
     'Review https://github.com/owner/repo/blob/main/a.js\u3002/other/repo/pull/18',
+    'Review https://github.com/owner/repo/blob/main/a.js\uFF08/other/repo/pull/18\uFF09',
     'Review https://github.com/other/repo/pull/18/files/.',
     `Review https://github.com/other/repo/pull/18/?${'a'.repeat(200)}=1`,
   ]) {
@@ -14586,6 +14593,7 @@ test('regression: trailing-slash URLs before sentence periods (pull/19/.), Markd
     { goal: 'Review PR18', notes: 'Run cp -r /pull/2/files/. /tmp/dst' },
     { goal: 'Review PR18\n\n    [artifact]: pull/2' },
     { goal: 'Review PR18\n\n\t[artifact]: pull/2' },
+    { goal: '10. See notes\n\nReview PR18\n\n    [artifact]: pull/2' },
     { goal: '10. Review PR18\n\n        [artifact]: pull/2' },
     { goal: '- 10. Review PR18\n\n          [artifact]: pull/2' },
   ]) {
@@ -14593,13 +14601,14 @@ test('regression: trailing-slash URLs before sentence periods (pull/19/.), Markd
     assert.equal(reviewHandoffPr({ ...baseReview, ...hSpec }, 'owner/repo'), 18, `expected reviewHandoffPr=18 for: ${hSpec.goal} | ${hSpec.notes ?? ''} | ${hSpec.verifyCmd ?? ''}`);
   }
 
-  // Linear-time scaling checks across whitespace-separated, contiguous path-repeated, and unmatched `]: pull/2` inputs.
+  // Linear-time scaling & zero-ReDoS checks across whitespace-separated, contiguous path-repeated, unmatched `]: pull/2`, and deep blockquote-prefix inputs.
   const tPerfStart = Date.now();
   assert.equal(extractPrNumber({ id: 'pr18-perf1', goal: 'Review PR18 ' + 'pull/2 '.repeat(8000) }), 18);
   assert.equal(extractPrNumber({ id: 'pr18-perf2', goal: 'Review PR18 ' + '[a]: pull/2 '.repeat(4000) }), 18);
   assert.equal(extractPrNumber({ id: 'pr18-perf3', goal: 'Review PR18 x' + '/pull/2.diff'.repeat(8000) }), 18);
   assert.equal(extractPrNumber({ id: 'pr18-perf4', goal: 'Review PR18 ' + '/pull/2.'.repeat(4000) }), null);
   assert.equal(extractPrNumber({ id: 'pr18-perf5', goal: 'Review PR18 ' + 'x'.repeat(50000) + ']: pull/2 '.repeat(4000) }), 18);
+  assert.equal(reviewHandoffPr({ ...baseReview, goal: '> '.repeat(5000) + '1[other]: ../../../other/repo/pull/18' }, 'owner/repo'), 18);
   assert.ok(Date.now() - tPerfStart < 1500, `expected linear-time parsing, took ${Date.now() - tPerfStart}ms`);
 
   const adapters = [
@@ -14608,24 +14617,29 @@ test('regression: trailing-slash URLs before sentence periods (pull/19/.), Markd
   ];
 
   for (const a of adapters) {
-    // 1) All regression families (including CR inline foreign links, multiline/list/continuation foreign ref defs, punctuation-adjacent absolute & relative PR links, sentence-period+digit/emphasis, foreign /pull/18/files/., and fullwidth-comma blob+PR URLs) MUST stay preserved when local PR18 merges.
+    // 1) All regression families (including CR inline foreign links, multiline/list/continuation/lazy foreign ref defs, punctuation-adjacent absolute & relative PR links, fullwidth-parenthesized relative links, sentence-period+digit/emphasis/iOS, foreign /pull/18/files/., and fullwidth-comma blob+PR URLs) MUST stay preserved when local PR18 merges.
     for (const [idx, goal] of [
       'Review PR18 and https://github.com/owner/repo/pull/19/.',
       'Review PR18 and /pull/19/files/.',
       'Review PR18 and /pull/19/. 2 tests failed.',
       'Review PR18 and /pull/19/. **Next steps**',
+      'Review PR18 and /pull/19/. **iOS** tests failed.',
       'Review https://github.com/other/repo/pull/18/files/.',
       'Review [other](\r../../../other/repo/pull/18)',
       'Review [foo bar]\n\n[foo\nbar]: ../../fork/pull/18',
       'Review [other]\n\n- [other]: ../../../other/repo/pull/18',
       'Review [other]\n\n1. [other]: ../../fork/pull/18',
       '10. See [other]\n\n    [other]: ../../../other/repo/pull/18',
+      '10. See [other]\nfor details.\n\n    [other]: ../../../other/repo/pull/18',
       '10. See [other]\n\n\t[other]: ../../../other/repo/pull/18',
       '- 10. See [other]\n\n      [other]: ../../../other/repo/pull/18',
       'Review PR18 and https://github.com/owner/repo/blob/main/a.js:https://github.com/other/repo/pull/19',
       'Review https://github.com/owner/repo/blob/main/a.js\uFF01https://github.com/other/repo/pull/18',
       'Review PR18 and https://github.com/owner/repo/blob/main/a.js\u3002/pull/19',
       'Review https://github.com/owner/repo/blob/main/a.js\u3002/other/repo/pull/18',
+      'Review PR18 and https://github.com/owner/repo/blob/main/a.js\uFF08/other/repo/pull/19\uFF09',
+      'Review https://github.com/owner/repo/blob/main/a.js\uFF08/other/repo/pull/18\uFF09',
+      'Review PR18 and \uFF08https://github.com/owner/repo/blob/main/a.js\uFF09/pull/19',
       'Review PR18\n[second]: ../../../other/repo/pull/19',
       'Review [other]\n\n[other]: ../../../other/repo/pull/18',
       'Review [other]\n\n[other]: ../../another-repo/pull/18',
