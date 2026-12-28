@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { lastActive, pass, waitForBoardChange } from '../skills/agent-coop/scripts/coop-wake.mjs';
-import { reviewSession } from '../skills/agent-coop/scripts/wake-reviews.mjs';
+import { reviewHandoffPr, reviewSession } from '../skills/agent-coop/scripts/wake-reviews.mjs';
 
 const scripts = fileURLToPath(new URL('../skills/agent-coop/scripts/', import.meta.url));
 const sha = 'a'.repeat(40);
@@ -2982,4 +2982,77 @@ test('regression: multi-handoff fallback failing with ENOENT preserves selected 
   assert.equal(only.id, 'pr94-second');
   assert.equal(only.tries, 2);
   assert.equal(only.state, 'stuck');
+});
+
+for (const via of ['codex', 'antigravity', 'claude', 'grok']) {
+  test('merged guard: later SHA never wakes a merged PR on ' + via, async t => {
+    const { dir, put, request, step, sent } = fixture(t);
+    const target = { ...route, via, agents: [via], conversation: 'audit-session', reviewPool: pool };
+    put('wake.json', { repo: 'example/repo', targets: [target], options: { quietSec: 0 } });
+    request('pr18-rereview103-' + via + '-aaaaaaaa', { toAgent: via,
+      goal: 'PR #18 SHA-pinned re-review on ' + sha + ' (standalone /pull/N so src/pull/2/test.js does not invent PR 2; 430/430 tests pass)' });
+    const listPrs = async () => [{ number: 18, state: 'MERGED', headRefOid: other,
+      mergedAt: new Date(Date.now() - 150000).toISOString() }];
+    for (const dry of [true, false]) {
+      const [row] = await step({ listPrs }, { cwd: dir, 'dry-run': dry });
+      assert.deepEqual(row.mail, []);
+      assert.deepEqual(row.reviews ?? [], []);
+    }
+    const [offline] = await step({ listPrs: async () => [] }, { cwd: dir });
+    assert.deepEqual(offline.mail, []);
+    assert.equal(sent.length, 0);
+  });
+}
+
+for (const via of ['codex', 'antigravity']) {
+  test('merged guard: bound queued PR rounds until receipt on ' + via, async t => {
+    const previous = process.env.ANTIGRAVITY_LS_ADDRESS;
+    process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+    t.after(() => {
+      if (previous === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+      else process.env.ANTIGRAVITY_LS_ADDRESS = previous;
+    });
+    const { dir, put, request, step } = fixture(t);
+    put('wake.json', { repo: 'example/repo', targets: [{ ...route, via, conversation: 'audit-session' }], options: { quietSec: 0 } });
+    const deps = { listPrs: async () => via === 'codex' ? [{ number: 18, state: 'OPEN', headRefOid: other }] : [], send: async () => via === 'codex' ? { queued: true, resume: 'failed' } : { queued: true } };
+    request('pr18-first');
+    assert.deepEqual((await step(deps))[0].mail, ['pr18-first']);
+    const ack = Object.keys(JSON.parse(readFileSync(join(dir, 'wake/audit.json'))).items)[0];
+    request('pr18-second', { commitSha: other });
+    request('pr19-other', { commitSha: 'c'.repeat(40) });
+    assert.deepEqual((await step(deps, { 'dry-run': true }))[0].mail, ['pr19-other']);
+    assert.deepEqual((await step(deps))[0].mail, ['pr19-other']);
+    request(ack, { mode: 'ack', fromAgent: 'codex', toAgent: 'alice' });
+    assert.deepEqual((await step(deps))[0].mail, ['pr18-second']);
+  });
+}
+
+test('merged guard: pinned reports keep real conflicting PRs and foreign references visible', () => {
+  const h = { id: 'pr18-rereview101-codex-aaaaaaaa', mode: 'review', fromAgent: 'alice', toAgent: 'codex', commitSha: sha };
+  const title = 'PR #18 SHA-pinned re-review on aaaaaaaa (428/428 pass): ';
+  const goal = title + 'strip paths (fixing github.com/pull/2/pull/18) (preserving PR8/PR9 and PR18/PR19 multi-PR conflicts)';
+  const scope = fields => reviewHandoffPr({ ...h, goal, ...fields }, 'example/repo');
+  assert.equal(scope({}), 18);
+  assert.equal(scope({ goal: 'Re-review Draft PR #18 (example/repo#18) at commit ' + sha + ' (merged origin/main PR #17 cleanly, 209/209 pass)' }), 18);
+  assert.equal(scope({ goal: goal + ' and review PR #19' }), null);
+  assert.equal(scope({ goal: goal + ' other/project#18' }), null);
+  assert.equal(scope({ notes: 'Review PR #19' }), null);
+  assert.equal(scope({ toAgent: 'another' }), null);
+  assert.equal(scope({ commitSha: other }), null);
+});
+
+test('merged guard: a merge retires deferred rounds before an offline restart', async t => {
+  const { dir, put, request, step } = fixture(t);
+  put('wake.json', { repo: 'example/repo', targets: [route], options: { quietSec: 0 } });
+  let sends = 0;
+  const send = async () => { sends++; return { queued: true, resume: 'failed' }; };
+  request('pr18-before');
+  await step({ send, listPrs: async () => [] });
+  request('pr18-after', { commitSha: other });
+  const listPrs = async () => [{ number: 18, state: 'MERGED', headRefOid: sha, mergedAt: new Date(Date.now() - 1000).toISOString() }];
+  assert.deepEqual((await step({ send, listPrs }))[0].mail, []);
+  const memory = JSON.parse(readFileSync(join(dir, 'wake/audit.json')));
+  assert.equal(Object.values(memory.items)[0].state, 'reviewed');
+  assert.deepEqual((await step({ send, listPrs: async () => [] }))[0].mail, []);
+  assert.equal(sends, 1);
 });
