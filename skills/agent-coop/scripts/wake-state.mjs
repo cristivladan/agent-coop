@@ -40,7 +40,7 @@ function syncDirectory(dir) {
   }
 }
 
-function durableAtomicWriteJson(filePath, data) {
+export function durableAtomicWriteJson(filePath, data) {
   const dir = dirname(filePath);
   mkdirSync(dir, { recursive: true });
   const tmpPath = `${filePath}.tmp.${process.pid}.${randomUUID().replace(/-/g, '').slice(0, 12)}`;
@@ -85,7 +85,7 @@ function validateReceiptItem(ack, item, errName, { requireAt = false } = {}) {
       || (item.queued !== undefined && typeof item.queued !== 'boolean')
       || (item.reason !== undefined && typeof item.reason !== 'string')
       || (item.resume !== undefined && typeof item.resume !== 'string' && typeof item.resume !== 'boolean')
-      || (item.limitFallbackId !== undefined && (typeof item.limitFallbackId !== 'string' || !/^[0-9a-f]{64}$/.test(item.limitFallbackId)))) {
+      || (item.limitFallbackId !== undefined && (typeof item.limitFallbackId !== 'string' || !/^[0-9a-f]{64}$/.test(item.limitFallbackId) || !isValidReceiptSession(item.session)))) {
     throw new Error(errName);
   }
 }

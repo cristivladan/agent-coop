@@ -18,7 +18,7 @@ import { appendWakeJournal, claimWorker, commitWakeMemory, hasWakeJournal, isLeg
 import { syncState } from './coop-sync.mjs';
 import { atomicWriteJson as write } from './coop.mjs';
 import { canDeliver, codexActivity, deliver, unreachableReason } from './wake-adapters.mjs';
-import { deliveryKey, isHandoffReviewed, pendingReviewPrs, recordLimitFallbackAccepted, reviewKeysWithOffset, scheduleReviews, splitReviews, validReviewKey } from './wake-reviews.mjs';
+import { deliveryKey, isHandoffReviewed, pendingReviewPrs, readSessionFallbackCoverage, recordLimitFallbackAccepted, reviewKeysWithOffset, scheduleReviews, splitReviews, validReviewKey } from './wake-reviews.mjs';
 
 export { canDeliver, deliver };
 
@@ -545,7 +545,7 @@ function resolveLiveAck(dir, id, acks, handoffPaths) {
   return (current?.mode === 'ack' && current.id === id) ? current : null;
 }
 
-function splitForDelivery(dir, board, target, now, options, openPrHeads, repo) {
+function splitForDelivery(dir, board, target, now, options, openPrHeads, repo, fallbackCoverage = null) {
   const sessionId = receiptSessionId(target);
   const persistedSuperseded = target.reviewPool ? savedSuperseded(dir, target) : undefined;
   // Revalidate handoffs addressed to this route against disk before review-pool scheduling or delivery,
@@ -593,6 +593,7 @@ function splitForDelivery(dir, board, target, now, options, openPrHeads, repo) {
     repo,
     trackedItems: items,
     ackFor,
+    fallbackCoverage,
   });
 }
 
@@ -750,7 +751,9 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
         memory.pendingLimitAcceptedMeta ??= {};
         const cur = memory.pendingLimitAcceptedMeta[curItem.limitFallbackId] ??= {};
         const acceptAt = Number.isFinite(curItem.at) && curItem.at > 0 ? curItem.at : (Number.isFinite(curItem.confirmedAt) && curItem.confirmedAt > 0 ? curItem.confirmedAt : now);
-        const ownerSession = typeof curItem.session === 'string' && curItem.session ? curItem.session : sessionId;
+        const ownerSession = typeof curItem.session === 'string' && curItem.session
+          ? curItem.session
+          : (receiptMatchesSession(id, curItem, receiptTarget) ? sessionId : null);
         if (ownerSession) {
           cur.sessions ??= {};
           cur.sessions[ownerSession] = Math.max(cur.sessions[ownerSession] ?? 0, acceptAt);
@@ -1224,7 +1227,9 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
             : (Number.isFinite(item.confirmedAt) && item.confirmedAt > 0
               ? item.confirmedAt
               : (Number.isFinite(replyAt) && replyAt > 0 ? replyAt : now));
-          const entrySession = typeof item.session === 'string' && item.session ? item.session : receiptSessionId(receiptTarget);
+          const entrySession = typeof item.session === 'string' && item.session
+            ? item.session
+            : (receiptMatchesSession(ack, item, receiptTarget) ? receiptSessionId(receiptTarget) : null);
           recoveredAckLimits.push({ ack, id: item.limitFallbackId, at: acceptAt, session: entrySession });
         }
       }
@@ -1270,7 +1275,10 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
         }
       }
       const routing = snapshot.reviewError ? { ...target, reviewPool: undefined } : target;
-      const board = splitForDelivery(dir, snapshot, routing, now, options, openPrHeads, config.repo);
+      const fallbackCoverage = snapshot.reviewError && target.reviewPool && receiptTarget
+        ? readSessionFallbackCoverage(dir, target, receiptTarget, confirmedLimitMeta, memory?.items ?? {}, now)
+        : null;
+      const board = splitForDelivery(dir, snapshot, routing, now, options, openPrHeads, config.repo, fallbackCoverage);
       if (pendingLimitFlushFailed) board.reviewError ??= 'Review state update failed for ' + target.name;
       const reviews = routing.reviewPool && !(architectConflict && target.architect)
         ? scheduleReviews({ dir, cwd: resolve(flags.cwd ?? process.cwd()), target, board,

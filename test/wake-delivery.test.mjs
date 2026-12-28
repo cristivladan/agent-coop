@@ -4968,22 +4968,30 @@ test('regression: clearing final pendingLimitAccepted clears pendingLimitAccepte
 
   // Force EIO on review-ledger limitFallbackAccepted writes during Pass 2 (both top-of-pass flush of
   // stale-job-from-25h-ago and post-send flush of rev-day2) while allowing scheduleReviews' limitFallbackAt write.
-  const origWriteFileSync = fs.writeFileSync;
+  const origOpenSync = fs.openSync;
+  const origWriteSync = fs.writeSync;
+  const ledgerTmpFds = new Set();
   let afterSend = false;
-  fs.writeFileSync = (file, content, ...rest) => {
-    if (typeof file === 'string' && file.startsWith(reviewLedgerPath + '.tmp.')
-        && (afterSend || String(content).includes('stale-job-from-25h-ago'))) {
+  fs.openSync = (file, flags, mode) => {
+    const fd = origOpenSync(file, flags, mode);
+    if (typeof file === 'string' && file.startsWith(reviewLedgerPath + '.tmp.')) ledgerTmpFds.add(fd);
+    else ledgerTmpFds.delete(fd);
+    return fd;
+  };
+  fs.writeSync = (fd, buf, ...rest) => {
+    if (ledgerTmpFds.has(fd) && (afterSend || Buffer.from(buf).toString('utf8').includes('stale-job-from-25h-ago'))) {
       const err = new Error('simulated review ledger EIO');
       err.code = 'EIO';
       throw err;
     }
-    return origWriteFileSync(file, content, ...rest);
+    return origWriteSync(fd, buf, ...rest);
   };
   syncBuiltinESMExports();
   try {
     await wake.pass(dir, {}, { send: async () => { afterSend = true; return { queued: true }; } });
   } finally {
-    fs.writeFileSync = origWriteFileSync;
+    fs.openSync = origOpenSync;
+    fs.writeSync = origWriteSync;
     syncBuiltinESMExports();
   }
 
@@ -5960,14 +5968,14 @@ test('regression: review-ledger save failure in scheduleJobs rolls back pushed f
     writeFileSync(ledgerPath, JSON.stringify({ day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} }));
     put('handoffs/rev-save-1.json', { id: 'rev-save-1', fromAgent: c.fromAgent, toAgent: c.reviewer, mode: 'review', commitSha: sha, createdAt: new Date(now - 20_000).toISOString(), goal: 'Capped fallback hitting ledger save EIO' });
 
-    const origWriteFileSync = fs.writeFileSync;
-    fs.writeFileSync = (file, ...rest) => {
+    const origOpenSync = fs.openSync;
+    fs.openSync = (file, ...rest) => {
       if (typeof file === 'string' && file.startsWith(ledgerPath + '.tmp.')) {
         const err = new Error('simulated review ledger save EIO');
         err.code = 'EIO';
         throw err;
       }
-      return origWriteFileSync(file, ...rest);
+      return origOpenSync(file, ...rest);
     };
     syncBuiltinESMExports();
     let primarySends = 0;
@@ -5977,7 +5985,7 @@ test('regression: review-ledger save failure in scheduleJobs rolls back pushed f
         send: async () => { primarySends++; return { queued: true }; },
       })).report;
     } finally {
-      fs.writeFileSync = origWriteFileSync;
+      fs.openSync = origOpenSync;
       syncBuiltinESMExports();
     }
     assert.ok(p1.reviewError, `${c.label}: ledger save failure must report reviewError`);
@@ -6252,9 +6260,9 @@ test('regression: failed initial pendingLimitAccepted flush followed by receipt 
     put('handoffs/rev-leio-1.json', { id: 'rev-leio-1', fromAgent: c.fromAgent, toAgent: c.reviewer, mode: 'review', commitSha: sha, createdAt: new Date(now - 30_000).toISOString(), goal: 'Legacy pending fallback' });
 
     // Fail ONLY the initial top-of-pass review-ledger write; allow post-receiptPass flush to succeed.
-    const origWriteFileSync = fs.writeFileSync;
+    const origOpenSync = fs.openSync;
     let ledgerWrites = 0;
-    fs.writeFileSync = (file, ...rest) => {
+    fs.openSync = (file, ...rest) => {
       if (typeof file === 'string' && file.startsWith(ledgerPath + '.tmp.')) {
         ledgerWrites++;
         if (ledgerWrites === 1) {
@@ -6263,14 +6271,14 @@ test('regression: failed initial pendingLimitAccepted flush followed by receipt 
           throw err;
         }
       }
-      return origWriteFileSync(file, ...rest);
+      return origOpenSync(file, ...rest);
     };
     syncBuiltinESMExports();
     try {
       const [p1] = (await wake.pass(dir, {}, { send: async () => ({ queued: true }) })).report;
       assert.equal(p1.action, 'queued');
     } finally {
-      fs.writeFileSync = origWriteFileSync;
+      fs.openSync = origOpenSync;
       syncBuiltinESMExports();
     }
 
@@ -6346,5 +6354,219 @@ test('regression: WAL validation rejects malformed ACK keys and whitespace-padde
       /invalid record/,
       `${b.label}: WAL entry must fail validation fail-closed`,
     );
+  }
+});
+
+test('regression: damaged reviews.jsonl still enforces session fallback coverage and does not resend covered sibling on Antigravity or Codex', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const cases = [
+    {
+      label: 'antigravity-damaged-reviews',
+      route: { name: 'ag-dmg-rev', via: 'antigravity', conversation: 'conv-dmg-1', agents: ['antigravity'], directOnly: true },
+      ns: ['antigravity', 'conv-dmg-1'],
+      reviewer: 'antigravity',
+      fromAgent: 'codex',
+    },
+    {
+      label: 'codex-damaged-reviews',
+      route: { name: 'cx-dmg-rev', via: 'codex', thread: 'thread-dmg-1', agents: ['codex'], directOnly: true },
+      ns: 'thread-dmg-1',
+      reviewer: 'codex',
+      fromAgent: 'antigravity',
+    },
+  ];
+
+  for (const c of cases) {
+    const { dir, put } = fixture(t);
+    const now = Date.now();
+    const sha = '7'.repeat(40);
+    const route = {
+      ...c.route,
+      reviewPool: { reviewer: c.reviewer, maxParallel: 2, base: 'origin/main', maxPerDay: 1 },
+    };
+    put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+    mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+    writeFileSync(join(dir, `wake/reviews/${c.route.name}.json`), JSON.stringify({ day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} }));
+    const created1 = new Date(now - 30_000).toISOString();
+    const created2 = new Date(now - 20_000).toISOString();
+    put('handoffs/rev-dmg-1.json', { id: 'rev-dmg-1', fromAgent: c.fromAgent, toAgent: c.reviewer, mode: 'review', commitSha: sha, createdAt: created1, goal: 'Original capped fallback' });
+    put('handoffs/rev-dmg-2.json', { id: 'rev-dmg-2', fromAgent: c.fromAgent, toAgent: c.reviewer, mode: 'review', commitSha: sha, createdAt: created2, goal: 'Covered pre-dispatch sibling' });
+
+    let primarySends = 0;
+    const [p1] = (await wake.pass(dir, {}, { send: async () => { primarySends++; return { queued: true }; } })).report;
+    assert.equal(p1.action, 'queued');
+    assert.equal(primarySends, 1);
+
+    // Agent ACKs rev-dmg-1, original disappears, and reviews.jsonl becomes unreadable/corrupted!
+    const ack1 = 'wake-ack-' + createHash('sha256')
+      .update(JSON.stringify([c.ns, 'handoff', 'rev-dmg-1', created1, c.fromAgent, c.reviewer]))
+      .digest('hex').slice(0, 16);
+    put(`handoffs/${ack1}.json`, { id: ack1, fromAgent: c.reviewer, toAgent: c.fromAgent, mode: 'ack', createdAt: new Date(Date.now() + 1000).toISOString(), goal: 'Received rev-dmg-1' });
+    rmSync(join(dir, 'handoffs/rev-dmg-1.json'));
+    writeFileSync(join(dir, 'reviews.jsonl'), '{corrupted json\n');
+
+    const [p2] = (await wake.pass(dir, {}, { send: async () => { primarySends++; return { queued: true }; } })).report;
+    assert.ok(p2.reviewError, `${c.label}: damaged reviews.jsonl must report reviewError`);
+    assert.equal(p2.reviews, undefined);
+    assert.equal(primarySends, 1, `${c.label}: damaged reviews.jsonl must NOT drop session fallback coverage or resend covered sibling`);
+    assert.equal(p2.action, 'none');
+  }
+});
+
+test('regression: WAL limitFallbackId intent without session fails validation fail-closed and cannot credit old ACK to new session on Antigravity or Codex', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const cases = [
+    {
+      label: 'antigravity-missing-session',
+      route: { name: 'ag-nosess', via: 'antigravity', conversation: 'conv-new', agents: ['antigravity'], directOnly: true },
+      oldNs: ['antigravity', 'conv-old'],
+      reviewer: 'antigravity',
+      fromAgent: 'codex',
+    },
+    {
+      label: 'codex-missing-session',
+      route: { name: 'cx-nosess', via: 'codex', thread: 'thread-new', agents: ['codex'], directOnly: true },
+      oldNs: 'thread-old',
+      reviewer: 'codex',
+      fromAgent: 'antigravity',
+    },
+  ];
+
+  for (const c of cases) {
+    const { dir, put } = fixture(t);
+    const now = Date.now();
+    const sha = '8'.repeat(40);
+    const jobId = createHash('sha256').update(JSON.stringify([c.fromAgent, c.reviewer, sha]).toLowerCase()).digest('hex');
+    const route = {
+      ...c.route,
+      reviewPool: { reviewer: c.reviewer, maxParallel: 2, base: 'origin/main', maxPerDay: 5 },
+    };
+    put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+    mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+    writeFileSync(join(dir, `wake/reviews/${c.route.name}.json`), JSON.stringify({ day: new Date(now).toISOString().slice(0, 10), sent: 0, items: {} }));
+    const created1 = now - 30_000;
+    const oldAck = 'wake-ack-' + createHash('sha256')
+      .update(JSON.stringify([c.oldNs, 'handoff', 'rev-old-1', new Date(created1).toISOString(), c.fromAgent, c.reviewer]))
+      .digest('hex').slice(0, 16);
+    put(`handoffs/${oldAck}.json`, { id: oldAck, fromAgent: c.reviewer, toAgent: c.fromAgent, mode: 'ack', createdAt: new Date(now - 1000).toISOString(), goal: 'Old session ACK' });
+    put('handoffs/rev-new-2.json', { id: 'rev-new-2', fromAgent: c.fromAgent, toAgent: c.reviewer, mode: 'review', commitSha: sha, createdAt: new Date(now - 5000).toISOString(), goal: 'New session request' });
+    writeFileSync(join(dir, `wake/${c.route.name}.json.wal`), JSON.stringify({
+      gen: 1,
+      day: new Date(now).toISOString().slice(0, 10),
+      sent: 1,
+      items: {
+        [oldAck]: {
+          id: 'rev-old-1',
+          from: c.fromAgent,
+          to: c.reviewer,
+          created: created1,
+          at: now - 10_000,
+          tries: 1,
+          state: 'sending',
+          limitFallbackId: jobId,
+        },
+      },
+    }) + '\n');
+
+    await assert.rejects(
+      () => wake.pass(dir, {}, { send: async () => ({ queued: true }) }),
+      /invalid record/,
+      `${c.label}: WAL item with limitFallbackId and missing session must fail validation fail-closed`,
+    );
+  }
+});
+
+test('regression: recordLimitFallbackAccepted fsyncs review ledger tmp file before rename and before commitWakeMemory clears pendingLimitAccepted', async (t) => {
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const cases = [
+    {
+      label: 'antigravity-ledger-fsync',
+      route: { name: 'ag-fsync', via: 'antigravity', conversation: 'conv-fsync-1', agents: ['antigravity'], directOnly: true },
+      reviewer: 'antigravity',
+      fromAgent: 'codex',
+    },
+    {
+      label: 'codex-ledger-fsync',
+      route: { name: 'cx-fsync', via: 'codex', thread: 'thread-fsync-1', agents: ['codex'], directOnly: true },
+      reviewer: 'codex',
+      fromAgent: 'antigravity',
+    },
+  ];
+
+  for (const c of cases) {
+    const { dir, put } = fixture(t);
+    const now = Date.now();
+    const sha = '9'.repeat(40);
+    const route = {
+      ...c.route,
+      reviewPool: { reviewer: c.reviewer, maxParallel: 2, base: 'origin/main', maxPerDay: 1 },
+    };
+    put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+    mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+    const ledgerPath = join(dir, `wake/reviews/${c.route.name}.json`);
+    const memPath = join(dir, `wake/${c.route.name}.json`);
+    writeFileSync(ledgerPath, JSON.stringify({ day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} }));
+    put('handoffs/rev-fsync-1.json', { id: 'rev-fsync-1', fromAgent: c.fromAgent, toAgent: c.reviewer, mode: 'review', commitSha: sha, createdAt: new Date(now - 20_000).toISOString(), goal: 'Capped fallback requiring fsync durability' });
+
+    const events = [];
+    const fdKind = new Map();
+    const origOpen = fs.openSync;
+    const origFsync = fs.fsyncSync;
+    const origRename = fs.renameSync;
+    let afterSend = false;
+    fs.openSync = (file, flags, mode) => {
+      const fd = origOpen(file, flags, mode);
+      if (afterSend && typeof file === 'string') {
+        if (file.startsWith(ledgerPath + '.tmp.')) { fdKind.set(fd, 'ledger'); events.push('ledger:open'); }
+        else if (file.startsWith(memPath + '.tmp.')) { fdKind.set(fd, 'mem'); events.push('mem:open'); }
+      }
+      return fd;
+    };
+    fs.fsyncSync = (fd) => {
+      const kind = fdKind.get(fd);
+      if (kind) events.push(kind + ':fsync');
+      return origFsync(fd);
+    };
+    fs.renameSync = (from, to) => {
+      if (afterSend && to === ledgerPath) events.push('ledger:rename');
+      else if (afterSend && to === memPath) events.push('mem:rename');
+      return origRename(from, to);
+    };
+    syncBuiltinESMExports();
+    try {
+      await wake.pass(dir, {}, { send: async () => { afterSend = true; return { queued: true }; } });
+    } finally {
+      fs.openSync = origOpen;
+      fs.fsyncSync = origFsync;
+      fs.renameSync = origRename;
+      syncBuiltinESMExports();
+    }
+
+    const ledgerFsyncIdx = events.indexOf('ledger:fsync');
+    const ledgerRenameIdx = events.indexOf('ledger:rename');
+    const lastMemRenameIdx = events.lastIndexOf('mem:rename');
+    assert.ok(ledgerFsyncIdx >= 0, `${c.label}: review ledger acceptance write must call fsyncSync before rename (events=${JSON.stringify(events)})`);
+    assert.ok(ledgerRenameIdx > ledgerFsyncIdx, `${c.label}: review ledger tmp must fsync before rename`);
+    assert.ok(lastMemRenameIdx > ledgerRenameIdx, `${c.label}: durable review-ledger rename must complete before final wake-memory commit clears pendingLimitAccepted`);
   }
 });

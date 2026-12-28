@@ -5,9 +5,9 @@ import { closeSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, r
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { atomicWriteJson as save, readReviewsStrict, recordReview, validateReviewEvent } from './coop.mjs';
+import { readReviewsStrict, recordReview, validateReviewEvent } from './coop.mjs';
 import { spawnWithStdinTimeout } from './summon.mjs';
-import { isValidReceiptSession, readJson, readWakeMemory, receiptAckId, receiptIdentityTarget, receiptMatchesSession, receiptSessionId } from './wake-state.mjs';
+import { durableAtomicWriteJson as save, isValidReceiptSession, readJson, readWakeMemory, receiptAckId, receiptIdentityTarget, receiptMatchesSession, receiptSessionId } from './wake-state.mjs';
 import { codexPath } from './wake-adapters.mjs';
 
 const run = promisify(execFile);
@@ -385,7 +385,7 @@ function pickGroupHandoff(groupHandoffs, previousItems, ackFor) {
   return groupHandoffs[0];
 }
 
-export function splitReviews(board, target, now, options, { consumed, confirmedDispatch, onlyVerdicts = false, openPrHeads, persistedSuperseded, repo = board.reviewRepo, trackedItems = null, ackFor = null } = {}) {
+export function splitReviews(board, target, now, options, { consumed, confirmedDispatch, onlyVerdicts = false, openPrHeads, persistedSuperseded, repo = board.reviewRepo, trackedItems = null, ackFor = null, fallbackCoverage = null } = {}) {
   const pool = target.reviewPool;
   const cutoff = Math.max(parseSince(options.since), parseSince(target.since), now - options.maxAgeHours * 3600000);
   const groups = new Map(), resolved = new Set(), confirmedThrough = new Map();
@@ -393,7 +393,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
   const timestamp = h => Date.parse(h.createdAt) || 0;
   const handoffs = [...board.handoffs].sort((a, b) => timestamp(a) - timestamp(b)).filter(h => {
     if (!target.agents.includes(h.toAgent) || !reviewable(h)) return true;
-    const reviewer = pool ? reviewerFor(target) : target.agents[0];
+    const reviewer = pool ? reviewerFor(target) : (fallbackCoverage?.poolReviewer ?? target.agents[0]);
     const { author, mismatch, decided } = reviewIdentity(h, target, board.reviewed);
     const sha = h.commitSha.toLowerCase();
     const closed = board.closedPrs?.size ? board.closedPrs.get(reviewPr(h, repo)) : null;
@@ -502,6 +502,18 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
       job.isCurrentHead = true;
     }
     if (!pool) {
+      if (fallbackCoverage) {
+        if (fallbackCoverage.ledgerInvalid) continue;
+        const jid = createHash('sha256').update(job.id).digest('hex');
+        if (fallbackCoverage.unresolvedFallbacks?.has(jid)) continue;
+        const coveredAt = fallbackCoverage.sessionAccepted?.get(jid);
+        if (Number.isFinite(coveredAt)) {
+          const uncovered = job.handoffs.filter(h => Date.parse(h.createdAt) > coveredAt);
+          if (!uncovered.length) continue;
+          handoffs.push(pickGroupHandoff(uncovered, trackedItems, ackFor));
+          continue;
+        }
+      }
       handoffs.push(pickGroupHandoff(job.handoffs, trackedItems, ackFor));
       continue;
     }
@@ -723,6 +735,47 @@ function limitAcceptedInfo(entry, sessionId) {
     if (Number.isFinite(entry.at)) return { at: entry.at, sessionScoped: false };
   }
   return null;
+}
+
+/** Read session-scoped fallback coverage so damaged reviews.jsonl never resends already-covered siblings. */
+export function readSessionFallbackCoverage(dir, target, receiptTarget, confirmedLimitMeta = null, items = {}, now = Date.now()) {
+  const sessionId = receiptSessionId(receiptTarget);
+  if (!sessionId || !target?.reviewPool) return null;
+  let state;
+  try {
+    state = loadJobs(join(dir, 'wake', 'reviews', target.name + '.json'));
+  } catch {
+    return { ledgerInvalid: true, poolReviewer: reviewerFor(target) };
+  }
+  const sessionAccepted = new Map();
+  const recordMax = (id, at) => {
+    if (!Number.isFinite(at)) return;
+    if (!sessionAccepted.has(id) || at > sessionAccepted.get(id)) sessionAccepted.set(id, at);
+  };
+  for (const [id, val] of Object.entries(state.limitFallbackAccepted ?? {})) {
+    const info = limitAcceptedInfo(val, sessionId);
+    if (info?.sessionScoped) recordMax(id, info.at);
+  }
+  for (const [id, val] of Object.entries(confirmedLimitMeta ?? {})) {
+    const info = limitAcceptedInfo(val, sessionId);
+    if (info?.sessionScoped) recordMax(id, info.at);
+  }
+  const unresolvedFallbacks = new Set();
+  for (const [ack, item] of Object.entries(items ?? {})) {
+    if (isUndeliveredReceipt(item)) continue;
+    if (typeof item.limitFallbackId === 'string' && item.limitFallbackId
+        && (item.session === sessionId || (!item.session && receiptMatchesSession(ack, item, receiptTarget)))) {
+      if (item.state === 'confirmed') {
+        const at = Number.isFinite(item.at) && item.at > 0
+          ? item.at
+          : (Number.isFinite(item.confirmedAt) && item.confirmedAt > 0 ? item.confirmedAt : now);
+        recordMax(item.limitFallbackId, at);
+      } else if (item.state !== 'reviewed') {
+        unresolvedFallbacks.add(item.limitFallbackId);
+      }
+    }
+  }
+  return { sessionAccepted, unresolvedFallbacks, poolReviewer: reviewerFor(target) };
 }
 
 function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, tasks, session = reviewSession, waitingFor, reviewOnly = false, primaryReachable = true, confirmedLimitIds = null, confirmedLimitAt = null, confirmedLimitMeta = null }) {
