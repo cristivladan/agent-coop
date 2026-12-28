@@ -250,35 +250,97 @@ function reviewable(h) {
 
 const handoffKey = h => deliveryKey({ id: h.id, from: h.fromAgent, to: h.toAgent, created: Date.parse(h.createdAt) });
 
+const codeBrowserUrlRe = /(?:https?:\/\/[^/\s#?]+|\bgithub\.com)\/[^/\s#?]+\/[^/\s#?]+\/(?:blob|tree|raw|edit|blame)\/(?:[^\s"'`\u2018\u2019\u201A\u201C\u201D\u201E\u00AB\u00BB\u2039\u203A<>()[\]{}|,;—–]|[,;—–](?![*_~]{0,3}(?:(?:\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?\/pull\/|(?:\.{1,2}\/)+(?:[A-Za-z0-9_.-]+\/){0,2}pull\/|https?:\/\/|github\.com\/)))+/gi;
+const fullPrUrlPrefixRe = /(?:https?:\/\/(?:patch-diff\.githubusercontent\.com\/raw|[^/\s#?]+)|\bgithub\.com)\/([^/\s#?]+\/[^/\s#?]+)(?=\/pull\/\d+(?![A-Za-z0-9]))/gi;
+const pathSegStartRe = /^(?:[\p{L}\p{N}_@~+$%=(\[{\/-]|\.[\p{L}\p{N}_]|\.{1,2}(?=$|[\s/])|[:!][\p{L}\p{N}_])/u;
+const fullUrlTrailEmphRe = /^(?:\*{1,3}|~~|__?)(?![\p{L}\p{N}_*/~]|\.[\p{L}\p{N}_])/u;
+const isNonPathRest = rest => /^_{1,2}(?![\p{L}\p{N}_\/-]|\.[\p{L}\p{N}_])/u.test(rest)
+  || !/^(?:[\p{L}\p{N}_\/-]|\.[\p{L}\p{N}_])/u.test(rest);
+const isGlobAfterSlash = (rest, isFullUrl) => rest.startsWith('*')
+  || (rest.startsWith('?') && !/^\?[A-Za-z0-9_-]+=/.test(rest) && (!isFullUrl || /^\?(?:[.?/]|[\p{L}\p{N}_])/u.test(rest)));
+const prSegRe = /^(?:prs?[-\s#]?|#)?\d+$/i;
+const priorPrListRe = /(?<![\w/.-])(?:(?:prs?|pull[ \t]+requests?)[- \t#]*|#)\d+(?:[ \t,\/&+;–—-]+(?:(?:and|or)\b[ \t,]*)*(?:(?:prs?|pull[ \t]+requests?)[- \t#]*|#)?\d+)*[ \t]+$/i;
+const priorPrTrailRe = /(?<![\w/.-])(?:(?:prs?|pull[ \t]+requests?)[- \t#]*|#)\d+(?:[ \t,\/&+;–—-]+(?:(?:and|or)\b[ \t,]*)*(?:(?:prs?|pull[ \t]+requests?)[- \t#]*|#)?\d+)*\/$/i;
+const nextPrItemRe = /^[ \t]+(?:(?:prs?|pull[ \t]+requests?)[- \t#]*|#)?\d+\b/i;
+
+function isValidPullSuffix(after, isFullUrl) {
+  if (after.startsWith('_')) return /^_{1,2}(?![\p{L}\p{N}_\/-]|\.[\p{L}\p{N}_])/u.test(after);
+  const diffMatch = after.match(/^\.(?:diff|patch)(?![A-Za-z0-9])/i);
+  if (diffMatch) return isNonPathRest(after.slice(diffMatch[0].length));
+  if (/^(?:\.[\p{L}\p{N}_]|-[\p{L}\p{N}_])/u.test(after)) return false;
+  if (!after.startsWith('/')) return true;
+  const gitRef = after.match(/^\/(?:head|merge)\b/i);
+  if (gitRef) {
+    const rest = after.slice(gitRef[0].length);
+    return !/^(?:\/|\.[\p{L}\p{N}_]|-[\p{L}\p{N}_])/u.test(rest);
+  }
+  const tabMatch = after.match(/^\/(?:files|commits|checks|changes|conflicts)(?:\/[a-f0-9]{7,40}(?:\.\.[a-f0-9]{7,40})?)?(?:\/)?/i);
+  if (tabMatch) {
+    const rest = after.slice(tabMatch[0].length);
+    if (tabMatch[0].endsWith('/')) {
+      if (isFullUrl && fullUrlTrailEmphRe.test(rest)) return true;
+      return !isGlobAfterSlash(rest, isFullUrl) && !pathSegStartRe.test(rest);
+    }
+    return isNonPathRest(rest);
+  }
+  const rest = after.slice(1);
+  if (isFullUrl && fullUrlTrailEmphRe.test(rest)) return true;
+  return !isGlobAfterSlash(rest, isFullUrl) && !pathSegStartRe.test(rest);
+}
+
+function isValidPullPrefix(before, after, hasLeadingSlash) {
+  if (!hasLeadingSlash) return true;
+  if (before.endsWith('\u0001')) return true;
+  if (/^\/(?:head|merge)\b/i.test(after)) return true;
+  if (!before || !/[A-Za-z0-9_./-]$/.test(before)) return true;
+  if (/(?<![A-Za-z0-9_./-])(?:\.|\.\.(?:\/\.\.)*)$/.test(before)) return true;
+  if (/(?<=\]\(\s*<?)\.\.(?:\/\.\.)*(?:\/(?!\.\.?$)[A-Za-z0-9_.-]+){1,2}$/.test(before)) return true;
+  if (/(?<![A-Za-z0-9_./-])\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(before)) return true;
+  return false;
+}
+
 /** Collect PR numbers mentioned in text (`PR #1151`, `PR#1151`, `PR-1151`, `PR #1151 and #1152`, `/pull/1151`). */
 function textPrNumbers(text, { includeBareHash = false } = {}) {
   const found = new Set();
-  // Strip GitHub repo prefix first so `/pull/<N>` never reads an owner/repo named `pull/<N>`,
-  // then extract `/pull/<N>` references before stripping general URLs, CLI repo args, and paths.
-  const withoutGhRepo = text.replace(/\bgithub\.com\/[^/\s#?]+\/[^/\s#?]+/gi, ' ');
-  for (const [, num] of withoutGhRepo.matchAll(/\/pull\/(\d+)\b/gi)) {
-    const n = Number(num);
+  // Strip code-browser URLs (`/blob|tree|raw|edit|blame/...`) and replace full PR URL repo prefixes
+  // with a sentinel so `/pull/<N>` scanning catches arbitrary surrounding punctuation/HTML/Unicode
+  // while rejecting file paths, globs, and `github.com/pull/<N>/pull/<M>` owner/repo names.
+  const pullScan = text
+    .replace(codeBrowserUrlRe, '\0')
+    .replace(fullPrUrlPrefixRe, '\u0001');
+  for (const m of pullScan.matchAll(/(?:\/|(?<=\]\(\s*<?))pull\/(\d+)(?![A-Za-z0-9])/gi)) {
+    const before = pullScan.slice(0, m.index);
+    const after = pullScan.slice(m.index + m[0].length);
+    const hasLeadingSlash = m[0].startsWith('/');
+    const isFullUrl = hasLeadingSlash && before.endsWith('\u0001');
+    if (!isValidPullSuffix(after, isFullUrl) || !isValidPullPrefix(before, after, hasLeadingSlash)) continue;
+    const n = Number(m[1]);
     if (Number.isInteger(n) && n > 0) found.add(n);
   }
-  const prSeg = /^(?:prs?[-\s#]?|#)?\d+$/i;
   const freeText = text
-    .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>()[\]{}]+/gi, ' ')
-    .replace(/\bgithub\.com\/[^\s"'`<>()[\]{}]+/gi, ' ')
-    .replace(/(?<![\w/.-])[a-z0-9_.-]+\/[a-z0-9_.-]+#\d+\b/gi, ' ')
-    .replace(/(?:^|[\s"'`(])(?:--[Rr][Ee][Pp][Oo](?:=|\s+)|-R(?:=|\s*))['"]?[^/\s'");]+(?:\/[^/\s'");]+)+['"]?/g, ' ')
-    .replace(/[A-Za-z0-9_#.-]*\/[A-Za-z0-9_#./-]*/g, (m, offset, str) => {
+    .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>()[\]{}|]+/gi, '\0')
+    .replace(/\bgithub\.com\/[^\s"'`<>()[\]{}|]+/gi, '\0')
+    .replace(/(?<![\w/.-])[a-z0-9_.-]+\/[a-z0-9_.-]+#\d+\b/gi, '\0')
+    .replace(/(?<=^|[\s"'`(])(?:--[Rr][Ee][Pp][Oo](?:=|[ \t]+)|-R(?:=|[ \t]*))['"]?[^/\s'");]+(?:\/[^/\s'");]+)+['"]?/g, '\0')
+    .replace(/[A-Za-z0-9_#.-]*\/[A-Za-z0-9_#./@-]*/g, (m, offset, str) => {
       if (m === '/') return m;
       const trail = m.match(/\.+$/)?.[0] ?? '';
       const core = trail ? m.slice(0, -trail.length) : m;
       const parts = core.split('/');
-      if (parts.some(p => !p)) return ' ' + trail;
+      const before = str.slice(0, offset);
       const after = str.slice(offset + m.length);
-      const isPrList = parts.every((seg, i) => prSeg.test(seg)
-        || (i === parts.length - 1 && !trail && (
-          (/^prs?$/i.test(seg) && /^[-\s#]*\d+\b/.test(after))
-          || (/^pull$/i.test(seg) && /^\s+requests?[-\s#]*\d+\b/i.test(after))
+      const hasLeadEmpty = parts[0] === '';
+      const hasTrailEmpty = parts[parts.length - 1] === '';
+      const nonEmpty = parts.slice(hasLeadEmpty ? 1 : 0, hasTrailEmpty ? parts.length - 1 : parts.length);
+      if (!nonEmpty.length || nonEmpty.some(p => !p)) return '\0' + trail;
+      if (hasLeadEmpty && !priorPrListRe.test(before)) return '\0' + trail;
+      if (hasTrailEmpty && (trail || !priorPrTrailRe.test(before + core) || !nextPrItemRe.test(after))) return '\0' + trail;
+      const isPrList = nonEmpty.every((seg, i) => prSegRe.test(seg)
+        || (i === nonEmpty.length - 1 && !hasTrailEmpty && !trail && (
+          (/^prs?$/i.test(seg) && /^[- \t#]*\d+\b/.test(after))
+          || (/^pull$/i.test(seg) && /^[ \t]+requests?[- \t#]*\d+\b/i.test(after))
         )));
-      return isPrList ? m : (' ' + trail);
+      return isPrList ? m : ('\0' + trail);
     });
   for (const [span] of freeText.matchAll(/\b(?:PRs?|pull\s+requests?)[-\s#]*\d+(?:\s*(?:[,\/&+;–—-]|\band\b|\bor\b)(?:\s*(?:,|and\b|or\b))*\s*#?\d+)*/gi)) {
     for (const [, num] of span.matchAll(/#?(\d+)\b/g)) {
@@ -302,25 +364,63 @@ export function extractPrNumber(h) {
 }
 
 function handoffMentionedRepos(h) {
-  const text = requestText(h);
   const repos = new Set();
-  for (const [, urlRepo] of text.matchAll(/github\.com\/([^/\s]+\/[^/\s]+)\/pull\/\d+\b/gi)) {
-    repos.add(urlRepo.toLowerCase());
-  }
-  for (const [, shortRepo] of text.matchAll(/(?<![\w/.-])([a-z0-9_.-]+\/[a-z0-9_.-]+)#(\d+)\b/gi)) {
-    repos.add(shortRepo.toLowerCase());
+  for (const field of [h.goal, h.notes, h.verifyCmd, h.verify]) {
+    if (typeof field !== 'string' || !field) continue;
+    const scanText = field.replace(codeBrowserUrlRe, '\0');
+    for (const m of scanText.matchAll(/(?:https?:\/\/(?:patch-diff\.githubusercontent\.com\/raw|[^/\s#?]+)|\bgithub\.com)\/([^/\s#?]+\/[^/\s#?]+)\/pull\/(\d+)(?![A-Za-z0-9])/gi)) {
+      if (isValidPullSuffix(scanText.slice(m.index + m[0].length), true)) {
+        repos.add(m[1].toLowerCase());
+      }
+    }
+    const pullScan = scanText.replace(fullPrUrlPrefixRe, '\u0001');
+    for (const m of pullScan.matchAll(/(?<![A-Za-z0-9_./-])\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)(?![A-Za-z0-9])/gi)) {
+      if (isValidPullSuffix(pullScan.slice(m.index + m[0].length), false)) {
+        repos.add(m[1].toLowerCase());
+      }
+    }
+    for (const m of pullScan.matchAll(/(?<=\]\(\s*<?)(?:\.\.\/)+(?!\.\.?\/)([A-Za-z0-9_.-]+)\/(?!\.\.?\/)([A-Za-z0-9_.-]+)\/pull\/(\d+)(?![A-Za-z0-9])/gi)) {
+      if (isValidPullSuffix(pullScan.slice(m.index + m[0].length), false)) {
+        repos.add(`${m[1]}/${m[2]}`.toLowerCase());
+      }
+    }
+    for (const [, shortRepo] of field.matchAll(/(?<![\w/.-])([a-z0-9_.-]+\/[a-z0-9_.-]+)#(\d+)\b/gi)) {
+      repos.add(shortRepo.toLowerCase());
+    }
   }
   return repos;
+}
+
+function handoffRelativeRepoNames(h) {
+  const names = new Set();
+  for (const field of [h.goal, h.notes, h.verifyCmd, h.verify]) {
+    if (typeof field !== 'string' || !field) continue;
+    const pullScan = field.replace(codeBrowserUrlRe, '\0').replace(fullPrUrlPrefixRe, '\u0001');
+    for (const m of pullScan.matchAll(/(?<=\]\(\s*<?)(?:\.\.\/)+(?!\.\.?\/)([A-Za-z0-9_.-]+)\/pull\/(\d+)(?![A-Za-z0-9])/gi)) {
+      if (isValidPullSuffix(pullScan.slice(m.index + m[0].length), false)) {
+        names.add(m[1].toLowerCase());
+      }
+    }
+  }
+  return names;
 }
 
 /** Classify a handoff's PR scope using one rule: unambiguous PR number, no PR ref, or conflicting/multi-PR ref. */
 function handoffPrInfo(h, groupHasExplicitPr = false, repo = null) {
   const text = requestText(h);
   const sameRepoPrs = [];
+  const mentionedRepos = handoffMentionedRepos(h);
+  const relRepoNames = handoffRelativeRepoNames(h);
   if (repo) {
     const expectedRepo = repo.toLowerCase();
-    for (const [, urlRepo] of text.matchAll(/github\.com\/([^/\s]+\/[^/\s]+)\/pull\/\d+\b/gi)) {
-      if (urlRepo.toLowerCase() !== expectedRepo) return { kind: 'conflict' };
+    for (const r of mentionedRepos) {
+      if (r !== expectedRepo) return { kind: 'conflict' };
+    }
+    const expectedRepoName = expectedRepo.split('/')[1];
+    if (expectedRepoName) {
+      for (const name of relRepoNames) {
+        if (name !== expectedRepoName) return { kind: 'conflict' };
+      }
     }
     // Catch repository-qualified shorthand such as `other/repo#12`, and record matching same-repo `#N`
     // numbers so multi-PR requests like `Review PR #12 and example/repo#13` are always treated as conflicts.
@@ -330,7 +430,11 @@ function handoffPrInfo(h, groupHasExplicitPr = false, repo = null) {
       if (Number.isInteger(n) && n > 0) sameRepoPrs.push(n);
     }
   } else {
-    if (handoffMentionedRepos(h).size > 1) return { kind: 'conflict' };
+    if (mentionedRepos.size > 1 || relRepoNames.size > 1) return { kind: 'conflict' };
+    if (mentionedRepos.size === 1 && relRepoNames.size === 1) {
+      const expectedName = [...mentionedRepos][0].split('/')[1];
+      if (expectedName && [...relRepoNames][0] !== expectedName) return { kind: 'conflict' };
+    }
     for (const [, , num] of text.matchAll(/(?<![\w/.-])([a-z0-9_.-]+\/[a-z0-9_.-]+)#(\d+)\b/gi)) {
       const n = Number(num);
       if (Number.isInteger(n) && n > 0) sameRepoPrs.push(n);
@@ -341,8 +445,12 @@ function handoffPrInfo(h, groupHasExplicitPr = false, repo = null) {
   const idFromName = idMatch ? Number(idMatch[1]) : null;
   if (explicitPr !== null && idFromName !== null && explicitPr !== idFromName) return { kind: 'conflict' };
   const idPr = explicitPr ?? idFromName;
-  const textNums = textPrNumbers(text, { includeBareHash: idPr !== null || groupHasExplicitPr });
-  for (const n of sameRepoPrs) textNums.add(n);
+  const includeBareHash = idPr !== null || groupHasExplicitPr;
+  const textNums = new Set(sameRepoPrs);
+  for (const field of [h.goal, h.notes, h.verifyCmd, h.verify]) {
+    if (typeof field !== 'string' || !field) continue;
+    for (const n of textPrNumbers(field, { includeBareHash })) textNums.add(n);
+  }
   if (idPr !== null) {
     for (const n of textNums) if (n !== idPr) return { kind: 'conflict' };
     return { kind: 'pr', pr: idPr };
@@ -556,6 +664,12 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     const lower = targetRepo.toLowerCase();
     for (const r of handoffMentionedRepos(h)) {
       if (r !== lower) return true;
+    }
+    const expectedName = lower.split('/')[1];
+    if (expectedName) {
+      for (const name of handoffRelativeRepoNames(h)) {
+        if (name !== expectedName) return true;
+      }
     }
     return false;
   };
