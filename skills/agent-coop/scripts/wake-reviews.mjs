@@ -306,7 +306,6 @@ const cmdDotSegRe = /^\.(?!\.)/;
 const mdRefLinePrefixRe = /^ {0,3}(?:>(?: {0,4}|\t {0,3})|(?:[-+*]|\d{1,9}[.)])(?: {1,4}|\t {0,3}))*$/;
 const mdRefPrefixCharRe = /[ \t>0-9.*+)-]/;
 const mdBlockInterruptRe = /^(?:#{1,6}(?:[ \t]|$)|`{3,}|~{3,}|(?:-[ \t]*){3,}$|(?:\*[ \t]*){3,}$|(?:_[ \t]*){3,}$)/;
-const posixCmdBeforeRe = /(?:^|[\s(`'";|&])(?:ls|ll|cp|mv|rm|cd|du|df|chmod|chown|mkdir|rmdir|rsync|tar|stat|pushd|realpath|readlink|xargs|git[ \t]+-C)(?:[ \t]+-[A-Za-z0-9-]+)*[ \t]+['"`]?$/i;
 const handoffFields = h => [
   [h.goal, false],
   [h.notes, false],
@@ -316,6 +315,11 @@ const handoffFields = h => [
 function buildMdNonCodeLineStarts(str) {
   const valid = new Set();
   const stack = [];
+  const bqIndices = [];
+  const trimStack = (len) => {
+    stack.length = len;
+    while (bqIndices.length && bqIndices[bqIndices.length - 1] >= len) bqIndices.pop();
+  };
   let inParagraph = false;
   let i = 0;
   const n = str.length;
@@ -339,10 +343,15 @@ function buildMdNonCodeLineStarts(str) {
     eatWS();
 
     let matched = 0;
+    let bqPtr = 0;
     while (matched < stack.length) {
+      if (pos >= lineEnd) {
+        matched = bqPtr < bqIndices.length ? bqIndices[bqPtr] : stack.length;
+        break;
+      }
       const c = stack[matched];
       if (c.kind === 'bq') {
-        if (spaces <= 3 && pos < lineEnd && str[pos] === '>') {
+        if (spaces <= 3 && str[pos] === '>') {
           pos++;
           col++;
           spaces = 0;
@@ -355,9 +364,8 @@ function buildMdNonCodeLineStarts(str) {
           }
           eatWS();
           matched++;
+          bqPtr++;
         } else break;
-      } else if (pos >= lineEnd) {
-        matched++;
       } else if (spaces >= c.need) {
         spaces -= c.need;
         matched++;
@@ -365,7 +373,7 @@ function buildMdNonCodeLineStarts(str) {
     }
 
     if (pos >= lineEnd) {
-      stack.length = matched;
+      trimStack(matched);
       inParagraph = false;
       i = nextI;
       continue;
@@ -378,17 +386,18 @@ function buildMdNonCodeLineStarts(str) {
         || /^(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$)/.test(head)
         || mdBlockInterruptRe.test(str[pos] === '-' || str[pos] === '*' || str[pos] === '_' ? str.slice(pos, lineEnd) : head)
       );
-      if (inParagraph && !startsBlock && spaces <= 3) {
-        valid.add(pos);
+      if (inParagraph && !startsBlock) {
+        if (spaces <= 3) valid.add(pos);
         inParagraph = true;
         i = nextI;
         continue;
       }
-      stack.length = matched;
+      trimStack(matched);
     }
 
     while (spaces <= 3 && pos < lineEnd) {
       if (str[pos] === '>') {
+        bqIndices.push(stack.length);
         stack.push({ kind: 'bq' });
         pos++;
         col++;
@@ -476,17 +485,29 @@ function isMdDestBeforeAt(str, pos, mdCtx = null) {
   const validStarts = mdCtx ? (mdCtx.validStarts ??= buildMdNonCodeLineStarts(str)) : buildMdNonCodeLineStarts(str);
   return validStarts.has(open);
 }
-function isPosixDotInProseAt(str, matchStart, dotIdx) {
+function isNonSentenceDotAt(str, dotIdx) {
   if (str[dotIdx] !== '.' || str[dotIdx + 1] === '.') return false;
-  if (posixCmdBeforeRe.test(str.slice(Math.max(0, matchStart - 80), matchStart))) return true;
   let i = dotIdx + 1;
   while (i < str.length && /[)"'`\]}>*_~\u2019\u201D\u00BB\u203A]/.test(str[i])) i++;
   if (i >= str.length) return false;
   let sawSpace = false;
   while (i < str.length && (str[i] === ' ' || str[i] === '\t')) { sawSpace = true; i++; }
   if (i >= str.length || str[i] === '\n' || str[i] === '\r') return false;
-  if (!sawSpace) return /[;|&<>]/.test(str[i]);
-  return /^(?:\/|\.{1,2}\/|~\/|-[A-Za-z0-9]|&&|\|\||[|;<>]|2>&1|\*\.)/.test(str.slice(i, i + 16));
+  if (!sawSpace) return true;
+  let sawOpener = false;
+  while (i < str.length && /["'`(\[*_~@#\u2018\u201C\u00AB\u2039]/.test(str[i])) { sawOpener = true; i++; }
+  if (i >= str.length) return true;
+  const first = String.fromCodePoint(str.codePointAt(i));
+  if (sawOpener) return !/[\p{L}\p{N}]/u.test(first);
+  if (/[\p{Lu}\p{Lt}\p{Lo}\p{N}]/u.test(first)) return false;
+  let wEnd = i;
+  while (wEnd < str.length) {
+    const ch = String.fromCodePoint(str.codePointAt(wEnd));
+    if (!/[\p{L}\p{N}.]/u.test(ch)) break;
+    wEnd += ch.length;
+  }
+  const word = str.slice(i, wEnd);
+  return !(/\p{Lu}/u.test(word) || /[a-z]\.[a-z]/i.test(word));
 }
 const skipHSpaces = (str, p) => { while (p < str.length && (str[p] === ' ' || str[p] === '\t')) p++; return p; };
 const skipPrSep = (str, p) => { while (p < str.length && (str[p] === ' ' || str[p] === '\t' || str[p] === '-' || str[p] === '#')) p++; return p; };
@@ -576,7 +597,7 @@ const isNonPathRest = rest => /^_{1,2}(?![\p{L}\p{N}_\/-]|\.[\p{L}\p{N}_])/u.tes
 const prSegRe = /^(?:prs?[-\s#]?|#)?\d+$/i;
 const priorPrListSpanRe = /(?<![\w/.-])(?:(?:prs?|pull requests?)[- #]*|#)\d+(?:[ ,\/&+;–—-]+(?:(?:and|or)\b[ ,]*)*(?:(?:prs?|pull requests?)[- #]*|#)?\d+)*/gi;
 
-function isValidPullSuffixAt(str, matchStart, endIdx, isFullUrl, isCommand = false) {
+function isValidPullSuffixAt(str, endIdx, isFullUrl, isCommand = false) {
   const after = str.slice(endIdx, endIdx + 128);
   if (after.startsWith('_')) return /^_{1,2}(?![\p{L}\p{N}_\/-]|\.[\p{L}\p{N}_])/u.test(after);
   const diffMatch = after.match(/^\.(?:diff|patch)(?![A-Za-z0-9])/i);
@@ -595,7 +616,7 @@ function isValidPullSuffixAt(str, matchStart, endIdx, isFullUrl, isCommand = fal
     if (tabMatch[0].endsWith('/')) {
       if (isFullUrl && fullUrlTrailEmphRe.test(rest)) return true;
       return !isGlobAfterSlashAt(str, restOffset, isFullUrl) && !pathSegStartRe.test(rest)
-        && (isFullUrl || (isCommand ? !cmdDotSegRe.test(rest) : !isPosixDotInProseAt(str, matchStart, restOffset)));
+        && (isFullUrl || (isCommand ? !cmdDotSegRe.test(rest) : !isNonSentenceDotAt(str, restOffset)));
     }
     return isNonPathRest(rest);
   }
@@ -603,7 +624,7 @@ function isValidPullSuffixAt(str, matchStart, endIdx, isFullUrl, isCommand = fal
   const rest = after.slice(1);
   if (isFullUrl && fullUrlTrailEmphRe.test(rest)) return true;
   return !isGlobAfterSlashAt(str, restOffset, isFullUrl) && !pathSegStartRe.test(rest)
-    && (isFullUrl || (isCommand ? !cmdDotSegRe.test(rest) : !isPosixDotInProseAt(str, matchStart, restOffset)));
+    && (isFullUrl || (isCommand ? !cmdDotSegRe.test(rest) : !isNonSentenceDotAt(str, restOffset)));
 }
 
 function isValidPullPrefixAt(str, idx, endIdx, hasLeadingSlash, getPathToken, mdCtx) {
@@ -635,7 +656,7 @@ function textPrNumbers(text, { includeBareHash = false, isCommand = false } = {}
     const endIdx = idx + m[0].length;
     const hasLeadingSlash = m[0].startsWith('/');
     const isFullUrl = hasLeadingSlash && idx > 0 && pullScan[idx - 1] === '\u0001';
-    if (!isValidPullSuffixAt(pullScan, idx, endIdx, isFullUrl, isCommand) || !isValidPullPrefixAt(pullScan, idx, endIdx, hasLeadingSlash, getPathToken, mdCtx)) continue;
+    if (!isValidPullSuffixAt(pullScan, endIdx, isFullUrl, isCommand) || !isValidPullPrefixAt(pullScan, idx, endIdx, hasLeadingSlash, getPathToken, mdCtx)) continue;
     const n = Number(m[1]);
     if (Number.isInteger(n) && n > 0) found.add(n);
   }
@@ -699,19 +720,19 @@ function handoffMentionedRepos(h) {
     if (typeof field !== 'string' || !field) continue;
     const scanText = maskCodeBrowserUrls(field);
     for (const m of scanText.matchAll(/(?:https?:\/\/(?:patch-diff\.githubusercontent\.com\/raw|[^/\s#?]+)|\bgithub\.com)\/([^/\s#?]+\/[^/\s#?]+)\/pull\/(\d+)(?![A-Za-z0-9])/gi)) {
-      if (isValidPullSuffixAt(scanText, m.index, m.index + m[0].length, true, isCommand)) {
+      if (isValidPullSuffixAt(scanText, m.index + m[0].length, true, isCommand)) {
         repos.add(m[1].toLowerCase());
       }
     }
     const pullScan = scanText.replace(fullPrUrlPrefixRe, '\u0001');
     const mdCtx = { validStarts: null };
     for (const m of pullScan.matchAll(/(?<![A-Za-z0-9_./-])\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)(?![A-Za-z0-9])/gi)) {
-      if (isValidPullSuffixAt(pullScan, m.index, m.index + m[0].length, false, isCommand)) {
+      if (isValidPullSuffixAt(pullScan, m.index + m[0].length, false, isCommand)) {
         repos.add(m[1].toLowerCase());
       }
     }
     for (const m of pullScan.matchAll(/(?<![A-Za-z0-9_./-])(?:\.\.\/)+(?!\.\.?\/)([A-Za-z0-9_.-]+)\/(?!\.\.?\/)([A-Za-z0-9_.-]+)\/pull\/(\d+)(?![A-Za-z0-9])/gi)) {
-      if (isMdDestBeforeAt(pullScan, m.index, mdCtx) && isValidPullSuffixAt(pullScan, m.index, m.index + m[0].length, false, isCommand)) {
+      if (isMdDestBeforeAt(pullScan, m.index, mdCtx) && isValidPullSuffixAt(pullScan, m.index + m[0].length, false, isCommand)) {
         repos.add(`${m[1]}/${m[2]}`.toLowerCase());
       }
     }
@@ -729,7 +750,7 @@ function handoffRelativeRepoNames(h) {
     const pullScan = maskCodeBrowserUrls(field).replace(fullPrUrlPrefixRe, '\u0001');
     const mdCtx = { validStarts: null };
     for (const m of pullScan.matchAll(/(?<![A-Za-z0-9_./-])(?:\.\.\/)+(?!\.\.?\/)([A-Za-z0-9_.-]+)\/pull\/(\d+)(?![A-Za-z0-9])/gi)) {
-      if (isMdDestBeforeAt(pullScan, m.index, mdCtx) && isValidPullSuffixAt(pullScan, m.index, m.index + m[0].length, false, isCommand)) {
+      if (isMdDestBeforeAt(pullScan, m.index, mdCtx) && isValidPullSuffixAt(pullScan, m.index + m[0].length, false, isCommand)) {
         names.add(m[1].toLowerCase());
       }
     }

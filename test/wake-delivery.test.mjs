@@ -14573,6 +14573,7 @@ test('regression: trailing-slash URLs before sentence periods (pull/19/.), Markd
     '10. See [other]\n\n    [other]: ../../../other/repo/pull/18',
     '10. See [other]\nfor details.\n\n    [other]: ../../../other/repo/pull/18',
     '10. See [other]\n\n    More details\nfor reviewers.\n\n    [other]: ../../../other/repo/pull/18',
+    '100. See [other]\n    for details.\n\n     [other]: ../../../other/repo/pull/18',
     '10. See [other]\n\n    - [other]: ../../../other/repo/pull/18',
     `10. See [other] ${'x'.repeat(4100)}\n\n    [other]: ../../../other/repo/pull/18`,
     '10. See [other]\n\n\t[other]: ../../../other/repo/pull/18',
@@ -14582,12 +14583,13 @@ test('regression: trailing-slash URLs before sentence periods (pull/19/.), Markd
     'Review https://github.com/owner/repo/blob/main/a.js\u3002/other/repo/pull/18',
     'Review https://github.com/owner/repo/blob/main/a.js\uFF08/other/repo/pull/18\uFF09',
     'Review https://github.com/other/repo/pull/18/files/.',
+    'Review PR18; ls /other/repo/pull/18/.',
     `Review https://github.com/other/repo/pull/18/?${'a'.repeat(200)}=1`,
   ]) {
     assert.equal(reviewHandoffPr({ ...baseReview, goal }, 'owner/repo'), null, `expected foreign-repo conflict for: ${goal}`);
   }
 
-  // 2) Dot-segment traversal paths (/pull/2/files/../other.js, verifyCmd ls /pull/2/files/., notes 'Run ls /pull/2/files/. before testing'), indented code blocks, blob paths with fullwidth parens (notes（draft）/pull/19), @ segments (examples/@/pull/2.patch), and Unicode-comma blob filenames MUST preserve PR18.
+  // 2) Dot-segment traversal paths (/pull/2/files/../other.js, verifyCmd ls /pull/2/files/., notes 'Run ls /pull/2/files/. before testing', diff /pull/19/. local, ls /owner/repo/pull/2/files/. before testing), indented code blocks, blob paths with fullwidth parens (notes（draft）/pull/19), @ segments (examples/@/pull/2.patch), and Unicode-comma blob filenames MUST preserve PR18.
   for (const hSpec of [
     { goal: 'Review PR18 (see https://github.com/owner/repo/blob/main/notes\uFF0Cpr2.md)', verifyCmd: 'node --test /pull/2/files/../other.js /pull/3/files/./other.js /pull/4/files/..' },
     { goal: 'Review PR18 (see https://github.com/owner/repo/blob/main/notes\uFF08draft\uFF09/pull/19)', verifyCmd: '' },
@@ -14595,6 +14597,9 @@ test('regression: trailing-slash URLs before sentence periods (pull/19/.), Markd
     { goal: 'Review PR18', verifyCmd: 'ls /pull/2/files/.' },
     { goal: 'Review PR18', verifyCmd: 'ls "/pull/2/files/." "/pull/3/files/.."' },
     { goal: 'Review PR18', notes: 'Run ls /pull/2/files/. before testing' },
+    { goal: 'Review PR18', notes: 'Run ls /owner/repo/pull/2/files/. before testing' },
+    { goal: 'Review PR18', notes: 'Run cp -r /tmp/src /pull/2/files/. before testing' },
+    { goal: 'Review PR18; diff /pull/19/. local' },
     { goal: 'Review PR18', notes: 'Run cp -r /pull/2/files/. /tmp/dst' },
     { goal: 'Review PR18\n\n    [artifact]: pull/2' },
     { goal: 'Review PR18\n\n\t[artifact]: pull/2' },
@@ -14606,7 +14611,7 @@ test('regression: trailing-slash URLs before sentence periods (pull/19/.), Markd
     assert.equal(reviewHandoffPr({ ...baseReview, ...hSpec }, 'owner/repo'), 18, `expected reviewHandoffPr=18 for: ${hSpec.goal} | ${hSpec.notes ?? ''} | ${hSpec.verifyCmd ?? ''}`);
   }
 
-  // Linear-time scaling & zero-ReDoS checks across whitespace-separated, contiguous path-repeated, unmatched `]: pull/2`, and deep blockquote-prefix inputs.
+  // Linear-time scaling & zero-ReDoS checks across whitespace-separated, contiguous path-repeated, unmatched `]: pull/2`, deep blockquote-prefix, and deeply nested list + blank-line inputs.
   const tPerfStart = Date.now();
   assert.equal(extractPrNumber({ id: 'pr18-perf1', goal: 'Review PR18 ' + 'pull/2 '.repeat(8000) }), 18);
   assert.equal(extractPrNumber({ id: 'pr18-perf2', goal: 'Review PR18 ' + '[a]: pull/2 '.repeat(4000) }), 18);
@@ -14614,6 +14619,7 @@ test('regression: trailing-slash URLs before sentence periods (pull/19/.), Markd
   assert.equal(extractPrNumber({ id: 'pr18-perf4', goal: 'Review PR18 ' + '/pull/2.'.repeat(4000) }), null);
   assert.equal(extractPrNumber({ id: 'pr18-perf5', goal: 'Review PR18 ' + 'x'.repeat(50000) + ']: pull/2 '.repeat(4000) }), 18);
   assert.equal(reviewHandoffPr({ ...baseReview, goal: '> '.repeat(5000) + '1[other]: ../../../other/repo/pull/18' }, 'owner/repo'), 18);
+  assert.equal(extractPrNumber({ id: 'pr18-perf6', goal: '- '.repeat(4000) + 'Review PR18' + '\n'.repeat(4000) + '    [artifact]: pull/2' }), null);
   assert.ok(Date.now() - tPerfStart < 1500, `expected linear-time parsing, took ${Date.now() - tPerfStart}ms`);
 
   const adapters = [
@@ -14679,6 +14685,9 @@ test('regression: trailing-slash URLs before sentence periods (pull/19/.), Markd
       { goal: 'Review PR18 (see https://github.com/owner/repo/blob/main/examples/@/pull/2.patch)', verifyCmd: '' },
       { goal: 'Review PR18', verifyCmd: 'ls /pull/2/files/.' },
       { goal: 'Review PR18', notes: 'Run ls /pull/2/files/. before testing', verifyCmd: '' },
+      { goal: 'Review PR18', notes: 'Run ls /owner/repo/pull/2/files/. before testing', verifyCmd: '' },
+      { goal: 'Review PR18', notes: 'Run cp -r /tmp/src /pull/2/files/. before testing', verifyCmd: '' },
+      { goal: 'Review PR18; diff /pull/19/. local', verifyCmd: '' },
       { goal: 'Review PR18\n\n    [artifact]: pull/2', verifyCmd: '' },
     ].entries()) {
       const { dir, put } = fixture(t);
