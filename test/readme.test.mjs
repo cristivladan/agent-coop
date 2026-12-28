@@ -15,9 +15,13 @@ test("README explains how agent-coop works with an embedded visual diagram and v
   assert.match(readme, /src="assets\/how-it-works\.svg"/);
   assert.ok(existsSync(diagramPath), "assets/how-it-works.svg must exist");
 
-  // Covers friendly explanation, quick start, both editions, and core references
+  // Covers friendly explanation, Architect role, cross-agent peer review, dispute arbitration, and quick start
   assert.match(readme, /## Why agent-coop\?/);
-  assert.match(readme, /## How it works in 5 simple steps/);
+  assert.match(readme, /## How it works/);
+  assert.match(readme, /Architect/i);
+  assert.match(readme, /Agent-to-agent peer review/i);
+  assert.match(readme, /Dispute resolution/i);
+  assert.match(readme, /--human-approved/);
   assert.match(readme, /## Quick Start/);
   assert.match(readme, /coop\.mjs/);
   assert.match(readme, /coop-status\.mjs/);
@@ -52,18 +56,23 @@ test("assets/how-it-works.svg is self-contained, accessible, and documents key w
   assert.doesNotMatch(svg, /<script\b/i);
   assert.doesNotMatch(svg, /\b(?:xlink:)?href="https?:/i);
 
-  // Key workflow concepts are present in the diagram
+  // Key workflow concepts are present in the diagram: Architect, agents, board, peer review, and human dispute arbitration
   for (const label of [
     "How agent-coop Works",
-    "Claude Code",
+    "Architect Agent",
     "OpenAI Codex",
     "Antigravity",
-    "Grok Build",
+    "Claude / Grok",
     ".git/agent-coop/",
     "Heavy Test Slot",
     "Instant Wake",
     "Live Dashboard",
-    "You Stay in Control",
+    "Agent-to-Agent Review",
+    "You Approve &amp; Merge",
+    "Dispute Resolution &amp; Human Intervention",
+    "Two Different Opinions",
+    "NEEDS_HUMAN",
+    "--human-approved",
   ]) {
     assert.ok(svg.includes(label), `Expected diagram label missing: ${label}`);
   }
