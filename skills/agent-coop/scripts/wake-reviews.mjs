@@ -512,7 +512,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
       if (fallbackCoverage) {
         if (fallbackCoverage.ledgerInvalid) continue;
         const jid = createHash('sha256').update(job.id).digest('hex');
-        if (fallbackCoverage.unresolvedFallbacks?.has(jid)) continue;
+        if (fallbackCoverage.heldJobs?.has(jid) || fallbackCoverage.unresolvedFallbacks?.has(jid)) continue;
         const coveredAt = fallbackCoverage.sessionAccepted?.get(jid);
         if (Number.isFinite(coveredAt)) {
           const uncovered = job.handoffs.filter(h => Date.parse(h.createdAt) > coveredAt);
@@ -773,6 +773,10 @@ export function readSessionFallbackCoverage(dir, target, receiptTarget, confirme
     const info = limitAcceptedInfo(val, sessionId);
     if (info?.sessionScoped) recordMax(id, info.at);
   }
+  const heldJobs = new Set();
+  for (const [id, entry] of Object.entries(state.items ?? {})) {
+    if (['running', 'unknown', 'reviewed'].includes(entry?.state)) heldJobs.add(id);
+  }
   const unresolvedFallbacks = new Set();
   for (const [ack, item] of Object.entries(items ?? {})) {
     if (isUndeliveredReceipt(item)) continue;
@@ -788,7 +792,7 @@ export function readSessionFallbackCoverage(dir, target, receiptTarget, confirme
       }
     }
   }
-  return { sessionAccepted, unresolvedFallbacks, poolReviewer: reviewerFor(target), authorAliases: target.reviewPool?.authorAliases };
+  return { sessionAccepted, heldJobs, unresolvedFallbacks, poolReviewer: reviewerFor(target), authorAliases: target.reviewPool?.authorAliases };
 }
 
 function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, tasks, session = reviewSession, waitingFor, reviewOnly = false, primaryReachable = true, confirmedLimitIds = null, confirmedLimitAt = null, confirmedLimitMeta = null }) {
@@ -1012,7 +1016,16 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
       } else {
         // Stable timestamps keep terminal failures from waking the primary on every pass.
         if (!reviewOnly && ['failed', 'needs-review', 'diff-unavailable'].includes(entry.state)) {
-          pushFallback(job, entry.at, row);
+          if (sessionAcceptedAt !== null) {
+            const uncovered = job.handoffs.filter(h => Date.parse(h.createdAt) > sessionAcceptedAt);
+            if (uncovered.length) {
+              pushFallback({ ...job, handoffs: uncovered }, entry.at, row);
+              row.limitFallbackId = id;
+            }
+          } else {
+            pushFallback(job, entry.at, row);
+            if (sessionId) row.limitFallbackId = id;
+          }
         }
         continue;
       }

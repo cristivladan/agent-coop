@@ -48,7 +48,7 @@ const files = (dir) => { try { return readdirSync(dir).filter((f) => /\.(json|lo
 const hash = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 16);
 
 /** Parse newline-terminated JSONL lines plus any complete unterminated final JSON record, returning exact bytes consumed. */
-function parseLogBuffer(buf) {
+function parseLogBuffer(buf, { strict = false } = {}) {
   const records = [];
   const lastNl = buf.lastIndexOf(0x0a);
   let consumed = 0;
@@ -57,7 +57,8 @@ function parseLogBuffer(buf) {
     for (const raw of buf.subarray(0, lastNl).toString('utf8').split('\n')) {
       const trimmed = raw.trim();
       if (!trimmed) continue;
-      try { records.push(JSON.parse(trimmed)); } catch {}
+      try { records.push(JSON.parse(trimmed)); }
+      catch { if (strict) return { records: [], consumed: 0, invalid: true }; }
     }
   }
   const tail = buf.subarray(consumed);
@@ -67,12 +68,14 @@ function parseLogBuffer(buf) {
       try {
         records.push(JSON.parse(trimmed));
         consumed = buf.length;
-      } catch {}
+      } catch {
+        if (strict && lastNl === -1) return { records: [], consumed: 0, invalid: true };
+      }
     } else {
       consumed = buf.length;
     }
   }
-  return { records, consumed };
+  return { records, consumed, invalid: false };
 }
 
 const LOG_ANCHOR_BYTES = 64;
@@ -128,7 +131,7 @@ function readLinesWithOffset(filePath) {
  * - Strict (`verifyFullPrefix: true`, for `reviews.jsonl`): additionally verifies the SHA-256 digest of `[0..offset)`
  *   on change so even same-inode growing in-place rewrites of earlier verdicts are detected.
  */
-function createLogTail(filePath, initialState = null, { verifyFullPrefix = false } = {}) {
+function createLogTail(filePath, initialState = null, { verifyFullPrefix = false, includeReset = false, strict = false } = {}) {
   let offset = 0;
   let lastIno = null;
   let lastMtimeNs = null;
@@ -150,24 +153,27 @@ function createLogTail(filePath, initialState = null, { verifyFullPrefix = false
       lastMtimeNs = st.mtimeNs;
     } catch (e) { if (e.code !== 'ENOENT') throw e; }
   }
+  const result = (records, reset = false) => (includeReset ? { records, reset } : records);
   return () => {
     let st;
     try { st = statSync(filePath, { bigint: true }); }
     catch (e) {
       if (e.code === 'ENOENT') {
+        const hadData = offset > 0 || lastIno !== null || prefixHash !== null;
         offset = 0; lastIno = null; lastMtimeNs = null; lastAnchor = Buffer.alloc(0); prefixHash = null;
-        return [];
+        return result([], hadData);
       }
       throw e;
     }
     const size = Number(st.size);
-    if (size === offset && lastIno !== null && st.ino === lastIno && st.mtimeNs === lastMtimeNs) return [];
+    if (size === offset && lastIno !== null && st.ino === lastIno && st.mtimeNs === lastMtimeNs) return result([], false);
     let fd;
     try { fd = openSync(filePath, 'r'); }
     catch (e) {
       if (e.code === 'ENOENT') {
+        const hadData = offset > 0 || lastIno !== null || prefixHash !== null;
         offset = 0; lastIno = null; lastMtimeNs = null; lastAnchor = Buffer.alloc(0); prefixHash = null;
-        return [];
+        return result([], hadData);
       }
       throw e;
     }
@@ -206,7 +212,7 @@ function createLogTail(filePath, initialState = null, { verifyFullPrefix = false
       if (fdSize <= offset) {
         lastIno = fdSt.ino;
         lastMtimeNs = fdSt.mtimeNs;
-        return [];
+        return result([], rewritten);
       }
       const len = fdSize - offset;
       const buf = Buffer.alloc(len);
@@ -217,7 +223,10 @@ function createLogTail(filePath, initialState = null, { verifyFullPrefix = false
         bytesRead += n;
       }
       const valid = buf.subarray(0, bytesRead);
-      const { records, consumed } = parseLogBuffer(valid);
+      const { records, consumed, invalid } = parseLogBuffer(valid, { strict });
+      if (strict && invalid) {
+        return result([], false);
+      }
       if (consumed > 0) {
         const slice = valid.subarray(0, consumed);
         if (verifyFullPrefix) {
@@ -233,7 +242,7 @@ function createLogTail(filePath, initialState = null, { verifyFullPrefix = false
       }
       lastIno = fdSt.ino;
       lastMtimeNs = fdSt.mtimeNs;
-      return records;
+      return result(records, rewritten);
     } finally {
       closeSync(fd);
     }
@@ -846,12 +855,12 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
   const allUntested = rawPrKey !== null && globalRecord?.key !== rawPrKey ? prs : [];
   const prWork = allUntested.length ? hash([[], rawPrKey]) : null;
   const prState = memory.architectPr ?? null;
-  const prSame = prWork !== null && prState?.work === prWork;
+  const prSame = prWork !== null && prState?.session === sessionId && prState?.work === prWork;
   const prTries = prSame ? (prState.tries ?? 0) : 0;
   const prStuck = prSame && prTries >= options.maxTries;
   const prWaiting = prSame && !prStuck && now - prState.at < options.retryMin * 60_000;
   const prDue = allUntested.length > 0 && !prStuck && !prWaiting;
-  const prThrottle = prDue ? { work: prWork, tries: prTries + 1, at: now } : null;
+  const prThrottle = prDue ? { work: prWork, tries: prTries + 1, at: now, session: sessionId } : null;
   const untestedPrNums = allUntested.map(p => p.number);
 
   const open = Object.entries(items)
@@ -868,7 +877,10 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
   const cli = fileURLToPath(new URL('./coop.mjs', import.meta.url));
   const readNewEvents = createLogTail(join(dir, 'events.jsonl'), board.logOffsets?.events);
   const readNewMail = createLogTail(join(dir, 'mail.jsonl'), board.logOffsets?.mail);
-  const readNewReviews = board.reviewError ? () => [] : createLogTail(join(dir, 'reviews.jsonl'), board.logOffsets?.reviews, { verifyFullPrefix: true });
+  const initialReviewState = board.reviewError
+    ? { offset: 0, ino: null, mtimeNs: null, anchor: Buffer.alloc(0), prefixHash: null }
+    : board.logOffsets?.reviews;
+  const readNewReviews = createLogTail(join(dir, 'reviews.jsonl'), initialReviewState, { verifyFullPrefix: true, includeReset: true, strict: true });
   const liveReviewed = new Set(board.reviewed ?? []);
   let lastActivity = Math.max(lastActive(board, target.agents), target.via === 'codex' ? codexActivity(target.thread) : 0);
   const handoffByAck = new Map();
@@ -887,7 +899,9 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
       lastActivity = Math.max(lastActivity, lastActive({ events: newEvents, mail: newMail }, target.agents));
     }
     if (target.via === 'codex') lastActivity = Math.max(lastActivity, codexActivity(target.thread));
-    for (const r of readNewReviews()) {
+    const rev = readNewReviews();
+    if (rev.reset) liveReviewed.clear();
+    for (const r of rev.records) {
       const k = validReviewKey(r);
       if (k) liveReviewed.add(k);
     }
@@ -1042,7 +1056,7 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
         const limitFallbackByHandoff = new Map(board.fallbackLimitIds ?? []);
         if (reviews.length) {
           for (const r of reviews) {
-            if ((r.state === 'limit' || r.state === 'primary') && r.fallback === 'primary' && r.limitFallbackId && r.ids?.length) {
+            if (r.fallback === 'primary' && r.limitFallbackId && r.ids?.length) {
               for (const hid of r.ids) limitFallbackByHandoff.set(hid, r.limitFallbackId);
             }
           }
@@ -1107,7 +1121,7 @@ async function receiptPass({ dir, path, target, receiptTarget = target, board, p
             deliveredHandoffs.push(...batchHandoffIds);
             const fromReviews = reviews.length
               ? reviews
-                .filter(r => (r.state === 'limit' || r.state === 'primary') && r.fallback === 'primary' && r.limitFallbackId
+                .filter(r => r.fallback === 'primary' && r.limitFallbackId
                   && r.ids?.some(id => batchHandoffIds.includes(id)))
                 .map(r => r.limitFallbackId)
               : [];
@@ -1387,7 +1401,7 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
         };
         if (!dry && delivery.deliveredHandoffs?.length) {
           const fromReviews = reviews
-            .filter(r => (r.state === 'limit' || r.state === 'primary') && r.fallback === 'primary' && r.limitFallbackId
+            .filter(r => r.fallback === 'primary' && r.limitFallbackId
               && r.ids?.some(id => delivery.deliveredHandoffs.includes(id)))
             .map(r => r.limitFallbackId);
           const fromBoard = board.fallbackLimitIds?.size

@@ -93,11 +93,12 @@ function validateReceiptItem(ack, item, errName, { requireAt = false } = {}) {
 function validateArchitectPr(val, errName) {
   if (!isPlainObject(val)) throw new Error(errName);
   for (const k of Object.keys(val)) {
-    if (!['work', 'tries', 'at'].includes(k)) throw new Error(errName);
+    if (!['work', 'tries', 'at', 'session'].includes(k)) throw new Error(errName);
   }
   if (typeof val.work !== 'string' || !val.work
       || !Number.isSafeInteger(val.tries) || val.tries < 1
-      || !Number.isFinite(val.at)) {
+      || !Number.isFinite(val.at)
+      || !isValidReceiptSession(val.session)) {
     throw new Error(errName);
   }
 }

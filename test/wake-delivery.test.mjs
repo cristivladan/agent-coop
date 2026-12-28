@@ -6845,3 +6845,270 @@ test('regression: without review pool a terminal stuck original handoff does not
   assert.equal(sends, 0, 'retryable failed original within backoff must still preserve backoff rather than immediately delivering sibling');
   assert.equal(pBackoff.action, 'failed');
 });
+
+test('regression: damaged reviews.jsonl holds running, unknown, and reviewed pool jobs instead of forwarding them to primary on Antigravity and Codex', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-held', via: 'antigravity', conversation: 'conv-held', agents: ['antigravity'], directOnly: true }, reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-held', via: 'codex', thread: 'thread-held', agents: ['codex'], directOnly: true }, reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    for (const poolState of ['running', 'unknown', 'reviewed']) {
+      const { dir, put } = fixture(t);
+      const now = Date.now();
+      const sha = 'e'.repeat(40);
+      const jobId = createHash('sha256').update(JSON.stringify([a.fromAgent, a.reviewer, sha]).toLowerCase()).digest('hex');
+      const route = { ...a.route, reviewPool: { reviewer: a.reviewer, maxParallel: 2, base: 'origin/main', maxPerDay: 5 } };
+      put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+      mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+      writeFileSync(join(dir, `wake/reviews/${a.route.name}.json`), JSON.stringify({
+        day: new Date(now).toISOString().slice(0, 10),
+        sent: 1,
+        items: { [jobId]: { state: poolState, at: now - 5000 } },
+      }));
+      writeFileSync(join(dir, 'reviews.jsonl'), '{broken\n');
+      put('handoffs/rev-held.json', { id: 'rev-held', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: sha, createdAt: new Date(now - 10_000).toISOString(), goal: `Pool job in ${poolState} state` });
+
+      let sends = 0;
+      const [p] = (await wake.pass(dir, {}, { send: async () => { sends++; return { queued: true }; } })).report;
+      assert.ok(p.reviewError);
+      assert.equal(sends, 0, `${a.label}/${poolState}: damaged reviews.jsonl must NOT forward ${poolState} pool job to primary`);
+      assert.equal(p.action, 'none');
+    }
+  }
+});
+
+test('regression: terminal pool failure fallbacks honor stored session coverage and record session acceptance so removed ACKed original does not resend covered sibling on Antigravity or Codex', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-term-fail', via: 'antigravity', conversation: 'conv-term-1', agents: ['antigravity'], directOnly: true }, ns: ['antigravity', 'conv-term-1'], reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-term-fail', via: 'codex', thread: 'thread-term-1', agents: ['codex'], directOnly: true }, ns: 'thread-term-1', reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    for (const termState of ['failed', 'needs-review', 'diff-unavailable']) {
+      const { dir, put } = fixture(t);
+      const now = Date.now();
+      const sha = 'f'.repeat(40);
+      const jobId = createHash('sha256').update(JSON.stringify([a.fromAgent, a.reviewer, sha]).toLowerCase()).digest('hex');
+      const route = { ...a.route, reviewPool: { reviewer: a.reviewer, maxParallel: 2, base: 'origin/main', maxPerDay: 5 } };
+      put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10 } }));
+      mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+      writeFileSync(join(dir, `wake/reviews/${a.route.name}.json`), JSON.stringify({
+        day: new Date(now).toISOString().slice(0, 10),
+        sent: 1,
+        items: { [jobId]: { state: termState, at: now - 40_000 } },
+      }));
+      const created1 = new Date(now - 30_000).toISOString();
+      const created2 = new Date(now - 20_000).toISOString();
+      put('handoffs/rev-tf-1.json', { id: 'rev-tf-1', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: sha, createdAt: created1, goal: 'Terminal failure original' });
+      put('handoffs/rev-tf-2.json', { id: 'rev-tf-2', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: sha, createdAt: created2, goal: 'Covered sibling' });
+
+      let sends = 0;
+      const [p1] = (await wake.pass(dir, {}, { send: async () => { sends++; return { queued: true }; } })).report;
+      assert.equal(p1.action, 'queued');
+      assert.deepEqual(p1.mail, ['rev-tf-1']);
+      assert.equal(sends, 1);
+
+      // ACK rev-tf-1 and remove rev-tf-1 -> rev-tf-2 was created before dispatch and MUST NOT be resent!
+      const ack1 = 'wake-ack-' + createHash('sha256')
+        .update(JSON.stringify([a.ns, 'handoff', 'rev-tf-1', created1, a.fromAgent, a.reviewer]))
+        .digest('hex').slice(0, 16);
+      put(`handoffs/${ack1}.json`, { id: ack1, fromAgent: a.reviewer, toAgent: a.fromAgent, mode: 'ack', createdAt: new Date(Date.now() + 1000).toISOString(), goal: 'Received rev-tf-1' });
+      rmSync(join(dir, 'handoffs/rev-tf-1.json'));
+
+      const [p2] = (await wake.pass(dir, {}, { send: async () => { sends++; return { queued: true }; } })).report;
+      assert.equal(sends, 1, `${a.label}/${termState}: terminal pool failure fallback must honor stored session coverage and not resend covered sibling rev-tf-2`);
+      assert.equal(p2.action, 'none');
+    }
+  }
+});
+
+test('regression: mid-batch repair of damaged reviews.jsonl refreshes liveReviewed and suppresses already-reviewed handoff in later batch', async (t) => {
+  const { dir, put } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const sha = '1'.repeat(40);
+  const route = {
+    name: 'ag-mid-repair',
+    via: 'antigravity',
+    conversation: 'conv-mid-repair',
+    agents: ['antigravity'],
+    directOnly: true,
+    reviewPool: { reviewer: 'antigravity', maxParallel: 2, base: 'origin/main', maxPerDay: 5 },
+  };
+  put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 20 } }));
+  writeFileSync(join(dir, 'reviews.jsonl'), '{broken\n');
+  // Seed enough ordinary handoffs to fill Batch 1 (>16KB total), placing rev-mid-late into Batch 2.
+  for (let i = 0; i < 140; i++) {
+    put(`handoffs/h-${String(i).padStart(3, '0')}.json`, {
+      id: `h-${String(i).padStart(3, '0')}`,
+      fromAgent: 'codex',
+      toAgent: 'antigravity',
+      mode: 'handoff',
+      createdAt: new Date(now - 90_000 + i * 10).toISOString(),
+      goal: 'Ordinary filler task ' + 'x'.repeat(240),
+    });
+  }
+  put('handoffs/rev-mid-late.json', {
+    id: 'rev-mid-late',
+    fromAgent: 'codex',
+    toAgent: 'antigravity',
+    mode: 'review',
+    commitSha: sha,
+    createdAt: new Date(now - 10_000).toISOString(),
+    goal: 'Review handoff deferred to Batch 2',
+  });
+
+  const notices = [];
+  const [row] = (await wake.pass(dir, {}, {
+    send: async (_, text) => {
+      notices.push(text);
+      if (notices.length === 1) {
+        // Repair reviews.jsonl during Batch 1 with a valid verdict for rev-mid-late!
+        writeFileSync(join(dir, 'reviews.jsonl'), JSON.stringify({
+          schemaVersion: 1,
+          reviewId: 'r-repaired',
+          ts: new Date(now).toISOString(),
+          author: 'codex',
+          reviewer: 'antigravity',
+          commitSha: sha,
+          verdict: 'approve',
+          summary: 'Repaired verdict',
+        }) + '\n');
+      }
+      return { queued: true };
+    },
+  })).report;
+  assert.ok(notices.length >= 2, 'must span multiple batches');
+  assert.equal(row.mail.includes('rev-mid-late'), false, 'verdict restored during Batch 1 must suppress rev-mid-late in Batch 2');
+});
+
+test('regression: removing a verdict from reviews.jsonl between batches rebuilds liveReviewed so pending handoff in later batch is not falsely suppressed', async (t) => {
+  const { dir, put } = fixture(t);
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+  const now = Date.now();
+  const sha = '2'.repeat(40);
+  const route = {
+    name: 'ag-verdict-rm',
+    via: 'antigravity',
+    conversation: 'conv-verdict-rm',
+    agents: ['antigravity'],
+    directOnly: true,
+  };
+  put('wake.json', JSON.stringify({ targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 20 } }));
+  writeFileSync(join(dir, 'reviews.jsonl'), '');
+  // Seed enough ordinary handoffs to span 3 batches, placing rev-retracted in Batch 3.
+  for (let i = 0; i < 280; i++) {
+    put(`handoffs/b-${String(i).padStart(3, '0')}.json`, {
+      id: `b-${String(i).padStart(3, '0')}`,
+      fromAgent: 'codex',
+      toAgent: 'antigravity',
+      mode: 'handoff',
+      createdAt: new Date(now - 90_000 + i * 10).toISOString(),
+      goal: 'Batch filler ' + 'y'.repeat(240),
+    });
+  }
+  put('handoffs/rev-retracted.json', {
+    id: 'rev-retracted',
+    fromAgent: 'codex',
+    toAgent: 'antigravity',
+    mode: 'review',
+    commitSha: sha,
+    createdAt: new Date(now - 5000).toISOString(),
+    goal: 'Review whose verdict is temporarily written then removed',
+  });
+
+  const notices = [];
+  const [row] = (await wake.pass(dir, {}, {
+    send: async (_, text) => {
+      notices.push(text);
+      if (notices.length === 1) {
+        // Append verdict during Batch 1 so refreshLogs adds it to liveReviewed before Batch 2.
+        writeFileSync(join(dir, 'reviews.jsonl'), JSON.stringify({
+          schemaVersion: 1,
+          reviewId: 'r-temp',
+          ts: new Date(now).toISOString(),
+          author: 'codex',
+          reviewer: 'antigravity',
+          commitSha: sha,
+          verdict: 'approve',
+          summary: 'Temporary verdict',
+        }) + '\n');
+      } else if (notices.length === 2) {
+        // Remove verdict during Batch 2 (truncate reviews.jsonl) before Batch 3!
+        writeFileSync(join(dir, 'reviews.jsonl'), '');
+      }
+      return { queued: true };
+    },
+  })).report;
+  assert.ok(notices.length >= 3, 'must span at least 3 batches');
+  assert.equal(row.mail.includes('rev-retracted'), true, 'removing a verdict from reviews.jsonl between batches must rebuild liveReviewed and deliver rev-retracted');
+});
+
+test('regression: architectPr throttling is scoped to underlying receipt session so switching conversations or threads delivers PRs while preserving same-session toggle protection', async (t) => {
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', base: { name: 'ag-pr-sess', via: 'antigravity', conversation: 'conv-pr-1', agents: ['antigravity'], directOnly: true }, switched: { conversation: 'conv-pr-2' } },
+    { label: 'codex', base: { name: 'cx-pr-sess', via: 'codex', thread: 'thread-pr-1', agents: ['codex'], directOnly: true }, switched: { thread: 'thread-pr-2' } },
+  ];
+
+  for (const a of adapters) {
+    const { dir, put } = fixture(t);
+    const prs = [{ number: 701, headRefOid: '7'.repeat(40), title: 'PR 701', isDraft: false }];
+    let sends = 0;
+
+    // Pass 1 on session 1 with maxTries=1: delivers PR #701.
+    put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [{ ...a.base, architect: true }], options: { quietSec: 0, retryMin: 10, maxTries: 1, maxPerDay: 10 } }));
+    const [p1] = (await wake.pass(dir, {}, { send: async () => { sends++; return { queued: true }; }, listPrs: async () => prs })).report;
+    assert.equal(p1.action, 'send');
+    assert.deepEqual(p1.prs, [701]);
+    assert.equal(sends, 1);
+
+    // Same-session architect toggle off and back on: must stay stuck!
+    put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [a.base], options: { quietSec: 0, retryMin: 10, maxTries: 1, maxPerDay: 10 } }));
+    await wake.pass(dir, {}, { send: async () => { sends++; return { queued: true }; }, listPrs: async () => [] });
+    put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [{ ...a.base, architect: true }], options: { quietSec: 0, retryMin: 10, maxTries: 1, maxPerDay: 10 } }));
+    const [pSame] = (await wake.pass(dir, {}, { send: async () => { sends++; return { queued: true }; }, listPrs: async () => prs })).report;
+    assert.equal(pSame.action, 'stuck', `${a.label}: same-session architect toggle must stay stuck`);
+    assert.equal(sends, 1);
+
+    // Switch conversation/thread to session 2 under the same route name -> MUST deliver PR #701!
+    put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [{ ...a.base, ...a.switched, architect: true }], options: { quietSec: 0, retryMin: 10, maxTries: 1, maxPerDay: 10 } }));
+    const [pSwitch] = (await wake.pass(dir, {}, { send: async () => { sends++; return { queued: true }; }, listPrs: async () => prs })).report;
+    assert.equal(pSwitch.action, 'send', `${a.label}: switching architect conversation/thread must deliver PRs not yet sent to new session`);
+    assert.deepEqual(pSwitch.prs, [701]);
+    assert.equal(sends, 2);
+  }
+});
