@@ -561,6 +561,21 @@ function resolveLiveAck(dir, id, acks, handoffPaths) {
   return (current?.mode === 'ack' && current.id === id) ? current : null;
 }
 
+function liveBoardConfirmedDispatch(dir, board, receiptTarget) {
+  if (!receiptTarget) return undefined;
+  const ackFor = (h) => receiptAckId(receiptTarget, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent);
+  const acks = new Map(board.handoffs.filter(h => h.mode === 'ack').map(h => [h.id, h]));
+  return (h) => {
+    const id = ackFor(h);
+    const reply = resolveLiveAck(dir, id, acks, board.handoffPaths);
+    const replyAt = reply ? Date.parse(reply.createdAt) : NaN;
+    if (reply?.fromAgent === h.toAgent && reply.toAgent === h.fromAgent
+        && Number.isFinite(replyAt) && replyAt >= Date.parse(h.createdAt)) {
+      return Date.parse(h.createdAt);
+    }
+  };
+}
+
 function splitForDelivery(dir, board, target, now, options, openPrHeads, repo, fallbackCoverage = null, waitingFor = null) {
   const sessionId = receiptSessionId(target);
   const persistedSuperseded = target.reviewPool ? savedSuperseded(dir, target) : undefined;
@@ -1750,8 +1765,9 @@ async function main(argv) {
                 warnings.push('Delivery state unavailable for ' + target.name);
               }
             }
-            // Receipt memory unreadable: still enforce provider guard, heldJobs, and supersession from readable review ledger.
+            // Receipt memory unreadable: still honor live board ACKs, provider guard, heldJobs, and supersession from readable review ledger.
             board = splitReviews(board, { ...target, reviewPool: undefined }, now, options, {
+              confirmedDispatch: liveBoardConfirmedDispatch(dir, board, waitReceiptTarget),
               openPrHeads,
               repo: config.repo,
               fallbackCoverage,
@@ -1773,15 +1789,17 @@ async function main(argv) {
             board = splitForDelivery(dir, board, target, now, options, openPrHeads, config.repo);
           } catch {
             // Local delivery state may become unreadable after the health check.
-            // Still enforce provider self-review guard, heldJobs, and supersession from readable review ledger.
+            // Still honor live board ACKs, provider self-review guard, heldJobs, and supersession from readable review ledger.
             warnings.push('Delivery state unavailable for ' + target.name);
+            const waitReceiptTarget = receiptIdentityTarget(target);
             const fallbackCoverage = target.reviewPool
-              ? readSessionFallbackCoverage(dir, target, receiptIdentityTarget(target), null, {}, now, null)
+              ? readSessionFallbackCoverage(dir, target, waitReceiptTarget, null, {}, now, null)
               : null;
             if (fallbackCoverage?.ledgerInvalid) {
               warnings.push('Review state unavailable for ' + target.name + ' (inspect wake/reviews)');
             }
             board = splitReviews(board, { ...target, reviewPool: undefined }, now, options, {
+              confirmedDispatch: liveBoardConfirmedDispatch(dir, board, waitReceiptTarget),
               openPrHeads,
               repo: config.repo,
               fallbackCoverage,

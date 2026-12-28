@@ -505,13 +505,16 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
               byAlias.set(orig.toAgent, list);
             }
             for (const [alias, aliasOrigs] of byAlias) {
-              const aliasLatest = explicitByAlias.get(alias) ?? 0;
+              const aliasLatest = explicitByAlias.has(alias)
+                ? explicitByAlias.get(alias)
+                : Math.max(...aliasOrigs.map(orig => Date.parse(orig.createdAt) || 0));
               const newerHeadTimes = board.handoffs
                 .filter(h => {
                   if (!reviewable(h) || h.toAgent !== alias) return false;
                   if (!aliasOrigs.some(orig => orig.fromAgent.toLowerCase() === h.fromAgent.toLowerCase())) return false;
                   if (h.commitSha.toLowerCase() !== currentSha) return false;
-                  if (!(Date.parse(h.createdAt) > aliasLatest)) return false;
+                  const created = Date.parse(h.createdAt);
+                  if (!(created > cutoff) || !(created > aliasLatest)) return false;
                   const hi = handoffPrInfo(h, false, repo);
                   return hi.kind === 'pr' && hi.pr === pr;
                 })
@@ -521,11 +524,13 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
               }
             }
             if (liveSupersededAliases.size > 0) {
+              const aliasesObj = Object.create(null);
+              for (const [k, v] of liveSupersededAliases) aliasesObj[k] = v;
               job.superseded = {
                 pr,
                 currentSha,
                 supersededByAt: Math.max(...liveSupersededAliases.values()),
-                aliases: Object.fromEntries(liveSupersededAliases),
+                aliases: aliasesObj,
               };
             }
             job.latestCreated = latestJobCreated;
@@ -842,6 +847,13 @@ async function runReview({ dir, cwd, job, target, config, session }) {
 // the evidence and hold only this pool. Never reset it or replay the jobs.
 const jobStates = new Set(['running', 'unknown', 'reviewed', 'failed', 'diff-unavailable', 'needs-review']);
 const isPlainObject = v => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+function toNullProto(obj) {
+  const out = Object.create(null);
+  if (isPlainObject(obj)) {
+    for (const [k, v] of Object.entries(obj)) out[k] = v;
+  }
+  return out;
+}
 function validSavedAliases(entry) {
   if (entry?.aliases === undefined) return null;
   if (!isPlainObject(entry.aliases)) return false;
@@ -888,16 +900,17 @@ function mergeSupersededRecord(prev, info, now) {
   }
   let nextAliases;
   if (isPlainObject(info.aliases) && Object.keys(info.aliases).length) {
-    nextAliases = (samePr && isPlainObject(prev.aliases)) ? { ...prev.aliases } : {};
+    nextAliases = samePr ? toNullProto(prev.aliases) : Object.create(null);
     for (const [alias, ts] of Object.entries(info.aliases)) {
       if (alias && Number.isFinite(ts)) {
         const prevCutoff = samePr ? savedAliasCutoff(prev, alias) : null;
         const floor = Number.isFinite(prevCutoff) ? prevCutoff : -Infinity;
-        nextAliases[alias] = Math.max(nextAliases[alias] ?? -Infinity, floor, ts);
+        const cur = Object.hasOwn(nextAliases, alias) ? nextAliases[alias] : -Infinity;
+        nextAliases[alias] = Math.max(cur, floor, ts);
       }
     }
   } else if (samePr && isPlainObject(prev.aliases)) {
-    nextAliases = { ...prev.aliases };
+    nextAliases = toNullProto(prev.aliases);
   }
   let nextCleared;
   if (samePr && Array.isArray(prev.clearedAliases) && prev.clearedAliases.length) {
@@ -909,7 +922,7 @@ function mergeSupersededRecord(prev, info, now) {
     if (!a && !b) return true;
     if (!a || !b) return false;
     const ka = Object.keys(a), kb = Object.keys(b);
-    return ka.length === kb.length && ka.every(k => a[k] === b[k]);
+    return ka.length === kb.length && ka.every(k => Object.hasOwn(b, k) && a[k] === b[k]);
   };
   const arrEqual = (a, b) => {
     if (!a && !b) return true;
