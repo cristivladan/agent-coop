@@ -96,27 +96,31 @@ test("README Quick Start separates author and independent reviewer steps and pin
     );
   }
 
-  // Author block must request review via SHA-pinned handoff
+  // Author block must chain git push fail-closed before requesting review via SHA-pinned handoff
   const authorHandoffBlock = codeBlocks.find(
     (b) => b.includes("handoff write") && b.includes("--mode review") && b.includes("--sha"),
   );
   assert.ok(authorHandoffBlock, "README must show author requesting review with 'handoff write --mode review --sha'");
+  assert.match(authorHandoffBlock, /git push\b[^\n]*&&\s*REVIEW_SHA=\$\(git rev-parse --verify HEAD\)\s*&&/);
 
-  // Independent reviewer block must read handoff, use a quoted verdict variable (not hardcoded approve), and pin --sha
+  // Independent reviewer block must initialize $coop, read handoff, use a quoted verdict variable, and pin --sha
   const reviewerBlock = codeBlocks.find((b) => b.includes("review record"));
   assert.ok(reviewerBlock, "README must include a separate independent reviewer snippet");
+  assert.match(reviewerBlock, /^\s*coop="[^"]*coop\.mjs"/m);
   assert.match(reviewerBlock, /handoff read\b/);
   assert.match(reviewerBlock, /VERDICT="request-changes"/);
   assert.match(reviewerBlock, /review record[\s\S]*--sha\s+"\$REVIEW_SHA"[\s\S]*--verdict\s+"\$VERDICT"/);
   assert.doesNotMatch(reviewerBlock, /--verdict\s+"?approve"?(?:\s|$)/);
   assert.match(readme, /Independent reviewer session[\s\S]*never run by the author/i);
 
-  // Author gate check block must refresh the live pushed PR HEAD SHA right before calling review check
+  // Author gate check block must initialize $coop and chain git fetch -> FETCH_HEAD -> review check with &&
   const checkBlock = codeBlocks.find((b) => b.includes("review check"));
   assert.ok(checkBlock, "README must include an author 'review check' snippet");
-  assert.match(checkBlock, /git fetch origin\b/);
-  assert.match(checkBlock, /PR_HEAD_SHA=\$\(git rev-parse origin\/[^\s)]+\)/);
-  assert.match(checkBlock, /review check\b[^\n]*--sha\s+"\$PR_HEAD_SHA"/);
+  assert.match(checkBlock, /^\s*coop="[^"]*coop\.mjs"/m);
+  assert.match(
+    checkBlock,
+    /git fetch origin\b[^\n]*&&\s*PR_HEAD_SHA=\$\(git rev-parse --verify FETCH_HEAD\)\s*&&[\s\S]*review check\b[^\n]*--sha\s+"\$PR_HEAD_SHA"/,
+  );
 });
 
 test("assets/how-it-works.svg is self-contained, accessible, and documents key workflow pillars", () => {

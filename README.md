@@ -143,16 +143,15 @@ node "$coop" preflight --target origin/main   # checks committed state in memory
 node "$coop" release --agent codex
 
 # After pushing your branch and opening a Draft PR, request independent review pinned to that exact SHA:
-git push -u origin feat/parser
-REVIEW_SHA=$(git rev-parse HEAD)
-node "$coop" handoff write \
-  --id "pr42-review-claude-${REVIEW_SHA:0:8}" \
-  --from codex \
-  --to claude \
-  --mode review \
-  --sha "$REVIEW_SHA" \
-  --goal "Review Draft PR #42 diff and parser tests" \
-  --files "src/parser,test/parser"
+git push -u origin feat/parser && REVIEW_SHA=$(git rev-parse --verify HEAD) && \
+  node "$coop" handoff write \
+    --id "pr42-review-claude-${REVIEW_SHA:0:8}" \
+    --from codex \
+    --to claude \
+    --mode review \
+    --sha "$REVIEW_SHA" \
+    --goal "Review Draft PR #42 diff and parser tests" \
+    --files "src/parser,test/parser"
 ```
 
 **Independent reviewer session (in the reviewer's own `git worktree` — never run by the author):**
@@ -160,7 +159,8 @@ node "$coop" handoff write \
 Only record a verdict *after* reading the handoff and independently inspecting the diff and test results on that exact `REVIEW_SHA`:
 
 ```bash
-# 1. Pin the exact PR HEAD commit SHA from the review handoff, then read & inspect the diff/tests:
+# 1. Set the CLI path and pin the exact PR HEAD commit SHA from the review handoff, then read & inspect:
+coop="$HOME/agent-coop/skills/agent-coop/scripts/coop.mjs"
 REVIEW_SHA="replace-with-40-char-pr-head-sha"
 node "$coop" handoff read --id "pr42-review-claude-${REVIEW_SHA:0:8}"
 
@@ -178,11 +178,11 @@ node "$coop" review record \
 **Author gate check (before marking the Draft PR ready for human merge):**
 
 ```bash
-# Refresh the actual pushed PR HEAD SHA right before checking (never reuse an earlier variable;
-# if a newer commit was pushed, review check exits 5 with STALE_REVIEW and requires a fresh review):
-git fetch origin feat/parser
-PR_HEAD_SHA=$(git rev-parse origin/feat/parser)
-node "$coop" review check --author codex --sha "$PR_HEAD_SHA" --json
+# Refresh the actual pushed PR HEAD SHA fail-closed right before checking (never reuse an earlier variable;
+# if fetch fails, stop instead of checking a stale ref; any newer commit fails with exit 5 / STALE_REVIEW):
+coop="$HOME/agent-coop/skills/agent-coop/scripts/coop.mjs"
+git fetch origin feat/parser && PR_HEAD_SHA=$(git rev-parse --verify FETCH_HEAD) && \
+  node "$coop" review check --author codex --sha "$PR_HEAD_SHA" --json
 ```
 
 ### 4. Open the Live Dashboard & enable instant wake
