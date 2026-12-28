@@ -250,9 +250,10 @@ function reviewable(h) {
 
 const handoffKey = h => deliveryKey({ id: h.id, from: h.fromAgent, to: h.toAgent, created: Date.parse(h.createdAt) });
 
-const codeBrowserUrlRe = /(?:https?:\/\/[^/\s#?]+|\bgithub\.com)\/[^/\s#?]+\/[^/\s#?]+\/(?:blob|tree|raw|edit|blame)\/(?:[^\s"'`\u2018\u2019\u201A\u201C\u201D\u201E\u00AB\u00BB\u2039\u203A<>()[\]{}|,;—–]|[,;—–](?![*_~]{0,3}(?:(?:\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?\/pull\/|(?:\.{1,2}\/)+(?:[A-Za-z0-9_.-]+\/){0,2}pull\/|https?:\/\/|github\.com\/)))+/gi;
+const codeBrowserUrlRe = /(?:https?:\/\/[^/\s#?]+|\bgithub\.com)\/[^/\s#?]+\/[^/\s#?]+\/(?:blob|tree|raw|edit|blame)\/(?:[^\s"'`<>()[\]{}|\p{Pi}\p{Pf}\p{Ps}\p{Pe}\p{P}]|[/._-]|(?!\p{Pi}|\p{Pf}|\p{Ps}|\p{Pe})\p{P}(?![*_~]{0,3}(?:(?:\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?\/pull\/|(?:\.{1,2}\/)+(?:[A-Za-z0-9_.-]+\/){0,2}pull\/|https?:\/\/|github\.com\/)))+/giu;
 const fullPrUrlPrefixRe = /(?:https?:\/\/(?:patch-diff\.githubusercontent\.com\/raw|[^/\s#?]+)|\bgithub\.com)\/([^/\s#?]+\/[^/\s#?]+)(?=\/pull\/\d+(?![A-Za-z0-9]))/gi;
-const pathSegStartRe = /^(?:[\p{L}\p{N}_@~+$%=(\[{\/-]|\.[\p{L}\p{N}_]|\.{1,2}(?=$|[\s/])|[:!][\p{L}\p{N}_])/u;
+const pathSegStartRe = /^(?:[\p{L}\p{N}_@~+$%=(\[{\/-]|\.[\p{L}\p{N}_]|\.{1,2}\/|\.\.(?=$|\s)|[:!][\p{L}\p{N}_])/u;
+const mdDestBeforeRe = /(?:\]\(|(?:^|\n)[ \t]*\[[^\]\n]+\]:)[ \t]*(?:\r?\n[ \t]*)?<?$/;
 const fullUrlTrailEmphRe = /^(?:\*{1,3}|~~|__?)(?![\p{L}\p{N}_*/~]|\.[\p{L}\p{N}_])/u;
 const isNonPathRest = rest => /^_{1,2}(?![\p{L}\p{N}_\/-]|\.[\p{L}\p{N}_])/u.test(rest)
   || !/^(?:[\p{L}\p{N}_\/-]|\.[\p{L}\p{N}_])/u.test(rest);
@@ -289,12 +290,13 @@ function isValidPullSuffix(after, isFullUrl) {
 }
 
 function isValidPullPrefix(before, after, hasLeadingSlash) {
-  if (!hasLeadingSlash) return true;
+  if (!hasLeadingSlash) return mdDestBeforeRe.test(before);
   if (before.endsWith('\u0001')) return true;
   if (/^\/(?:head|merge)\b/i.test(after)) return true;
   if (!before || !/[A-Za-z0-9_./-]$/.test(before)) return true;
   if (/(?<![A-Za-z0-9_./-])(?:\.|\.\.(?:\/\.\.)*)$/.test(before)) return true;
-  if (/(?<=\]\(\s*<?)\.\.(?:\/\.\.)*(?:\/(?!\.\.?$)[A-Za-z0-9_.-]+){1,2}$/.test(before)) return true;
+  const relWalk = before.match(/(?<![A-Za-z0-9_./-])\.\.(?:\/\.\.)*(?:\/(?!\.\.?$)[A-Za-z0-9_.-]+){1,2}$/);
+  if (relWalk && mdDestBeforeRe.test(before.slice(0, before.length - relWalk[0].length))) return true;
   if (/(?<![A-Za-z0-9_./-])\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(before)) return true;
   return false;
 }
@@ -308,7 +310,7 @@ function textPrNumbers(text, { includeBareHash = false } = {}) {
   const pullScan = text
     .replace(codeBrowserUrlRe, '\0')
     .replace(fullPrUrlPrefixRe, '\u0001');
-  for (const m of pullScan.matchAll(/(?:\/|(?<=\]\(\s*<?))pull\/(\d+)(?![A-Za-z0-9])/gi)) {
+  for (const m of pullScan.matchAll(/(?:\/|\b)pull\/(\d+)(?![A-Za-z0-9])/gi)) {
     const before = pullScan.slice(0, m.index);
     const after = pullScan.slice(m.index + m[0].length);
     const hasLeadingSlash = m[0].startsWith('/');
@@ -379,8 +381,8 @@ function handoffMentionedRepos(h) {
         repos.add(m[1].toLowerCase());
       }
     }
-    for (const m of pullScan.matchAll(/(?<=\]\(\s*<?)(?:\.\.\/)+(?!\.\.?\/)([A-Za-z0-9_.-]+)\/(?!\.\.?\/)([A-Za-z0-9_.-]+)\/pull\/(\d+)(?![A-Za-z0-9])/gi)) {
-      if (isValidPullSuffix(pullScan.slice(m.index + m[0].length), false)) {
+    for (const m of pullScan.matchAll(/(?<![A-Za-z0-9_./-])(?:\.\.\/)+(?!\.\.?\/)([A-Za-z0-9_.-]+)\/(?!\.\.?\/)([A-Za-z0-9_.-]+)\/pull\/(\d+)(?![A-Za-z0-9])/gi)) {
+      if (mdDestBeforeRe.test(pullScan.slice(0, m.index)) && isValidPullSuffix(pullScan.slice(m.index + m[0].length), false)) {
         repos.add(`${m[1]}/${m[2]}`.toLowerCase());
       }
     }
@@ -396,8 +398,8 @@ function handoffRelativeRepoNames(h) {
   for (const field of [h.goal, h.notes, h.verifyCmd, h.verify]) {
     if (typeof field !== 'string' || !field) continue;
     const pullScan = field.replace(codeBrowserUrlRe, '\0').replace(fullPrUrlPrefixRe, '\u0001');
-    for (const m of pullScan.matchAll(/(?<=\]\(\s*<?)(?:\.\.\/)+(?!\.\.?\/)([A-Za-z0-9_.-]+)\/pull\/(\d+)(?![A-Za-z0-9])/gi)) {
-      if (isValidPullSuffix(pullScan.slice(m.index + m[0].length), false)) {
+    for (const m of pullScan.matchAll(/(?<![A-Za-z0-9_./-])(?:\.\.\/)+(?!\.\.?\/)([A-Za-z0-9_.-]+)\/pull\/(\d+)(?![A-Za-z0-9])/gi)) {
+      if (mdDestBeforeRe.test(pullScan.slice(0, m.index)) && isValidPullSuffix(pullScan.slice(m.index + m[0].length), false)) {
         names.add(m[1].toLowerCase());
       }
     }
