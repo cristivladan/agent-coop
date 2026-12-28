@@ -78,11 +78,21 @@ test("README Quick Start separates author and independent reviewer steps and pin
   const readme = readFileSync(readmePath, "utf8");
   const codeBlocks = [...readme.matchAll(/```(?:bash|sh)\r?\n([\s\S]*?)```/g)].map((m) => m[1]);
 
-  // Guard against copy-pasteable author blocks that unconditionally record a peer's approval
+  // Guard against copy-pasteable author blocks that unconditionally record a peer's approval,
+  // and reject unquoted <placeholder> tokens that Bash would parse as redirections/pipelines
   for (const block of codeBlocks) {
     assert.ok(
       !(block.includes("claim ") && block.includes("review record")),
       "Author workflow snippet must not include peer 'review record' in the same code block",
+    );
+    const nonCommentLines = block
+      .split(/\r?\n/)
+      .filter((line) => !line.trimStart().startsWith("#"))
+      .join("\n");
+    assert.doesNotMatch(
+      nonCommentLines,
+      /(?:^|[\s=])<[a-z0-9_|.-]+>/i,
+      `Bash snippet must not contain unquoted <placeholder> redirections:\n${nonCommentLines}`,
     );
   }
 
@@ -92,19 +102,21 @@ test("README Quick Start separates author and independent reviewer steps and pin
   );
   assert.ok(authorHandoffBlock, "README must show author requesting review with 'handoff write --mode review --sha'");
 
-  // Independent reviewer block must read handoff, avoid hardcoded unconditional approve, and pin --sha
+  // Independent reviewer block must read handoff, use a quoted verdict variable (not hardcoded approve), and pin --sha
   const reviewerBlock = codeBlocks.find((b) => b.includes("review record"));
   assert.ok(reviewerBlock, "README must include a separate independent reviewer snippet");
   assert.match(reviewerBlock, /handoff read\b/);
-  assert.match(reviewerBlock, /review record[\s\S]*--sha\s+"?\$HEAD_SHA"?/);
-  assert.match(reviewerBlock, /--verdict\s+<approve\|request-changes>/);
-  assert.doesNotMatch(reviewerBlock, /--verdict\s+approve(?:\s|$)/);
+  assert.match(reviewerBlock, /VERDICT="request-changes"/);
+  assert.match(reviewerBlock, /review record[\s\S]*--sha\s+"\$REVIEW_SHA"[\s\S]*--verdict\s+"\$VERDICT"/);
+  assert.doesNotMatch(reviewerBlock, /--verdict\s+"?approve"?(?:\s|$)/);
   assert.match(readme, /Independent reviewer session[\s\S]*never run by the author/i);
 
-  // Author gate check block must explicitly pin --sha
+  // Author gate check block must refresh the live pushed PR HEAD SHA right before calling review check
   const checkBlock = codeBlocks.find((b) => b.includes("review check"));
   assert.ok(checkBlock, "README must include an author 'review check' snippet");
-  assert.match(checkBlock, /review check\b[^\n]*--sha\s+"?\$HEAD_SHA"?/);
+  assert.match(checkBlock, /git fetch origin\b/);
+  assert.match(checkBlock, /PR_HEAD_SHA=\$\(git rev-parse origin\/[^\s)]+\)/);
+  assert.match(checkBlock, /review check\b[^\n]*--sha\s+"\$PR_HEAD_SHA"/);
 });
 
 test("assets/how-it-works.svg is self-contained, accessible, and documents key workflow pillars", () => {

@@ -142,41 +142,47 @@ node "$coop" run --agent codex --slot heavy -- npm test
 node "$coop" preflight --target origin/main   # checks committed state in memory
 node "$coop" release --agent codex
 
-# After pushing and opening a Draft PR, request independent review pinned to the exact PR HEAD SHA:
-HEAD_SHA=$(git rev-parse HEAD)
+# After pushing your branch and opening a Draft PR, request independent review pinned to that exact SHA:
+git push -u origin feat/parser
+REVIEW_SHA=$(git rev-parse HEAD)
 node "$coop" handoff write \
-  --id "pr42-review-claude-${HEAD_SHA:0:8}" \
+  --id "pr42-review-claude-${REVIEW_SHA:0:8}" \
   --from codex \
   --to claude \
   --mode review \
-  --sha "$HEAD_SHA" \
+  --sha "$REVIEW_SHA" \
   --goal "Review Draft PR #42 diff and parser tests" \
   --files "src/parser,test/parser"
 ```
 
 **Independent reviewer session (in the reviewer's own `git worktree` — never run by the author):**
 
-Only record a verdict *after* reading the handoff and independently inspecting the diff and test results on that exact `HEAD_SHA`:
+Only record a verdict *after* reading the handoff and independently inspecting the diff and test results on that exact `REVIEW_SHA`:
 
 ```bash
 # 1. Pin the exact PR HEAD commit SHA from the review handoff, then read & inspect the diff/tests:
-HEAD_SHA="<pr-head-sha>"
-node "$coop" handoff read --id "pr42-review-claude-${HEAD_SHA:0:8}"
+REVIEW_SHA="replace-with-40-char-pr-head-sha"
+node "$coop" handoff read --id "pr42-review-claude-${REVIEW_SHA:0:8}"
 
-# 2. After independent inspection, record the actual verdict (approve or request-changes):
+# 2. After independent inspection, set VERDICT ("approve" or "request-changes") and record it:
+VERDICT="request-changes"   # set to "approve" only after independently verifying diff and tests
+SUMMARY="Describe your independent review findings on $REVIEW_SHA"
 node "$coop" review record \
   --agent claude \
   --author codex \
-  --sha "$HEAD_SHA" \
-  --verdict <approve|request-changes> \
-  --summary "<your independent review findings on $HEAD_SHA>"
+  --sha "$REVIEW_SHA" \
+  --verdict "$VERDICT" \
+  --summary "$SUMMARY"
 ```
 
 **Author gate check (before marking the Draft PR ready for human merge):**
 
 ```bash
-# Fails with exit 5 if any reviewer requested changes or if a newer commit made the SHA stale:
-node "$coop" review check --author codex --sha "$HEAD_SHA" --json
+# Refresh the actual pushed PR HEAD SHA right before checking (never reuse an earlier variable;
+# if a newer commit was pushed, review check exits 5 with STALE_REVIEW and requires a fresh review):
+git fetch origin feat/parser
+PR_HEAD_SHA=$(git rev-parse origin/feat/parser)
+node "$coop" review check --author codex --sha "$PR_HEAD_SHA" --json
 ```
 
 ### 4. Open the Live Dashboard & enable instant wake
