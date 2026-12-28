@@ -110,7 +110,7 @@ Agents never argue in endless loops, and they never silently override each other
 
 ### 2. Install
 
-Requires **Node.js >= 20** and Git with `git merge-tree --write-tree`. Keep this repo separate from your product repo.
+Requires **Node.js >= 20** and Git with `git merge-tree --write-tree` (plus the GitHub CLI `gh` for the Draft PR commands below). Keep this repo separate from your product repo.
 
 ```bash
 npx skills add cristivladan/agent-coop
@@ -128,46 +128,64 @@ Or copy [skills/agent-coop](skills/agent-coop) (keep `scripts/` and `references/
 
 ### 3. Run your first coordinated workflow
 
-**Author session (in the author's own `git worktree` on branch `feat/parser`):**
+**Author session — before editing (in the author's own `git worktree` on branch `feat/parser`):**
 
 ```bash
 coop="$HOME/agent-coop/skills/agent-coop/scripts/coop.mjs"
 # PowerShell: $coop = "$HOME/agent-coop/skills/agent-coop/scripts/coop.mjs"
 
-# Run in your feat/parser worktree after committing your changes (fail-closed at every step):
-# verifies active branch, initializes --team, claims scope, runs heavy tests & preflight,
-# pushes that exact HEAD commit to feat/parser, requests SHA-pinned review, then releases claim:
+# 1. Verify active branch, initialize --team, and claim scope BEFORE editing any files:
 test "$(git branch --show-current)" = "feat/parser" && \
   node "$coop" init --team && \
-  node "$coop" claim --agent codex --branch feat/parser --feature parser --files "src/parser,test/parser" && \
+  node "$coop" claim --agent codex --branch feat/parser --feature parser --files "src/parser,test/parser"
+```
+
+**Author session — after implementing & committing your changes:**
+
+```bash
+coop="$HOME/agent-coop/skills/agent-coop/scripts/coop.mjs"
+
+# 2. Verify clean branch state, test in the heavy slot, preflight, push exact HEAD,
+# create the Draft PR, verify its PR number & HEAD SHA, request review, then release claim:
+test "$(git branch --show-current)" = "feat/parser" && \
+  test -z "$(git status --porcelain)" && \
   node "$coop" run --agent codex --slot heavy -- npm test && \
   node "$coop" preflight --target origin/main && \
   REVIEW_SHA=$(git rev-parse --verify HEAD) && \
   git push origin "$REVIEW_SHA:refs/heads/feat/parser" && \
+  PR_URL=$(gh pr create --draft --base main --head feat/parser --title "feat(parser): add parser" --body "Focused regression tests pass.") && \
+  PR_NUM=$(gh pr view "$PR_URL" --json number --jq .number) && \
+  test "$(gh pr view "$PR_NUM" --json isDraft,headRefOid --jq '"\(.isDraft):\(.headRefOid)"')" = "true:$REVIEW_SHA" && \
   node "$coop" handoff write \
-    --id "pr42-review-claude-${REVIEW_SHA:0:8}" \
+    --id "pr${PR_NUM}-review-claude-${REVIEW_SHA:0:8}" \
     --from codex \
     --to claude \
     --mode review \
     --sha "$REVIEW_SHA" \
-    --goal "Review Draft PR #42 diff and parser tests" \
+    --goal "Review Draft PR #${PR_NUM} ($PR_URL) diff and parser tests" \
     --files "src/parser,test/parser" && \
   node "$coop" release --agent codex
 ```
 
 **Independent reviewer session (in the reviewer's own `git worktree` — never run by the author):**
 
-Only record a verdict *after* reading the handoff and independently inspecting the diff and test results on that exact `REVIEW_SHA`:
+First read the review handoff and inspect the PR diff and test results on that exact `REVIEW_SHA`:
 
 ```bash
-# 1. Set the CLI path and pin the exact PR HEAD commit SHA from the review handoff, then read & inspect:
 coop="$HOME/agent-coop/skills/agent-coop/scripts/coop.mjs"
+PR_NUM="replace-with-pr-number"
 REVIEW_SHA="replace-with-40-char-pr-head-sha"
-node "$coop" handoff read --id "pr42-review-claude-${REVIEW_SHA:0:8}"
+node "$coop" handoff read --id "pr${PR_NUM}-review-claude-${REVIEW_SHA:0:8}"
+```
 
-# 2. After independent inspection, set VERDICT ("approve" or "request-changes") and record it:
+Only *after* completing your independent inspection, set `VERDICT` (`"approve"` or `"request-changes"`) and record it on that exact commit SHA:
+
+```bash
+coop="$HOME/agent-coop/skills/agent-coop/scripts/coop.mjs"
+PR_NUM="replace-with-pr-number"
+REVIEW_SHA="replace-with-40-char-pr-head-sha"
 VERDICT="request-changes"   # set to "approve" only after independently verifying diff and tests
-SUMMARY="Describe your independent review findings on $REVIEW_SHA"
+SUMMARY="Describe your independent review findings on PR #${PR_NUM} ($REVIEW_SHA)"
 node "$coop" review record \
   --agent claude \
   --author codex \
@@ -179,10 +197,13 @@ node "$coop" review record \
 **Author gate check (before marking the Draft PR ready for human merge):**
 
 ```bash
-# Refresh the actual pushed PR HEAD SHA fail-closed right before checking (never reuse an earlier variable;
-# if fetch fails, stop instead of checking a stale ref; any newer commit fails with exit 5 / STALE_REVIEW):
+# Query the live Draft PR's actual HEAD SHA fail-closed right before checking (never reuse an earlier variable;
+# if the PR is not open, gh fails, or a newer commit was pushed, the gate stops or exits 5 / STALE_REVIEW):
 coop="$HOME/agent-coop/skills/agent-coop/scripts/coop.mjs"
-git fetch origin feat/parser && PR_HEAD_SHA=$(git rev-parse --verify FETCH_HEAD) && \
+PR_NUM="replace-with-pr-number"
+test "$(gh pr view "$PR_NUM" --json state --jq .state)" = "OPEN" && \
+  PR_HEAD_SHA=$(gh pr view "$PR_NUM" --json headRefOid --jq .headRefOid) && \
+  test -n "$PR_HEAD_SHA" && \
   node "$coop" review check --author codex --sha "$PR_HEAD_SHA" --json
 ```
 

@@ -96,8 +96,17 @@ test("README Quick Start separates author and independent reviewer steps and pin
     );
   }
 
-  // Author block must verify the active branch, chain prerequisites fail-closed with &&,
-  // and push the exact REVIEW_SHA commit to the destination ref before requesting review
+  // Author pre-edit block must claim scope BEFORE editing/committing
+  const claimBlock = codeBlocks.find((b) => b.includes("claim ") && b.includes("init --team"));
+  assert.ok(claimBlock, "README must have a dedicated pre-edit block for init --team and claim");
+  assert.match(claimBlock, /test "\$\(git branch --show-current\)" = "feat\/parser"\s*&&[\s\S]*init --team\s*&&[\s\S]*claim\b/);
+  assert.ok(
+    !claimBlock.includes("git push") && !claimBlock.includes("handoff write"),
+    "Claim block must stay separate from post-commit push/handoff so scope is claimed before editing",
+  );
+  assert.match(readme, /before editing[\s\S]*claim scope BEFORE editing/i);
+
+  // Author post-commit block must verify clean branch, chain tests/preflight/push/Draft PR creation/PR SHA verification/handoff/release
   const authorHandoffBlock = codeBlocks.find(
     (b) => b.includes("handoff write") && b.includes("--mode review") && b.includes("--sha"),
   );
@@ -109,26 +118,34 @@ test("README Quick Start separates author and independent reviewer steps and pin
   );
   assert.match(
     authorHandoffBlock,
-    /test "\$\(git branch --show-current\)" = "feat\/parser"\s*&&[\s\S]*init --team\s*&&[\s\S]*claim\b[\s\S]*&&[\s\S]*run\b[\s\S]*--slot heavy[\s\S]*&&[\s\S]*preflight\b[\s\S]*&&[\s\S]*REVIEW_SHA=\$\(git rev-parse --verify HEAD\)\s*&&[\s\S]*git push origin "\$REVIEW_SHA:refs\/heads\/feat\/parser"\s*&&[\s\S]*handoff write[\s\S]*--sha "\$REVIEW_SHA"[\s\S]*&&[\s\S]*release\b/,
+    /^\s*coop="[^"]*coop\.mjs"/m,
+  );
+  assert.match(
+    authorHandoffBlock,
+    /test "\$\(git branch --show-current\)" = "feat\/parser"\s*&&[\s\S]*test -z "\$\(git status --porcelain\)"\s*&&[\s\S]*run\b[\s\S]*--slot heavy[\s\S]*&&[\s\S]*preflight\b[\s\S]*&&[\s\S]*REVIEW_SHA=\$\(git rev-parse --verify HEAD\)\s*&&[\s\S]*git push origin "\$REVIEW_SHA:refs\/heads\/feat\/parser"\s*&&[\s\S]*gh pr create --draft[\s\S]*&&[\s\S]*PR_NUM=\$\(gh pr view "\$PR_URL" --json number --jq \.number\)\s*&&[\s\S]*gh pr view "\$PR_NUM" --json isDraft,headRefOid[\s\S]*true:\$REVIEW_SHA[\s\S]*&&[\s\S]*handoff write[\s\S]*--sha "\$REVIEW_SHA"[\s\S]*&&[\s\S]*release\b/,
   );
 
-  // Independent reviewer block must initialize $coop, read handoff, use a quoted verdict variable, and pin --sha
-  const reviewerBlock = codeBlocks.find((b) => b.includes("review record"));
-  assert.ok(reviewerBlock, "README must include a separate independent reviewer snippet");
-  assert.match(reviewerBlock, /^\s*coop="[^"]*coop\.mjs"/m);
-  assert.match(reviewerBlock, /handoff read\b/);
-  assert.match(reviewerBlock, /VERDICT="request-changes"/);
-  assert.match(reviewerBlock, /review record[\s\S]*--sha\s+"\$REVIEW_SHA"[\s\S]*--verdict\s+"\$VERDICT"/);
-  assert.doesNotMatch(reviewerBlock, /--verdict\s+"?approve"?(?:\s|$)/);
+  // Independent reviewer blocks must separate handoff read/inspection from review record, initialize $coop, use quoted VERDICT, and pin --sha
+  const reviewerReadBlock = codeBlocks.find((b) => b.includes("handoff read"));
+  assert.ok(reviewerReadBlock, "README must include a reviewer 'handoff read' snippet");
+  assert.match(reviewerReadBlock, /^\s*coop="[^"]*coop\.mjs"/m);
+  assert.ok(!reviewerReadBlock.includes("review record"), "Reviewer handoff read should be separate from recording the verdict");
+
+  const reviewerRecordBlock = codeBlocks.find((b) => b.includes("review record"));
+  assert.ok(reviewerRecordBlock, "README must include a separate independent reviewer verdict snippet");
+  assert.match(reviewerRecordBlock, /^\s*coop="[^"]*coop\.mjs"/m);
+  assert.match(reviewerRecordBlock, /VERDICT="request-changes"/);
+  assert.match(reviewerRecordBlock, /review record[\s\S]*--sha\s+"\$REVIEW_SHA"[\s\S]*--verdict\s+"\$VERDICT"/);
+  assert.doesNotMatch(reviewerRecordBlock, /--verdict\s+"?approve"?(?:\s|$)/);
   assert.match(readme, /Independent reviewer session[\s\S]*never run by the author/i);
 
-  // Author gate check block must initialize $coop and chain git fetch -> FETCH_HEAD -> review check with &&
+  // Author gate check block must initialize $coop, verify the Draft PR is OPEN, query its actual headRefOid, and chain review check with &&
   const checkBlock = codeBlocks.find((b) => b.includes("review check"));
   assert.ok(checkBlock, "README must include an author 'review check' snippet");
   assert.match(checkBlock, /^\s*coop="[^"]*coop\.mjs"/m);
   assert.match(
     checkBlock,
-    /git fetch origin\b[^\n]*&&\s*PR_HEAD_SHA=\$\(git rev-parse --verify FETCH_HEAD\)\s*&&[\s\S]*review check\b[^\n]*--sha\s+"\$PR_HEAD_SHA"/,
+    /test "\$\(gh pr view "\$PR_NUM" --json state --jq \.state\)" = "OPEN"\s*&&[\s\S]*PR_HEAD_SHA=\$\(gh pr view "\$PR_NUM" --json headRefOid --jq \.headRefOid\)\s*&&[\s\S]*test -n "\$PR_HEAD_SHA"\s*&&[\s\S]*review check\b[^\n]*--sha\s+"\$PR_HEAD_SHA"/,
   );
 });
 
