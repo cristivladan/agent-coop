@@ -13422,3 +13422,68 @@ test('regression: with config.repo omitted, older superseded repo-A PR #18 stays
     }
   }
 });
+
+test('regression: with config.repo omitted and two saved PR #18 repo buckets, newer unqualified pr18-fresh does not clear either bucket or unsuppress stale pr18-a (post-cutover and pre-cutover)', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-unq-byrepo', via: 'antigravity', conversation: 'conv-unq-byrepo', agents: ['antigravity'], directOnly: true }, reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-unq-byrepo', via: 'codex', thread: 'thread-unq-byrepo', agents: ['codex'], directOnly: true }, reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    for (const damaged of [false, true]) {
+      const { dir, put, cli } = fixture(t);
+      const now = Date.now();
+      const shaA = 'b'.repeat(40);
+      const shaB = 'c'.repeat(40);
+      const shaC = 'd'.repeat(40);
+      const jobA = createHash('sha256').update(JSON.stringify([a.fromAgent, a.reviewer, shaA]).toLowerCase()).digest('hex');
+      const poolCfg = { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 };
+      const rec18A = { pr: 18, repo: 'owner/repo-a', currentSha: shaB, at: now - 30_000, supersededByAt: now - 10_000, aliases: { [a.reviewer]: now - 10_000 } };
+      const rec18B = { pr: 18, repo: 'owner/repo-b', currentSha: shaC, at: now - 25_000, supersededByAt: now - 10_000, aliases: { [a.reviewer]: now - 10_000 } };
+      // config.repo is OMITTED and two saved PR #18 buckets exist!
+      put('wake.json', JSON.stringify({ targets: [{ ...a.route, reviewPool: poolCfg }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+      put('reviews.jsonl', damaged ? '{broken\n' : '');
+      put('wake/reviews/' + a.route.name + '.json', {
+        day: new Date(now).toISOString().slice(0, 10),
+        sent: 1,
+        items: {},
+        superseded: {
+          [jobA]: { ...rec18B, byRepo: { 'owner/repo-a': rec18A, 'owner/repo-b': rec18B } },
+        },
+      });
+      // Stale explicit repo-A PR #18 (older than cutoff) + newer UNQUALIFIED pr18-fresh (newer than cutoff)!
+      put('handoffs/pr18-stale-a.json', {
+        id: 'pr18-stale-a', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review',
+        commitSha: shaA, createdAt: new Date(now - 20_000).toISOString(), goal: 'Review https://github.com/owner/repo-a/pull/18',
+      });
+      put('handoffs/pr18-fresh-unq.json', {
+        id: 'pr18-fresh-unq', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review',
+        commitSha: shaA, createdAt: new Date(now - 2_000).toISOString(), goal: 'Review PR #18',
+      });
+
+      // Verify pre-cutover stopped-worker wait path FIRST (target.since between pr18-stale-a and pr18-fresh-unq)!
+      if (!damaged) {
+        put('wake.json', JSON.stringify({ targets: [{ ...a.route, since: new Date(now - 15_000).toISOString(), reviewPool: poolCfg }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+        const waitOut = cli(script, 'wait', '--agent', a.reviewer, '--max-min', '0.001');
+        assert.doesNotMatch(waitOut, /pr18-stale-a/, `${a.label}: pre-cutover stale pr18-stale-a must stay suppressed despite newer unqualified pr18-fresh-unq`);
+        assert.match(waitOut, /pr18-fresh-unq/);
+        put('wake.json', JSON.stringify({ targets: [{ ...a.route, reviewPool: poolCfg }], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      }
+
+      const [liveRow] = (await wake.pass(dir, {}, { send: async () => ({ queued: true }) })).report;
+      assert.deepEqual(liveRow.mail, ['pr18-fresh-unq'], `${a.label}/damaged=${damaged}: unqualified pr18-fresh must deliver instead of stale pr18-stale-a`);
+      const ledgerAfter = JSON.parse(readFileSync(join(dir, 'wake/reviews', a.route.name + '.json'), 'utf8'));
+      assert.ok(ledgerAfter.superseded?.[jobA]?.byRepo?.['owner/repo-a']?.aliases?.[a.reviewer], `${a.label}/damaged=${damaged}: unqualified pr18-fresh must NOT clear owner/repo-a alias`);
+      assert.ok(ledgerAfter.superseded?.[jobA]?.byRepo?.['owner/repo-b']?.aliases?.[a.reviewer], `${a.label}/damaged=${damaged}: unqualified pr18-fresh must NOT clear owner/repo-b alias`);
+    }
+  }
+});

@@ -542,6 +542,16 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     if (!rec || isHandoffMismatchedWithRepo(h, rec.repo)) return null;
     return rec;
   };
+  const resolvesToSavedBucket = (x, entry, savedRec) => {
+    if (!savedRec) return false;
+    if (isHandoffMismatchedWithRepo(x, savedRec.repo)) return false;
+    if (!validRepo && savedRec.repo) {
+      const xRepo = handoffExplicitRepo(x);
+      if (xRepo) return xRepo === savedRec.repo.toLowerCase();
+      return selectRepoBuckets(entry, { repo: null }).some(([rk]) => rk === savedRec.repo.toLowerCase());
+    }
+    return true;
+  };
   const scopedPrInfo = (h, groupHasExplicit = false) =>
     isHandoffRepoMismatch(h) ? { kind: 'conflict' } : handoffPrInfo(h, groupHasExplicit, repo);
   const timestamp = h => Date.parse(h.createdAt) || 0;
@@ -623,9 +633,9 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
       const supCutoff = (savedRec && !plainRepoConflict && openPrHeads?.get(savedRec.pr) !== sha) ? savedAliasCutoff(savedRec, h.toAgent) : null;
       if (Number.isFinite(supCutoff)) {
         const sameAliasExplicit = (anchors.explicitByPr.get(savedRec.pr) ?? [])
-          .filter(a => a.toAgent === h.toAgent && !isHandoffMismatchedWithRepo(a, savedRec.repo));
+          .filter(a => a.toAgent === h.toAgent && resolvesToSavedBucket(a, saved, savedRec));
         const explicitTs = Math.max(
-          hi.kind === 'pr' ? created : 0,
+          (hi.kind === 'pr' && resolvesToSavedBucket(h, saved, savedRec)) ? created : 0,
           ...sameAliasExplicit.map(a => Date.parse(a.createdAt) || 0),
         );
         if (explicitTs < supCutoff) return true;
@@ -927,7 +937,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
         const candSaved = savedEntryForPr(rawSavedEntry, candPr, null, { repo });
         const candSavedExplicit = new Map();
         for (const h of candHandoffs) {
-          if (candSaved?.repo && isHandoffMismatchedWithRepo(h, candSaved.repo)) continue;
+          if (candSaved && !resolvesToSavedBucket(h, rawSavedEntry, candSaved)) continue;
           const hi = scopedPrInfo(h, false);
           if (hi.kind === 'pr' && hi.pr === candPr) {
             const t = Date.parse(h.createdAt) || 0;
@@ -978,12 +988,12 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
         const preOnly = anchors.groupAll.filter(h => !(Date.parse(h.createdAt) > cutoff));
         const groupAll = preOnly.length ? [...preOnly, ...job.allHandoffs] : job.allHandoffs;
         const canPersistAck = !onlyVerdicts && !fallbackCoverage?.ledgerInvalid;
-        const evalExplicitTsFor = (alias, targetPr, targetRepo) => {
+        const evalExplicitTsFor = (alias, savedRec) => {
           let maxTs = 0;
           for (const x of groupAll) {
-            if (x.toAgent !== alias || isHandoffMismatchedWithRepo(x, targetRepo)) continue;
+            if (x.toAgent !== alias || !resolvesToSavedBucket(x, rawSavedEntry, savedRec)) continue;
             const xi = scopedPrInfo(x, false);
-            if (xi.kind === 'pr' && xi.pr === targetPr) {
+            if (xi.kind === 'pr' && xi.pr === savedRec.pr) {
               maxTs = Math.max(maxTs, Date.parse(x.createdAt) || 0);
             }
           }
@@ -1007,7 +1017,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
               const savedRec = savedEntryForHandoff(rawSavedEntry, x, xi.pr, null);
               if (!savedRec) continue;
               const cutoffAt = savedAliasCutoff(savedRec, x.toAgent);
-              if (Number.isFinite(cutoffAt) && evalExplicitTsFor(x.toAgent, savedRec.pr, savedRec.repo) >= cutoffAt) {
+              if (Number.isFinite(cutoffAt) && evalExplicitTsFor(x.toAgent, savedRec) >= cutoffAt) {
                 scheduleClearOnce(savedRec, x.toAgent);
               }
             }
@@ -1049,7 +1059,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
               remaining.push(h);
               continue;
             }
-            const explicitTs = evalExplicitTsFor(h.toAgent, savedRec.pr, savedRec.repo);
+            const explicitTs = evalExplicitTsFor(h.toAgent, savedRec);
             if (explicitTs < cutoffAt) {
               lastSupInfo = savedRec;
             } else {
@@ -1071,7 +1081,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
             const savedRec = savedEntryForHandoff(rawSavedEntry, x, xi.pr, null);
             if (!savedRec) continue;
             const cutoffAt = savedAliasCutoff(savedRec, x.toAgent);
-            if (Number.isFinite(cutoffAt) && evalExplicitTsFor(x.toAgent, savedRec.pr, savedRec.repo) >= cutoffAt) {
+            if (Number.isFinite(cutoffAt) && evalExplicitTsFor(x.toAgent, savedRec) >= cutoffAt) {
               scheduleClearOnce(savedRec, x.toAgent);
             }
           }
