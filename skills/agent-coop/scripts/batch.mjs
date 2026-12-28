@@ -2,7 +2,7 @@
 // updates a user's branch. Fetch PR heads into named refs before planning.
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -53,8 +53,27 @@ export function createBatch(tools, { cwd, stateDir, agent, base, refs }) {
   const id = digest([target.sha, ...inputs.map(p => p.sha)]);
   const manifest = file(stateDir, id);
   const batch = { id, agent, base: target, inputs, head: target.sha };
+  function anchored() {
+    const r = tools.runGit(['show-ref', '--verify', '--quiet', anchor(id)], cwd);
+    if (r.status !== 0 && r.status !== 1) throw new CliError('Cannot check batch anchor.', 2);
+    return r.status === 0;
+  }
+  function matches(old) {
+    return old.agent === agent && JSON.stringify([old.base, old.inputs]) === JSON.stringify([target, inputs]);
+  }
+  function previous() {
+    const old = read(manifest);
+    if (!old) return null;
+    if (old.id !== id || !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(old.head)) {
+      throw new CliError('Invalid batch manifest.', 2);
+    }
+    if (anchored()) return old;
+    // An unanchored intent is not a reservation. Recover the exact object
+    // for the original caller if available, otherwise rebuild after a crash.
+    return matches(old) && tools.runGit(['cat-file', '-t', old.head], cwd).stdout === 'commit' ? old : null;
+  }
   // Build outside the short board lock. Only the transaction winner publishes.
-  const prior = read(manifest);
+  const prior = previous();
   for (const { sha, ref } of prior ? [] : inputs) {
     const result = tools.runGit(['merge-tree', '--write-tree', batch.head, sha], cwd);
     if (result.status !== 0) {
@@ -63,14 +82,15 @@ export function createBatch(tools, { cwd, stateDir, agent, base, refs }) {
           status: 'NEEDS_HUMAN', kind: 'batch_conflict', base: target, inputs, ref });
         announce(paths, agent, 'NEEDS_HUMAN batch ' + id + ' blocked on ' + ref);
       });
-      throw new CliError('NEEDS_HUMAN: cannot combine ' + ref + '. ' + result.stderr, 2);
+      const details = [result.stderr, result.stdout].filter(Boolean).join('\n');
+      throw new CliError('NEEDS_HUMAN: cannot combine ' + ref + '. ' + details, 2);
     }
     const tree = result.stdout.split(/\s/)[0];
     batch.head = git('commit-tree', tree, '-p', batch.head, '-p', sha, '-m', 'Integrate ' + ref + ' at ' + sha);
   }
   return withTxnLock(stateDir, (paths, cfg, fence) => {
-    const old = read(manifest);
-    if (old && (old.agent !== agent || JSON.stringify([old.base, old.inputs]) !== JSON.stringify([target, inputs]))) {
+    const old = previous();
+    if (old && !matches(old)) {
       appendJsonLineAtomic(paths.escalationsLog, { id, agent, ts: new Date().toISOString(),
         status: 'NEEDS_HUMAN', kind: 'batch_owner_or_refs', owner: old.agent, base: target, inputs });
       announce(paths, agent, 'NEEDS_HUMAN owner or refs differ for batch ' + id + ' owned by ' + old.agent);
@@ -78,11 +98,8 @@ export function createBatch(tools, { cwd, stateDir, agent, base, refs }) {
     }
     if (prior && !old) throw new CliError('Batch manifest disappeared during planning.', 2);
     const candidate = old || batch;
-    if (candidate.id !== id || !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(candidate.head)) {
-      throw new CliError('Invalid batch manifest.', 2);
-    }
     current(candidate);
-    const exists = tools.runGit(['show-ref', '--verify', '--quiet', anchor(id)], cwd).status === 0;
+    const exists = anchored();
     if (exists && (!old || pin(anchor(id)).sha !== candidate.head)) throw new CliError('Invalid batch anchor.', 2);
     // Persist the intent first. A retry can finish an interrupted create.
     // All refs passed check-ref-format. Verify the inputs and anchor in one
@@ -94,8 +111,11 @@ export function createBatch(tools, { cwd, stateDir, agent, base, refs }) {
     const transaction = spawnSync('git', ['update-ref', '--stdin'], {
       cwd, input: checks.join('\n') + '\n', encoding: 'utf8', windowsHide: true,
     });
-    if (transaction.status !== 0) throw new CliError('Cannot pin batch. Check refs and retry. ' + transaction.stderr, 2);
     fence();
+    if (transaction.status !== 0) {
+      if (!exists && !anchored()) unlinkSync(manifest);
+      throw new CliError('Cannot pin batch. Check refs and retry. ' + transaction.stderr, 2);
+    }
     if (!exists) announce(paths, agent, 'Combined batch ' + id + ' HEAD ' + candidate.head + ' from ' + inputs.map(p => p.ref).join(', '));
     return candidate;
   });

@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, readFileSync, rmSync, unlinkSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, readdirSync, rmSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFile, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
-import { createBatch } from '../skills/agent-coop/scripts/batch.mjs';
+import { createBatch, runBatch } from '../skills/agent-coop/scripts/batch.mjs';
 import { atomicWriteJson, withTxnLock } from '../skills/agent-coop/scripts/coop.mjs';
 
 const script = fileURLToPath(new URL('../skills/agent-coop/scripts/coop.mjs', import.meta.url));
@@ -19,7 +19,7 @@ function fixture(t) {
   function run(bin, args, code = 0, dir = cwd) {
     const r = spawnSync(bin, args, { cwd: dir, env, encoding: 'utf8', windowsHide: true });
     assert.equal(r.status, code, [args.join(' '), r.stderr, r.stdout].join('\n'));
-    return r.stdout.trim();
+    return (code ? r.stderr : r.stdout).trim();
   }
   run('git', ['init', '-b', 'main', cwd], 0, root);
   const git = (...args) => run('git', args);
@@ -31,8 +31,8 @@ function fixture(t) {
   };
   commit('base', 'initial');
   coop(['init', '--team']);
-  function runGit(args) {
-    const r = spawnSync('git', args, { cwd, env, encoding: 'utf8', windowsHide: true });
+  function runGit(args, dir = cwd) {
+    const r = spawnSync('git', args, { cwd: dir, env, encoding: 'utf8', windowsHide: true });
     return { status: r.status, stdout: r.stdout.trim(), stderr: r.stderr };
   }
   return { root, cwd, coop, git, commit, runGit };
@@ -58,6 +58,7 @@ test('team work is visible across worktrees and cannot be overwritten by a secon
   assert.deepEqual(mail.events.map(e => e.to), ['all', 'all', 'all', 'all']);
   assert.match(mail.events[0].text, /tax.*main.*src/);
   assert.match(mail.events.at(-1).text, /Released/);
+  coop([...claim, '--feature', 'tax', '--role', 'architect', '--human-approved=true'], 2);
 });
 
 function coopMailbox(cwd) {
@@ -99,7 +100,7 @@ test('upgrading a legacy claim keeps previous paths reserved', t => {
 });
 
 test('a council majority with dissent escalates instead of settling the decision', t => {
-  const { coop } = fixture(t);
+  const { coop, root } = fixture(t);
   const council = (action, agent, ...args) => coop(['council', action, '--topic', 'format', '--agent', agent, ...args]);
   council('open', 'a', '--summary', 'file format', '--proposal', 'json', '--peers', 'b,c');
   for (const agent of ['b', 'c']) council('critique', agent, '--stance', 'concern', '--body', 'consider size');
@@ -107,12 +108,35 @@ test('a council majority with dissent escalates instead of settling the decision
   coop(['council', 'resolve', '--topic', 'format', '--agent', 'a', '--force'], 4);
   council('vote', 'c', '--verdict', 'dissent', '--note', 'csv is smaller');
   coop(['council', 'resolve', '--topic', 'format', '--agent', 'a', '--decision', 'json'], 2);
+  const body = join(root, 'proposal.md');
+  writeFileSync(body, 'replacement proposal');
+  coop(['council', 'resolve', '--topic', 'format', '--agent', 'a', '--body-file', body], 2);
   const result = JSON.parse(council('resolve', 'a', '--mode', 'majority-with-dissent', '--json'));
   assert.equal(result.status, 'NEEDS_HUMAN');
 });
 
+test('a human vote cannot be overridden by a forced majority', t => {
+  const { coop } = fixture(t);
+  const council = (action, agent, ...args) => coop(['council', action, '--topic', 'value', '--agent', agent, ...args]);
+  council('open', 'a', '--summary', 'boundary', '--proposal', 'one', '--peers', 'b,c');
+  for (const agent of ['b', 'c']) council('critique', agent, '--stance', 'concern', '--body', 'consider zero');
+  council('vote', 'b', '--verdict', 'needs-human', '--note', 'product decision');
+  const result = JSON.parse(council('resolve', 'a', '--mode', 'majority-with-dissent', '--force', '--json'));
+  assert.equal(result.status, 'NEEDS_HUMAN');
+});
+
+test('batch execution requires a heavy slot, an owner, an environment and direct argv', t => {
+  const { coop } = fixture(t);
+  const args = ['run', '--batch', 'a'.repeat(64), '--agent', 'a', '--context', 'env'];
+  const job = ['--', process.execPath, '--version'];
+  coop([...args, '--slot', 'light', ...job], 64);
+  coop([...args, '--shell', 'node --version'], 64);
+  coop([...args, '--context=', ...job], 64);
+  coop([...args, '--agent=', ...job], 64);
+});
+
 test('one combined candidate, one run, changed refs and dirty worktrees block reuse', async t => {
-  const { root, cwd, coop, git, commit } = fixture(t);
+  const { root, cwd, coop, git, commit, runGit } = fixture(t);
   git('switch', '-c', 'first');
   commit('x', 'one');
   git('switch', '-c', 'second', 'main');
@@ -133,6 +157,13 @@ test('one combined candidate, one run, changed refs and dirty worktrees block re
   const count = join(root, 'count');
   const args = ['run', '--agent', 'runner', '--batch', batch.id, '--context', 'env1'];
   const job = ['--', process.execPath, '-e', "require('node:fs').appendFileSync(process.argv[1], 'x')", count];
+  coop(['init', '--max-heavy-slots', '2']);
+  assert.match(coop([...args, ...job], 2, dir), /single heavy slot/);
+  coop(['init', '--max-heavy-slots', '1']);
+  const stateDir = join(cwd, '.git', 'agent-coop');
+  const tools = { CliError: Error, withTxnLock, atomicWriteJson, announce: () => {}, runGit };
+  await assert.rejects(runBatch(tools, { cwd: dir, stateDir, agent: 'runner', id: batch.id,
+    context: 'lease', command: job, ownsSlot: () => false, execute: () => assert.fail('lost lease') }), /lease lost/);
   coop([...args, ...job], 2, cwd);
   const launch = () => promisify(execFile)(process.execPath, [script, ...args, ...job], {
     cwd: dir, windowsHide: true, env: { ...process.env, AGENT_COOP_DIR: '' }
@@ -170,7 +201,8 @@ test('a conflicting batch escalates without modifying refs or working files', t 
   git('switch', '-c', 'right', 'main');
   commit('base', 'right');
   const refs = git('show-ref');
-  coop(['batch', '--agent', 'runner', '--base', 'refs/heads/main', '--refs', 'refs/heads/left,refs/heads/right'], 2);
+  const diagnostic = coop(['batch', '--agent', 'runner', '--base', 'refs/heads/main', '--refs', 'refs/heads/left,refs/heads/right'], 2);
+  assert.match(diagnostic, /CONFLICT.*base/i);
   assert.equal(git('show-ref'), refs);
   assert.equal(git('status', '--porcelain'), '');
   assert.equal(JSON.parse(coop(['status', '--json'])).escalationCount, 1);
@@ -194,4 +226,22 @@ test('a concurrent ref move at publication leaves no stale anchor', t => {
     refs: ['refs/heads/left', 'refs/heads/right']
   }), /Cannot pin batch/);
   assert.equal(git('for-each-ref', 'refs/coop/batches'), '');
+  assert.deepEqual(readdirSync(join(cwd, '.git', 'agent-coop', 'batches')), []);
+});
+
+test('a pruned unpublished candidate can be rebuilt after interruption', t => {
+  const { cwd, git, coop, commit } = fixture(t);
+  git('switch', '-c', 'left');
+  commit('x', 'one');
+  git('switch', '-c', 'right', 'main');
+  commit('y', 'two');
+  const args = ['batch', '--agent', 'runner', '--base', 'refs/heads/main', '--refs', 'refs/heads/left,refs/heads/right', '--json'];
+  const batch = JSON.parse(coop(args));
+  git('update-ref', '-d', 'refs/coop/batches/' + batch.id);
+  const file = join(cwd, '.git', 'agent-coop', 'batches', batch.id + '.json');
+  atomicWriteJson(file, { ...batch, head: 'a'.repeat(batch.head.length) });
+  const rebuilt = JSON.parse(coop(args));
+  assert.equal(git('rev-parse', 'refs/coop/batches/' + batch.id), rebuilt.head);
+  git('update-ref', '-d', 'refs/coop/batches/' + batch.id);
+  assert.equal(JSON.parse(coop([...args, '--agent', 'other'])).agent, 'other');
 });
