@@ -406,9 +406,9 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     list.push(info);
     fallbackSuperseded.set(id, list);
   };
-  const addFallbackClear = (id, pr, aliases) => {
+  const addFallbackClear = (id, pr, aliases, reverted = false) => {
     const list = fallbackClearedSuperseded.get(id) ?? [];
-    list.push({ pr, aliases });
+    list.push({ pr, aliases, ...(reverted ? { reverted: true } : {}) });
     fallbackClearedSuperseded.set(id, list);
   };
   const awaitingReceipt = board.awaitingReceipt ? new Set(board.awaitingReceipt) : new Set();
@@ -471,7 +471,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     if (!allowedSenders.has(newer.fromAgent.toLowerCase())) return false;
     if (newer.commitSha.toLowerCase() !== currentSha) return false;
     const nCreated = Date.parse(newer.createdAt);
-    if (!(nCreated > cutoff) || !(nCreated > minCreated)) return false;
+    if (!(nCreated > globalCutoff) || !(nCreated > minCreated)) return false;
     const ni = reviewIdentity(newer, target, board.reviewed, fallbackCoverage?.authorAliases);
     if (ni.mismatch || ni.author.toLowerCase() !== expectedAuthor.toLowerCase()) return false;
     const nhi = handoffPrInfo(newer, false, repo);
@@ -483,7 +483,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     const anchors = getGroupAnchors(id);
     const anchorAllPrs = saved ? anchors.allPrsWithBare : anchors.allPrs;
     const anchorHasConflict = saved ? anchors.hasConflictWithBare : anchors.hasConflict;
-    const allKnownPrePrs = new Set([...anchorAllPrs, ...savedPrMap(saved).keys()]);
+    const allKnownPrePrs = new Set([...anchorAllPrs, ...savedPrMap(saved).keys(), ...savedRevertedPrs(saved)]);
     const hi = handoffPrInfo(h, Boolean(saved || anchors.explicitByPr.size > 0), repo);
     if (hi.kind === 'conflict') return false;
     if (hi.kind === 'none' && (anchorHasConflict || allKnownPrePrs.size > 1)) return false;
@@ -543,6 +543,15 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     const closed = board.closedPrs?.size ? board.closedPrs.get(reviewPr(h, repo)) : null;
     const priorRound = closed && Date.parse(h.createdAt) <= Date.parse(closed.mergedAt ?? closed.closedAt);
     if (decided || priorRound || closed?.headRefOid?.toLowerCase() === sha) {
+      if (hasPool && !onlyVerdicts && !fallbackCoverage?.ledgerInvalid && openPrHeads?.size) {
+        const jid = createHash('sha256').update(key(author, reviewer, sha)).digest('hex');
+        const saved = persistedSuperseded?.[jid] ?? fallbackCoverage?.superseded?.[jid] ?? null;
+        if (isValidSavedSuperseded(saved)) {
+          for (const savedPr of savedPrMap(saved).keys()) {
+            if (openPrHeads.get(savedPr) === sha) addFallbackClear(jid, savedPr, null, true);
+          }
+        }
+      }
       resolved.add(handoffKey(h));
       return false;
     }
@@ -670,7 +679,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     if (hasPool) {
       if (!onlyVerdicts && !fallbackCoverage?.ledgerInvalid && openPrHeads?.size && hasValidRawSaved) {
         for (const savedPr of savedPrMap(rawSavedEntry).keys()) {
-          if (openPrHeads.get(savedPr) === job.sha) addFallbackClear(jid, savedPr, null);
+          if (openPrHeads.get(savedPr) === job.sha) addFallbackClear(jid, savedPr, null, true);
         }
       }
       // Superseding requires at least one handoff with an explicit/ID PR number (so incidental mentions like
@@ -735,7 +744,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
         const candSaved = savedEntryForPr(rawSavedEntry, candPr);
         if (candSaved && persist) {
           if (candIsCurrentHead && candLive.size === 0) {
-            addFallbackClear(jid, candPr, null);
+            addFallbackClear(jid, candPr, null, true);
           } else if (!candIsCurrentHead) {
             const cleared = [...candExplicit.entries()]
               .filter(([alias, ts]) => {
@@ -787,7 +796,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
         const groupAllPrs = hasValidRawSaved ? anchors.allPrsWithBare : anchors.allPrs;
         const groupHasConflict = hasValidRawSaved ? anchors.hasConflictWithBare : anchors.hasConflict;
         const hasActivePlain = activeInfos.some(i => i.kind === 'none');
-        const otherGroupPrs = new Set([...groupAllPrs, ...savedPrMap(rawSavedEntry).keys()].filter(p => !activePrs.has(p)));
+        const otherGroupPrs = new Set([...groupAllPrs, ...savedPrMap(rawSavedEntry).keys(), ...savedRevertedPrs(rawSavedEntry)].filter(p => !activePrs.has(p)));
         const plainAmbiguous = hasActivePlain && (otherGroupPrs.size > 0 || groupHasConflict);
         if (!activeConflict && activePrs.size === 1 && !plainAmbiguous) {
           const [activePr] = activePrs;
@@ -864,7 +873,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
             const hi = handoffPrInfo(h, true, repo);
             if (hi.kind === 'pr') ackExplicitPrs.add(hi.pr);
           }
-          const allGroupPrs = new Set([...ackExplicitPrs, ...groupAllPrs, ...activePrs, ...savedPrMap(rawSavedEntry).keys()]);
+          const allGroupPrs = new Set([...ackExplicitPrs, ...groupAllPrs, ...activePrs, ...savedPrMap(rawSavedEntry).keys(), ...savedRevertedPrs(rawSavedEntry)]);
           const multiOrConflict = allGroupPrs.size > 1 || activeConflict || groupHasConflict;
           if (multiOrConflict) {
             if (canPersistAck && ackExplicitPrs.size > 0) {
@@ -1020,7 +1029,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
         }
         if (matchesSaved) {
           if (job.isCurrentHead && !job.superseded) {
-            addFallbackClear(jid, savedEntry.pr, null);
+            addFallbackClear(jid, savedEntry.pr, null, true);
           } else {
             const cleared = clearedNonSupersededAliases();
             if (cleared.length) addFallbackClear(jid, savedEntry.pr, cleared);
@@ -1062,7 +1071,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
         }
         if (matchesSaved) {
           if (job.isCurrentHead) {
-            addFallbackClear(jid, savedEntry.pr, null);
+            addFallbackClear(jid, savedEntry.pr, null, true);
           } else {
             const clearedAliases = activeAliases.filter(alias => {
               if (liveSupersededAliases.has(alias)) return false;
@@ -1312,8 +1321,19 @@ function isValidSingleSuperseded(entry) {
   if (validClearedAliases(entry) === false) return false;
   return true;
 }
+function validRevertedPrs(entry) {
+  if (entry?.revertedPrs === undefined) return null;
+  if (!Array.isArray(entry.revertedPrs) || !entry.revertedPrs.length) return false;
+  if (entry.revertedPrs.some(n => !Number.isInteger(n) || n <= 0)) return false;
+  return new Set(entry.revertedPrs);
+}
+function savedRevertedPrs(entry) {
+  if (!isValidSavedSuperseded(entry)) return new Set();
+  return validRevertedPrs(entry) || new Set();
+}
 function isValidSavedSuperseded(entry) {
   if (!isValidSingleSuperseded(entry)) return false;
+  if (validRevertedPrs(entry) === false) return false;
   if (entry.byPr !== undefined) {
     if (!isPlainObject(entry.byPr)) return false;
     const entries = Object.entries(entry.byPr);
@@ -1325,9 +1345,10 @@ function isValidSavedSuperseded(entry) {
   return true;
 }
 function stripByPr(entry) {
-  if (!entry || entry.byPr === undefined) return entry;
+  if (!entry || (entry.byPr === undefined && entry.revertedPrs === undefined)) return entry;
   const copy = { ...entry };
   delete copy.byPr;
+  delete copy.revertedPrs;
   return copy;
 }
 function savedPrMap(entry) {
@@ -1346,18 +1367,22 @@ function savedEntryForPr(entry, pr, mentionedPrs = null) {
   if (map.size === 0) return null;
   if (pr != null) return map.get(pr) ?? null;
   if (mentionedPrs?.size === 1) return map.get([...mentionedPrs][0]) ?? null;
-  if (!mentionedPrs?.size && map.size === 1) return [...map.values()][0];
+  if (!mentionedPrs?.size && map.size === 1 && savedRevertedPrs(entry).size === 0) return [...map.values()][0];
   return null;
 }
-function packSupersededMap(map, primaryPr = null) {
+function packSupersededMap(map, primaryPr = null, revertedPrs = null) {
   if (map.size === 0) return null;
-  if (map.size === 1) return [...map.values()][0];
+  const rev = revertedPrs
+    ? [...new Set(revertedPrs)].filter(n => Number.isInteger(n) && n > 0 && !map.has(n)).sort((a, b) => a - b)
+    : [];
+  const revPatch = rev.length ? { revertedPrs: rev } : {};
+  if (map.size === 1) return { ...[...map.values()][0], ...revPatch };
   const top = (primaryPr != null && map.has(primaryPr))
     ? map.get(primaryPr)
     : [...map.values()].sort((a, b) => (a.at ?? 0) - (b.at ?? 0)).at(-1);
   const byPr = Object.create(null);
   for (const [k, v] of map) byPr[String(k)] = v;
-  return { ...top, byPr };
+  return { ...top, byPr, ...revPatch };
 }
 function savedAliasCutoff(entry, alias) {
   if (!isValidSingleSuperseded(entry)) return null;
@@ -1429,6 +1454,7 @@ function mergeSingleSuperseded(prev, info, now) {
 function mergeSupersededRecord(prev, info, now) {
   const items = Array.isArray(info) ? info : [info];
   const map = savedPrMap(prev);
+  const prevReverted = savedRevertedPrs(prev);
   let anyChanged = false;
   let lastPr = null;
   for (const item of items) {
@@ -1440,8 +1466,9 @@ function mergeSupersededRecord(prev, info, now) {
       lastPr = item.pr;
     }
   }
-  if (!anyChanged) return null;
-  return packSupersededMap(map, lastPr);
+  const nextReverted = [...prevReverted].filter(n => !map.has(n));
+  if (!anyChanged && nextReverted.length === prevReverted.size) return null;
+  return packSupersededMap(map, lastPr ?? prev?.pr ?? null, nextReverted);
 }
 function clearSingleSupersededRecord(cur, aliasesToClear) {
   if (!cur) return { record: null, changed: false };
@@ -1485,7 +1512,7 @@ function clearSingleSupersededRecord(cur, aliasesToClear) {
   if (nextCleared.size) next.clearedAliases = [...nextCleared];
   return { record: next, changed };
 }
-function clearSavedSuperseded(state, id, clearSpec) {
+function clearSavedSuperseded(state, id, clearSpec, revertedOut = null) {
   const cur = state.superseded?.[id];
   if (!cur) return false;
   if (clearSpec == null) {
@@ -1497,6 +1524,7 @@ function clearSavedSuperseded(state, id, clearSpec) {
     delete state.superseded[id];
     return true;
   }
+  const nextReverted = new Set(savedRevertedPrs(cur));
   const ops = Array.isArray(clearSpec) && clearSpec.length && isPlainObject(clearSpec[0])
     ? clearSpec
     : (isPlainObject(clearSpec) ? [clearSpec] : [{ pr: null, aliases: clearSpec }]);
@@ -1508,14 +1536,32 @@ function clearSavedSuperseded(state, id, clearSpec) {
       if (changed) {
         anyChanged = true;
         if (record) map.set(pr, record);
-        else map.delete(pr);
+        else {
+          map.delete(pr);
+          if (op.reverted && op.aliases == null) {
+            nextReverted.add(pr);
+            revertedOut?.add(pr);
+          }
+        }
       }
     }
   }
   if (!anyChanged) return false;
-  const packed = packSupersededMap(map, map.has(cur.pr) ? cur.pr : null);
+  const packed = packSupersededMap(map, map.has(cur.pr) ? cur.pr : null, nextReverted);
   if (packed) state.superseded[id] = packed;
   else delete state.superseded[id];
+  return true;
+}
+function applyRevertedPrs(state, id, revSet) {
+  if (!revSet?.size || !state.superseded?.[id]) return false;
+  const cur = state.superseded[id];
+  const map = savedPrMap(cur);
+  if (map.size === 0) return false;
+  const prev = savedRevertedPrs(cur);
+  const next = new Set(prev);
+  for (const pr of revSet) if (Number.isInteger(pr) && pr > 0 && !map.has(pr)) next.add(pr);
+  if (next.size === prev.size) return false;
+  state.superseded[id] = packSupersededMap(map, map.has(cur.pr) ? cur.pr : null, next);
   return true;
 }
 function isValidLimitAcceptedEntry(val) {
@@ -1748,7 +1794,7 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
           if (seenAt < cutoff) { map.delete(pr); pruned = true; }
         }
         if (pruned) {
-          const packed = packSupersededMap(map, map.has(info.pr) ? info.pr : null);
+          const packed = packSupersededMap(map, map.has(info.pr) ? info.pr : null, savedRevertedPrs(info));
           if (packed) state.superseded[id] = packed;
           else delete state.superseded[id];
           changed = true;
@@ -1797,6 +1843,7 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     row.fallback = 'primary';
   };
   const limitShas = [];
+  const revertedById = new Map();
   const persistSuperseded = (id, info) => {
     if (dry) return;
     state.superseded ??= {};
@@ -1833,10 +1880,12 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
       // Clear stale supersession when an authoritative PR lookup shows this SHA is HEAD again
       // or a fresh explicit re-review request arrives after the superseding request for that alias.
       if (!dry) {
-        if (clearSavedSuperseded(state, id, { pr: savedSuperseded.pr, aliases: job.isCurrentHead ? null : clearedAliases })) {
+        const rev = revertedById.get(id) ?? new Set();
+        if (clearSavedSuperseded(state, id, { pr: savedSuperseded.pr, aliases: job.isCurrentHead ? null : clearedAliases, ...(job.isCurrentHead ? { reverted: true } : {}) }, rev)) {
           if (state.superseded && Object.keys(state.superseded).length === 0) delete state.superseded;
           changed = true;
         }
+        if (rev.size) revertedById.set(id, rev);
       }
       knownSuperseded = null;
     }
@@ -2066,9 +2115,14 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
   if (!dry) {
     // Apply clears before persisting new live supersessions so a re-superseded alias is never wiped.
     for (const [id, aliases] of board.fallbackClearedSuperseded ?? []) {
-      if (clearSavedSuperseded(state, id, aliases)) changed = true;
+      const rev = revertedById.get(id) ?? new Set();
+      if (clearSavedSuperseded(state, id, aliases, rev)) changed = true;
+      if (rev.size) revertedById.set(id, rev);
     }
     for (const [id, info] of board.fallbackSuperseded ?? []) persistSuperseded(id, info);
+    for (const [id, rev] of revertedById) {
+      if (applyRevertedPrs(state, id, rev)) changed = true;
+    }
     if (state.superseded && Object.keys(state.superseded).length === 0) delete state.superseded;
   }
   if (limitShas.length) board.reviewLimit = { sent: state.sent, maxPerDay, shas: limitShas };
@@ -2141,8 +2195,11 @@ export function syncSupersededStates(dir, targetName, supersededMap, clearedMap,
   const file = join(home, targetName + '.json');
   const state = loadJobs(file);
   let changed = false;
+  const revertedById = new Map();
   for (const [id, aliases] of clearedMap ?? []) {
-    if (clearSavedSuperseded(state, id, aliases)) changed = true;
+    const rev = new Set();
+    if (clearSavedSuperseded(state, id, aliases, rev)) changed = true;
+    if (rev.size) revertedById.set(id, rev);
   }
   for (const [id, info] of supersededMap ?? []) {
     state.superseded ??= {};
@@ -2151,6 +2208,9 @@ export function syncSupersededStates(dir, targetName, supersededMap, clearedMap,
       state.superseded[id] = merged;
       changed = true;
     }
+  }
+  for (const [id, rev] of revertedById) {
+    if (applyRevertedPrs(state, id, rev)) changed = true;
   }
   if (state.superseded && Object.keys(state.superseded).length === 0) delete state.superseded;
   if (changed) {

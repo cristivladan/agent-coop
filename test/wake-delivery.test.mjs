@@ -11726,3 +11726,179 @@ test('regression: acknowledged pre-cutover request without a post-cutover siblin
     }
   }
 });
+
+test('regression: merged PR18 handoff still clears reverted saved-only PR17 supersession so next offline PR17 follow-up is not suppressed', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-mrg18-rev17', via: 'antigravity', conversation: 'conv-mrg18-rev17', agents: ['antigravity'], directOnly: true }, reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-mrg18-rev17', via: 'codex', thread: 'thread-mrg18-rev17', agents: ['codex'], directOnly: true }, reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    for (const damaged of [false, true]) {
+      const { dir, put } = fixture(t);
+      const now = Date.now();
+      const shaA = 'a'.repeat(40);
+      const shaB = 'b'.repeat(40);
+      const jobA = createHash('sha256').update(JSON.stringify([a.fromAgent, a.reviewer, shaA]).toLowerCase()).digest('hex');
+      const route = {
+        ...a.route,
+        reviewPool: { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 },
+      };
+      put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+      const ledgerPath = join(dir, 'wake/reviews/' + a.route.name + '.json');
+      put('reviews.jsonl', damaged ? '{broken\n' : '');
+      const rec17 = { pr: 17, currentSha: shaB, at: now - 15_000, supersededByAt: now - 15_000, aliases: { [a.reviewer]: now - 15_000 } };
+      put('wake/reviews/' + a.route.name + '.json', {
+        day: new Date(now).toISOString().slice(0, 10),
+        sent: 1,
+        items: {},
+        superseded: { [jobA]: rec17 },
+      });
+
+      // Only a PR18 handoff on shaA exists, and PR18 is MERGED while saved-only PR17 REVERTED back to shaA!
+      put('handoffs/pr18-merged-a.json', { id: 'pr18-merged-a', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaA, prNumber: 18, createdAt: new Date(now - 20_000).toISOString(), goal: 'Merged PR18 A' });
+      await wake.pass(dir, {}, {
+        send: async () => ({ queued: true }),
+        listPrs: async () => [
+          { number: 18, state: 'MERGED', headRefOid: shaA, mergedAt: new Date(now - 10_000).toISOString() },
+          { number: 17, state: 'OPEN', headRefOid: shaA },
+        ],
+      });
+      const ledger = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+      assert.equal(ledger.superseded?.[jobA], undefined, `${a.label}/damaged=${damaged}: merged PR18 handoff must still clear reverted saved-only PR17 supersession`);
+
+      // Next offline pass: valid PR17 follow-up must be delivered!
+      put('handoffs/followup-17-after-mrg.json', { id: 'followup-17-after-mrg', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaA, createdAt: new Date(now - 1000).toISOString(), goal: 'Follow up on PR #17' });
+      const [offlineRow] = (await wake.pass(dir, { 'dry-run': true }, { listPrs: async () => { throw new Error('offline'); } })).report;
+      assert.deepEqual(offlineRow.mail, ['followup-17-after-mrg'], `${a.label}/damaged=${damaged}: offline PR17 follow-up must not be suppressed after revert`);
+    }
+  }
+});
+
+test('regression: two acknowledged pre-cutover requests within maxAgeHours corroborate live HEAD supersession so later stale offline follow-up stays suppressed', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-both-pre', via: 'antigravity', conversation: 'conv-both-pre', agents: ['antigravity'], directOnly: true }, ns: ['antigravity', 'conv-both-pre'], reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-both-pre', via: 'codex', thread: 'thread-both-pre', agents: ['codex'], directOnly: true }, ns: 'thread-both-pre', reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    for (const damaged of [false, true]) {
+      const { dir, put } = fixture(t);
+      const now = Date.now();
+      const shaA = 'a'.repeat(40);
+      const shaB = 'b'.repeat(40);
+      const jobA = createHash('sha256').update(JSON.stringify([a.fromAgent, a.reviewer, shaA]).toLowerCase()).digest('hex');
+      const route = {
+        ...a.route,
+        since: new Date(now - 10_000).toISOString(),
+        reviewPool: { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 },
+      };
+      put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+      const ledgerPath = join(dir, 'wake/reviews/' + a.route.name + '.json');
+      put('reviews.jsonl', damaged ? '{broken\n' : '');
+      put('wake/reviews/' + a.route.name + '.json', { day: new Date(now).toISOString().slice(0, 10), sent: 1, items: {} });
+
+      // BOTH pr18-old (-30s) and pr18-head (-20s) predate target.since (-10s), both ACKed, both within 24h!
+      const createdOld = new Date(now - 30_000).toISOString();
+      const createdHead = new Date(now - 20_000).toISOString();
+      const ackOld = 'wake-ack-' + createHash('sha256').update(JSON.stringify([a.ns, 'handoff', 'pr18-old-pre', createdOld, a.fromAgent, a.reviewer])).digest('hex').slice(0, 16);
+      const ackHead = 'wake-ack-' + createHash('sha256').update(JSON.stringify([a.ns, 'handoff', 'pr18-head-pre', createdHead, a.fromAgent, a.reviewer])).digest('hex').slice(0, 16);
+      put('handoffs/pr18-old-pre.json', { id: 'pr18-old-pre', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaA, prNumber: 18, createdAt: createdOld, goal: 'Old pre-cutover PR18 A' });
+      put(`handoffs/${ackOld}.json`, { id: ackOld, fromAgent: a.reviewer, toAgent: a.fromAgent, mode: 'ack', createdAt: new Date(now - 28_000).toISOString(), goal: 'ACK pr18-old-pre' });
+      put('handoffs/pr18-head-pre.json', { id: 'pr18-head-pre', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaB, prNumber: 18, createdAt: createdHead, goal: 'Newer pre-cutover PR18 B' });
+      put(`handoffs/${ackHead}.json`, { id: ackHead, fromAgent: a.reviewer, toAgent: a.fromAgent, mode: 'ack', createdAt: new Date(now - 18_000).toISOString(), goal: 'ACK pr18-head-pre' });
+
+      await wake.pass(dir, {}, {
+        send: async () => ({ queued: true }),
+        listPrs: async () => [{ number: 18, state: 'OPEN', headRefOid: shaB }],
+      });
+      const ledger = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+      assert.equal(ledger.superseded?.[jobA]?.pr, 18, `${a.label}/damaged=${damaged}: newer in-window pre-cutover HEAD request must corroborate live supersession`);
+
+      // Next offline pass: stale follow-up on shaA must stay suppressed!
+      rmSync(join(dir, 'handoffs/pr18-head-pre.json'));
+      put('handoffs/stale-offline-fu.json', { id: 'stale-offline-fu', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaA, createdAt: new Date(now - 1000).toISOString(), goal: 'Follow up on PR #18' });
+      const [offlineRow] = (await wake.pass(dir, { 'dry-run': true }, { listPrs: async () => { throw new Error('offline'); } })).report;
+      assert.equal(offlineRow.mail.includes('stale-offline-fu'), false, `${a.label}/damaged=${damaged}: stale offline follow-up must remain suppressed`);
+    }
+  }
+});
+
+test('regression: clearing reverted PR17 while persisting stale PR18 preserves ambiguous plain scope across busy pass so unsent plain request is not suppressed on next pass', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:49694';
+  t.after(() => {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+  });
+
+  const adapters = [
+    { label: 'antigravity', route: { name: 'ag-busy-rev17', via: 'antigravity', conversation: 'conv-busy-rev17', agents: ['antigravity'], directOnly: true }, reviewer: 'antigravity', fromAgent: 'codex' },
+    { label: 'codex', route: { name: 'cx-busy-rev17', via: 'codex', thread: 'thread-busy-rev17', agents: ['codex'], directOnly: true }, reviewer: 'codex', fromAgent: 'antigravity' },
+  ];
+
+  for (const a of adapters) {
+    for (const damaged of [false, true]) {
+      const { dir, put } = fixture(t);
+      const now = Date.now();
+      const shaA = 'a'.repeat(40);
+      const shaB = 'b'.repeat(40);
+      const shaC = 'c'.repeat(40);
+      const jobA = createHash('sha256').update(JSON.stringify([a.fromAgent, a.reviewer, shaA]).toLowerCase()).digest('hex');
+      const route = {
+        ...a.route,
+        reviewPool: { reviewer: a.reviewer, maxParallel: 1, base: 'origin/main', maxPerDay: 1 },
+      };
+      put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [route], options: { quietSec: 60, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+      put('reviews.jsonl', damaged ? '{broken\n' : '');
+      // Saved-only PR17 + active plain + active stale PR18 + recipient currently BUSY (quietSec)!
+      const rec17 = { pr: 17, currentSha: shaB, at: now - 15_000, supersededByAt: now - 15_000, aliases: { [a.reviewer]: now - 15_000 } };
+      put('wake/reviews/' + a.route.name + '.json', {
+        day: new Date(now).toISOString().slice(0, 10),
+        sent: 1,
+        items: {},
+        superseded: { [jobA]: rec17 },
+      });
+      put('handoffs/plain-busy.json', { id: 'plain-busy', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaA, createdAt: new Date(now - 20_000).toISOString(), goal: 'Please check this commit' });
+      put('handoffs/pr18-stale-busy.json', { id: 'pr18-stale-busy', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaA, prNumber: 18, createdAt: new Date(now - 18_000).toISOString(), goal: 'Stale PR18 A' });
+      put('handoffs/pr18-head-busy.json', { id: 'pr18-head-busy', fromAgent: a.fromAgent, toAgent: a.reviewer, mode: 'review', commitSha: shaC, prNumber: 18, createdAt: new Date(now - 5000).toISOString(), goal: 'Live HEAD PR18 C' });
+      // Make recipient busy on Pass 1 so plain-busy is NOT sent yet!
+      put('events.jsonl', JSON.stringify({ type: 'claim_acquired', agent: a.reviewer, ts: new Date(now - 1000).toISOString() }) + '\n');
+
+      const [pass1] = (await wake.pass(dir, {}, {
+        send: async () => ({ queued: true }),
+        listPrs: async () => [
+          { number: 17, state: 'OPEN', headRefOid: shaA },
+          { number: 18, state: 'OPEN', headRefOid: shaC },
+        ],
+      })).report;
+      assert.equal(pass1.action, 'busy', `${a.label}/damaged=${damaged}: Pass 1 should be busy so plain-busy remains unsent`);
+
+      // Pass 2: recipient is no longer busy (and GitHub offline) -> plain-busy MUST still be delivered while pr18-stale-busy stays suppressed!
+      put('wake.json', JSON.stringify({ repo: 'owner/test-repo', targets: [route], options: { quietSec: 0, retryMin: 10, maxTries: 2, maxPerDay: 10, maxAgeHours: 24 } }));
+      const [pass2] = (await wake.pass(dir, { 'dry-run': true }, { listPrs: async () => { throw new Error('offline'); } })).report;
+      assert.equal(pass2.mail.includes('pr18-stale-busy'), false, `${a.label}/damaged=${damaged}: stale PR18 must stay suppressed on Pass 2`);
+      assert.equal(pass2.mail.includes('plain-busy'), true, `${a.label}/damaged=${damaged}: unsent ambiguous plain request must NOT be suppressed under PR18 on Pass 2 after busy Pass 1`);
+    }
+  }
+});
