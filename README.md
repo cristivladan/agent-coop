@@ -126,6 +126,8 @@ Or clone it once and copy [skills/agent-coop](skills/agent-coop) (keep `scripts/
 
 ### 3. Run your first coordinated workflow
 
+**Author session (in the author's own `git worktree`):**
+
 ```bash
 git clone https://github.com/cristivladan/agent-coop.git "$HOME/agent-coop"
 coop="$HOME/agent-coop/skills/agent-coop/scripts/coop.mjs"
@@ -134,15 +136,47 @@ coop="$HOME/agent-coop/skills/agent-coop/scripts/coop.mjs"
 # Once per repo (--team enables shared ownership, grouped Draft PRs & human arbitration):
 node "$coop" init --team
 
-# In each agent's own git worktree:
+# Reserve paths, run tests in the heavy slot, check merge conflicts, and release:
 node "$coop" claim --agent codex --branch feat/parser --feature parser --files "src/parser,test/parser"
 node "$coop" run --agent codex --slot heavy -- npm test
 node "$coop" preflight --target origin/main   # checks committed state in memory
 node "$coop" release --agent codex
 
-# Cross-agent peer review on the exact HEAD commit SHA:
-node "$coop" review record --agent claude --author codex --verdict approve --summary "Verified diff and tests"
-node "$coop" review check --author codex
+# After pushing and opening a Draft PR, request independent review pinned to the exact PR HEAD SHA:
+HEAD_SHA=$(git rev-parse HEAD)
+node "$coop" handoff write \
+  --id "pr42-review-claude-${HEAD_SHA:0:8}" \
+  --from codex \
+  --to claude \
+  --mode review \
+  --sha "$HEAD_SHA" \
+  --goal "Review Draft PR #42 diff and parser tests" \
+  --files "src/parser,test/parser"
+```
+
+**Independent reviewer session (in the reviewer's own `git worktree` — never run by the author):**
+
+Only record a verdict *after* reading the handoff and independently inspecting the diff and test results on that exact `HEAD_SHA`:
+
+```bash
+# 1. Pin the exact PR HEAD commit SHA from the review handoff, then read & inspect the diff/tests:
+HEAD_SHA="<pr-head-sha>"
+node "$coop" handoff read --id "pr42-review-claude-${HEAD_SHA:0:8}"
+
+# 2. After independent inspection, record the actual verdict (approve or request-changes):
+node "$coop" review record \
+  --agent claude \
+  --author codex \
+  --sha "$HEAD_SHA" \
+  --verdict <approve|request-changes> \
+  --summary "<your independent review findings on $HEAD_SHA>"
+```
+
+**Author gate check (before marking the Draft PR ready for human merge):**
+
+```bash
+# Fails with exit 5 if any reviewer requested changes or if a newer commit made the SHA stale:
+node "$coop" review check --author codex --sha "$HEAD_SHA" --json
 ```
 
 ### 4. Open the Live Dashboard & enable instant wake
