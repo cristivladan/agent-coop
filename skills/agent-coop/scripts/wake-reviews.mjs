@@ -392,7 +392,7 @@ function pickGroupHandoff(groupHandoffs, previousItems, ackFor) {
   return groupHandoffs[0];
 }
 
-export function splitReviews(board, target, now, options, { consumed, confirmedDispatch, onlyVerdicts = false, openPrHeads, persistedSuperseded, repo = board.reviewRepo, trackedItems = null, ackFor = null, fallbackCoverage = null, waitingFor = null } = {}) {
+export function splitReviews(board, target, now, options, { consumed, confirmedDispatch, onlyVerdicts = false, openPrHeads, persistedSuperseded, repo = board.reviewRepo, trackedItems = null, ackFor = null, fallbackCoverage = null, waitingFor = null, sessionScoped = false } = {}) {
   const pool = target.reviewPool;
   const hasPool = Boolean(pool || fallbackCoverage);
   const cutoff = Math.max(parseSince(options.since), parseSince(target.since), now - options.maxAgeHours * 3600000);
@@ -419,7 +419,14 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
       if (hasPool && Date.parse(h.createdAt) > cutoff) selfReviews.add(sha.slice(0, 8));
       return false;
     }
-    if (hasPool && mismatch) return true;
+    if (hasPool && mismatch) {
+      if (Number.isFinite(confirmedDispatch?.(h))) return false;
+      if (waitingFor && (trackedItems || sessionScoped || fallbackCoverage?.sessionScoped)
+          && waitingFor.includes(h.toAgent) && Date.parse(h.createdAt) > cutoff) {
+        awaitingReceipt.add(h);
+      }
+      return true;
+    }
     // Manual wait still knows the route's identities when the service
     // is offline. Leave non-superseded pending requests with the caller,
     // while still honoring persisted/live supersession for review-pool routes.
@@ -440,7 +447,8 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     const request = groups.get(id) ?? { id, author, reviewer, sha, handoffs: [], allHandoffs: [] };
     groups.set(id, request);
     request.allHandoffs.push(h);
-    const sentAt = confirmedDispatch?.(h);
+    const jid = hasPool ? createHash('sha256').update(id).digest('hex') : null;
+    const sentAt = confirmedDispatch?.(h, jid);
     if (Number.isFinite(sentAt)) {
       confirmedThrough.set(id, Math.max(confirmedThrough.get(id) ?? 0, sentAt));
       return false;
@@ -456,7 +464,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
     const through = confirmedThrough.get(job.id) ?? 0;
     job.handoffs = job.handoffs.filter(h => Date.parse(h.createdAt) >= through);
     const hasActive = job.handoffs.length > 0;
-    const prHandoffs = job.allHandoffs;
+    let prHandoffs = job.allHandoffs;
     const jid = hasPool ? createHash('sha256').update(job.id).digest('hex') : null;
     if (hasActive) {
       job.created = Date.parse(job.handoffs[0].createdAt);
@@ -472,9 +480,50 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
       // text-only refs matching that exact PR remain compatible; any conflicting/multi-PR ref disables supersession.
       // Include validSaved so bare-hash refs (e.g. 'Review #204') after the original PR-prefixed handoff expired
       // are parsed and prevent reusing an unrelated PR's persisted supersession.
-      const groupHasExplicitPr = validSaved || prHandoffs.some(h =>
+      const hasExplicitPrMarker = list => list.some(h =>
         (Number.isInteger(h?.prNumber) && h.prNumber > 0)
         || /^(?:pr|auto-review-[a-z-]+-?)(\d+)(?:\b|-)/i.test(String(h?.id ?? '')));
+      if (hasActive) {
+        // Determine active PR scope from unacknowledged handoffs first so an unrelated earlier
+        // acknowledged PR sharing the same SHA never invalidates the active PR's scope.
+        const activeHasExplicit = validSaved || hasExplicitPrMarker(job.handoffs);
+        const activeInfos = job.handoffs.map(h => handoffPrInfo(h, activeHasExplicit, repo));
+        const activeConflict = activeInfos.some(i => i.kind === 'conflict');
+        const activePrs = new Set(activeInfos.filter(i => i.kind === 'pr' || i.kind === 'text-pr').map(i => i.pr));
+        if (!activeConflict && activePrs.size === 1) {
+          const [activePr] = activePrs;
+          const activeSet = new Set(job.handoffs);
+          prHandoffs = job.allHandoffs.filter(h => {
+            if (activeSet.has(h)) return true;
+            const hi = handoffPrInfo(h, true, repo);
+            return (hi.kind === 'pr' || hi.kind === 'text-pr') && hi.pr === activePr;
+          });
+        }
+      } else if (job.allHandoffs.length > 1) {
+        const ackHasExplicit = validSaved || hasExplicitPrMarker(job.allHandoffs);
+        const ackInfos = job.allHandoffs.map(h => handoffPrInfo(h, ackHasExplicit, repo));
+        const ackConflict = ackInfos.some(i => i.kind === 'conflict');
+        const ackExplicit = [];
+        for (let idx = 0; idx < job.allHandoffs.length; idx++) {
+          const hi = ackInfos[idx];
+          if (hi.kind === 'pr') ackExplicit.push({ pr: hi.pr, at: Date.parse(job.allHandoffs[idx].createdAt) || 0 });
+        }
+        const ackAllPrs = new Set(ackInfos.filter(i => i.kind === 'pr' || i.kind === 'text-pr').map(i => i.pr));
+        if (ackExplicit.length > 0 && (ackConflict || ackAllPrs.size > 1)) {
+          const distinctExplicit = new Set(ackExplicit.map(x => x.pr));
+          const openMatching = ackExplicit.filter(x => openPrHeads?.has(x.pr));
+          const targetPr = openMatching.length
+            ? openMatching.sort((a, b) => a.at - b.at).at(-1).pr
+            : (validSaved && distinctExplicit.has(savedEntry.pr)
+              ? savedEntry.pr
+              : ackExplicit.sort((a, b) => a.at - b.at).at(-1).pr);
+          prHandoffs = job.allHandoffs.filter(h => {
+            const hi = handoffPrInfo(h, true, repo);
+            return (hi.kind === 'pr' || hi.kind === 'text-pr') && hi.pr === targetPr;
+          });
+        }
+      }
+      const groupHasExplicitPr = validSaved || hasExplicitPrMarker(prHandoffs);
       const infos = prHandoffs.map(h => handoffPrInfo(h, groupHasExplicitPr, repo));
       const hasConflict = infos.some(i => i.kind === 'conflict');
       const idPrs = infos.filter(i => i.kind === 'pr').map(i => i.pr);
@@ -613,7 +662,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
         if (!waitingFor) return pickGroupHandoff(list, trackedItems, ackFor);
         const addressed = list.filter(h => waitingFor.includes(h.toAgent));
         if (!addressed.length) return null;
-        return (trackedItems || fallbackCoverage?.sessionScoped) ? pickGroupHandoff(addressed, trackedItems, ackFor) : addressed.at(-1);
+        return (trackedItems || sessionScoped || fallbackCoverage?.sessionScoped) ? pickGroupHandoff(addressed, trackedItems, ackFor) : addressed.at(-1);
       };
       if (fallbackCoverage) {
         if (fallbackCoverage.ledgerInvalid) continue;
@@ -687,7 +736,7 @@ export function splitReviews(board, target, now, options, { consumed, confirmedD
       }
       const chosen = pick(job.handoffs);
       if (chosen) {
-        if (waitingFor && trackedItems) awaitingReceipt.add(chosen);
+        if (waitingFor && (trackedItems || sessionScoped)) awaitingReceipt.add(chosen);
         handoffs.push(chosen);
       }
       continue;

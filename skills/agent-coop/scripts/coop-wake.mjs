@@ -561,17 +561,26 @@ function resolveLiveAck(dir, id, acks, handoffPaths) {
   return (current?.mode === 'ack' && current.id === id) ? current : null;
 }
 
-function liveBoardConfirmedDispatch(dir, board, receiptTarget) {
+function readSessionAcceptedMap(dir, target, receiptTarget, fallbackCoverage) {
+  if (fallbackCoverage?.sessionAccepted) return fallbackCoverage.sessionAccepted;
+  if (target?.reviewPool && receiptSessionId(receiptTarget)) {
+    return readSessionFallbackCoverage(dir, target, receiptTarget)?.sessionAccepted ?? null;
+  }
+  return null;
+}
+
+function liveBoardConfirmedDispatch(dir, board, receiptTarget, sessionAccepted = null) {
   if (!receiptTarget) return undefined;
   const ackFor = (h) => receiptAckId(receiptTarget, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent);
   const acks = new Map(board.handoffs.filter(h => h.mode === 'ack').map(h => [h.id, h]));
-  return (h) => {
+  return (h, jid = null) => {
     const id = ackFor(h);
     const reply = resolveLiveAck(dir, id, acks, board.handoffPaths);
     const replyAt = reply ? Date.parse(reply.createdAt) : NaN;
     if (reply?.fromAgent === h.toAgent && reply.toAgent === h.fromAgent
         && Number.isFinite(replyAt) && replyAt >= Date.parse(h.createdAt)) {
-      return Date.parse(h.createdAt);
+      const persistedAt = (jid && sessionAccepted) ? sessionAccepted.get(jid) : undefined;
+      return (Number.isFinite(persistedAt) && persistedAt <= replyAt) ? persistedAt : replyAt;
     }
   };
 }
@@ -603,20 +612,26 @@ function splitForDelivery(dir, board, target, now, options, openPrHeads, repo, f
     });
   }
   const items = readWakeMemory(join(dir, 'wake', target.name + '.json'), {}).items ?? {};
+  const sessionAccepted = readSessionAcceptedMap(dir, target, receiptTarget, fallbackCoverage);
   const ackFor = (h) => receiptAckId(receiptTarget, 'handoff', h.id, h.createdAt, h.fromAgent, h.toAgent);
   const acks = new Map(freshBoard.handoffs.filter(h => h.mode === 'ack').map(h => [h.id, h]));
-  const confirmedDispatch = (h) => {
+  const confirmedDispatch = (h, jid = null) => {
     const id = ackFor(h);
     const entry = items[id];
     const minAt = Number.isFinite(entry?.at) ? entry.at : Date.parse(h.createdAt);
     if (entry?.state === 'confirmed') {
-      return Number.isFinite(entry.at) ? entry.at : (Number.isFinite(entry.confirmedAt) ? entry.confirmedAt : Date.parse(h.createdAt));
+      if (Number.isFinite(entry.at)) return entry.at;
+      const persistedAt = (jid && sessionAccepted) ? sessionAccepted.get(jid) : undefined;
+      if (Number.isFinite(persistedAt)) return persistedAt;
+      return Number.isFinite(entry.confirmedAt) ? entry.confirmedAt : Date.parse(h.createdAt);
     }
     const reply = resolveLiveAck(dir, id, acks, freshBoard.handoffPaths);
     const replyAt = reply ? Date.parse(reply.createdAt) : NaN;
     if (reply?.fromAgent === h.toAgent && reply.toAgent === h.fromAgent
         && Number.isFinite(replyAt) && replyAt >= minAt) {
-      return Number.isFinite(entry?.at) ? entry.at : replyAt;
+      if (Number.isFinite(entry?.at)) return entry.at;
+      const persistedAt = (jid && sessionAccepted) ? sessionAccepted.get(jid) : undefined;
+      return (Number.isFinite(persistedAt) && persistedAt <= replyAt) ? persistedAt : replyAt;
     }
   };
   return splitReviews(freshBoard, target, now, options, {
@@ -1767,31 +1782,55 @@ async function main(argv) {
             }
             // Receipt memory unreadable: still honor live board ACKs, provider guard, heldJobs, and supersession from readable review ledger.
             board = splitReviews(board, { ...target, reviewPool: undefined }, now, options, {
-              confirmedDispatch: liveBoardConfirmedDispatch(dir, board, waitReceiptTarget),
+              confirmedDispatch: liveBoardConfirmedDispatch(dir, board, waitReceiptTarget, fallbackCoverage?.sessionAccepted),
               openPrHeads,
               repo: config.repo,
               fallbackCoverage,
               waitingFor: agents,
+              sessionScoped: Boolean(waitReceiptTarget),
             });
             continue;
           }
-          const health = target.reviewPool ? wakeHealth(dir, target.name, now) : null;
-          if (!target.reviewPool || (health.service !== 'Invalid worker state' && !health.service.startsWith('Running'))) {
+          const waitReceiptTarget = receiptIdentityTarget(target);
+          if (!target.reviewPool) {
+            if (waitReceiptTarget) {
+              try {
+                board = splitForDelivery(dir, board, target, now, options, openPrHeads, config.repo, null, agents);
+              } catch {
+                warnings.push('Delivery state unavailable for ' + target.name);
+                board = splitReviews(board, target, now, options, {
+                  confirmedDispatch: liveBoardConfirmedDispatch(dir, board, waitReceiptTarget),
+                  openPrHeads,
+                  repo: config.repo,
+                  waitingFor: agents,
+                  sessionScoped: true,
+                });
+              }
+              continue;
+            }
             board = splitReviews(board, target, now, options, {
               onlyVerdicts: true,
               openPrHeads,
-              persistedSuperseded: target.reviewPool ? savedSuperseded(dir, target) : undefined,
+              repo: config.repo,
+            });
+            continue;
+          }
+          const health = wakeHealth(dir, target.name, now);
+          if (health.service !== 'Invalid worker state' && !health.service.startsWith('Running')) {
+            board = splitReviews(board, target, now, options, {
+              onlyVerdicts: true,
+              openPrHeads,
+              persistedSuperseded: savedSuperseded(dir, target),
               repo: config.repo,
             });
             continue;
           }
           try {
-            board = splitForDelivery(dir, board, target, now, options, openPrHeads, config.repo);
+            board = splitForDelivery(dir, board, target, now, options, openPrHeads, config.repo, null, agents);
           } catch {
             // Local delivery state may become unreadable after the health check.
             // Still honor live board ACKs, provider self-review guard, heldJobs, and supersession from readable review ledger.
             warnings.push('Delivery state unavailable for ' + target.name);
-            const waitReceiptTarget = receiptIdentityTarget(target);
             const fallbackCoverage = target.reviewPool
               ? readSessionFallbackCoverage(dir, target, waitReceiptTarget, null, {}, now, null)
               : null;
@@ -1799,16 +1838,16 @@ async function main(argv) {
               warnings.push('Review state unavailable for ' + target.name + ' (inspect wake/reviews)');
             }
             board = splitReviews(board, { ...target, reviewPool: undefined }, now, options, {
-              confirmedDispatch: liveBoardConfirmedDispatch(dir, board, waitReceiptTarget),
+              confirmedDispatch: liveBoardConfirmedDispatch(dir, board, waitReceiptTarget, fallbackCoverage?.sessionAccepted),
               openPrHeads,
               repo: config.repo,
               fallbackCoverage,
               waitingFor: agents,
+              sessionScoped: Boolean(waitReceiptTarget),
             });
             continue;
           }
           let confirmedLimitIds = null, confirmedLimitAt = now, confirmedLimitMeta = null, recoveredAckIds = null;
-          const waitReceiptTarget = receiptIdentityTarget(target);
           if (waitReceiptTarget) {
             try {
               const waitMemory = readWakeMemory(join(dir, 'wake', target.name + '.json'), null);
