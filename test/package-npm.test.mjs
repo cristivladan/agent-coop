@@ -18,8 +18,9 @@ function isCoveredByFiles(relPath, files) {
 }
 
 test("package.json whitelists runtime files cleanly with zero dependencies and valid bin targets", () => {
-  assert.equal(pkg.name, "agent-coop");
+  assert.equal(pkg.name, "@cristivladan/agent-coop");
   assert.equal(pkg.dependencies, undefined, "package must remain zero-dependency");
+  assert.match(pkg.repository?.url ?? "", /^git\+https:\/\//, "repository.url must be normalized for npm publish");
   assert.ok(Array.isArray(pkg.files) && pkg.files.length > 0, "package.json must declare an explicit files whitelist");
 
   // Must include runtime skill, templates, rules, README, LICENSE, and README images
@@ -35,6 +36,7 @@ test("package.json whitelists runtime files cleanly with zero dependencies and v
   // Every bin target exists, has a Node shebang, and is covered by package.json files
   assert.deepEqual(Object.keys(pkg.bin).sort(), ["agent-coop", "agent-coop-status", "agent-coop-wake"]);
   for (const [cmd, relTarget] of Object.entries(pkg.bin)) {
+    assert.ok(!relTarget.startsWith("./"), `bin target for ${cmd} must be normalized without leading './'`);
     const absTarget = resolve(root, relTarget);
     assert.ok(existsSync(absTarget), `Missing bin target for ${cmd}: ${relTarget}`);
     assert.ok(isCoveredByFiles(relTarget, pkg.files), `bin target ${relTarget} must be covered by package.json files`);

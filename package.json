@@ -1,5 +1,5 @@
 {
-  "name": "agent-coop",
+  "name": "@cristivladan/agent-coop",
   "version": "1.2.0",
   "description": "Local multi-LLM coordination skill and zero-dependency CLI for Antigravity (Gemini), OpenAI Codex/ChatGPT, Claude Code, and Grok (xAI).",
   "type": "module",
@@ -7,7 +7,7 @@
   "homepage": "https://github.com/cristivladan/agent-coop#readme",
   "repository": {
     "type": "git",
-    "url": "https://github.com/cristivladan/agent-coop.git"
+    "url": "git+https://github.com/cristivladan/agent-coop.git"
   },
   "engines": {
     "node": ">=20.0.0"
@@ -21,9 +21,9 @@
     "LICENSE"
   ],
   "bin": {
-    "agent-coop": "./skills/agent-coop/scripts/coop.mjs",
-    "agent-coop-status": "./skills/agent-coop/scripts/coop-status.mjs",
-    "agent-coop-wake": "./skills/agent-coop/scripts/coop-wake.mjs"
+    "agent-coop": "skills/agent-coop/scripts/coop.mjs",
+    "agent-coop-status": "skills/agent-coop/scripts/coop-status.mjs",
+    "agent-coop-wake": "skills/agent-coop/scripts/coop-wake.mjs"
   },
   "scripts": {
     "test": "node --test"
