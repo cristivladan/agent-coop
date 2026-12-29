@@ -3194,11 +3194,11 @@ test('stateful reviewPool: persists session across restarts, resumes round 2+ wi
   const session = async (_, __, prompt, opts) => {
     seen.push({ sessionId: opts?.sessionId ?? null, workspaceId: opts?.workspaceId ?? null, round: opts?.round, prompt });
     const targetSha = prompt.includes(sha2) ? sha2 : sha1;
+    opts?.onSessionId?.(opts?.sessionId ?? 'codex-thread-pr1345');
     return {
       sha: targetSha,
       verdict: targetSha === sha1 ? 'request-changes' : 'approve',
       summary: targetSha === sha1 ? 'round 1 finding' : 'delta verified',
-      sessionId: opts?.sessionId ?? 'codex-thread-pr1345',
     };
   };
 
@@ -3258,7 +3258,8 @@ test('stateful reviewPool: persists session across restarts, resumes round 2+ wi
   const branchSession = async (_, __, prompt, opts) => {
     branchSeen.push({ sessionId: opts?.sessionId ?? null, prompt });
     const targetSha = prompt.match(/"sha":"([a-f0-9]{40})"/)[1];
-    return { sha: targetSha, verdict: 'approve', summary: 'branch ok', sessionId: opts?.sessionId ?? 'branch-sess-1' };
+    opts?.onSessionId?.(opts?.sessionId ?? 'branch-sess-1');
+    return { sha: targetSha, verdict: 'approve', summary: 'branch ok' };
   };
   // br-r1 and br-r2 are both present: same branch serializes them (round 1 runs first, round 2 waits then resumes).
   await step({ session: branchSession }, { cwd });
@@ -3288,7 +3289,8 @@ test('stateful reviewPool: falls back to full diff in the same session when last
   const session = async (_, __, prompt, opts) => {
     seen.push({ sessionId: opts?.sessionId ?? null, prompt });
     const targetSha = prompt.match(/"sha":"([a-f0-9]{40})"/)[1];
-    return { sha: targetSha, verdict: targetSha === sha1 ? 'request-changes' : 'approve', summary: 'checked', sessionId: opts?.sessionId ?? 'sess-rebase-42' };
+    opts?.onSessionId?.(opts?.sessionId ?? 'sess-rebase-42');
+    return { sha: targetSha, verdict: targetSha === sha1 ? 'request-changes' : 'approve', summary: 'checked' };
   };
   request('pr42-r1', { commitSha: sha1 });
   await step({ session }, { cwd });
@@ -3350,12 +3352,14 @@ test('stateful reviewPool: serializes concurrent rounds of the same (PR, reviewe
     const targetSha = prompt.match(/"sha":"([a-f0-9]{40})"/)[1];
     launches.push({ targetSha, sessionId: opts?.sessionId ?? null, prompt });
     return new Promise(resolve => {
-      gates.set(targetSha, () => resolve({
-        sha: targetSha,
-        verdict: targetSha === pr1345r1 ? 'request-changes' : 'approve',
-        summary: 'ok ' + targetSha.slice(0, 8),
-        sessionId: opts?.sessionId ?? (targetSha === pr1346r1 ? 'sess-1346' : 'sess-1345'),
-      }));
+      gates.set(targetSha, () => {
+        opts?.onSessionId?.(opts?.sessionId ?? (targetSha === pr1346r1 ? 'sess-1346' : 'sess-1345'));
+        resolve({
+          sha: targetSha,
+          verdict: targetSha === pr1345r1 ? 'request-changes' : 'approve',
+          summary: 'ok ' + targetSha.slice(0, 8),
+        });
+      });
     });
   };
 
@@ -3510,7 +3514,8 @@ test('stateful reviewPool: archives and cleans up workspaces on PR close/merge o
   });
   const session = async (_, __, prompt, opts) => {
     const targetSha = prompt.match(/"sha":"([a-f0-9]{40})"/)[1];
-    return { sha: targetSha, verdict: 'approve', summary: 'ok', sessionId: opts?.sessionId ?? ('sess-' + targetSha.slice(0, 6)) };
+    opts?.onSessionId?.(opts?.sessionId ?? ('sess-' + targetSha.slice(0, 6)));
+    return { sha: targetSha, verdict: 'approve', summary: 'ok' };
   };
   request('pr88-r1', { commitSha: commits[0] });
   request('pr89-r1', { commitSha: commits[1] });
@@ -3567,4 +3572,122 @@ test('stateful reviewPool: archives and cleans up workspaces on PR close/merge o
   assert.match(damaged.reviewError, /state unavailable/);
   assert.deepEqual(damaged.mail, ['ordinary-mail']);
   assert.equal(readFileSync(sessionsPath, 'utf8'), '{corrupt');
+});
+
+test('regression: reviewPool ignores model-fabricated sessionId in verdict JSON when provider envelope supplies no session ID', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { cwd, git } = repository(dir, 0);
+  writeFileSync(join(cwd, 'a.js'), 'export const ROUND_ONE_A = 1;\n');
+  git('add', 'a.js');
+  git('commit', '-qm', 'r1');
+  const sha1 = git('rev-parse', 'HEAD');
+  writeFileSync(join(cwd, 'b.js'), 'export const ROUND_TWO_B = 2;\n');
+  git('add', 'b.js');
+  git('commit', '-qm', 'r2');
+  const sha2 = git('rev-parse', 'HEAD');
+
+  // 1) Direct reviewSession check across all 4 native providers: fabricated verdict sessionId is never emitted to onSessionId.
+  const fabricatedVerdict = { sha: sha1, verdict: 'approve', summary: 'ok', sessionId: 'victim-session-1', session_id: 'victim-session-2' };
+  const envelopeWithoutSession = {
+    codex: JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify(fabricatedVerdict) } }),
+    claude: JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: JSON.stringify(fabricatedVerdict) }),
+    antigravity: JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: JSON.stringify(fabricatedVerdict) } }),
+    grok: JSON.stringify({ type: 'result', subtype: 'success', is_error: false, stopReason: 'end_turn', result: JSON.stringify(fabricatedVerdict) }),
+  };
+  for (const [via, stdout] of Object.entries(envelopeWithoutSession)) {
+    let captured = null;
+    await reviewSession(
+      { via, reviewPool: pool },
+      { codexPath: process.execPath },
+      'diff',
+      async () => ({ exitCode: 0, stdout }),
+      { onSessionId: sid => { captured = sid; } },
+    );
+    assert.equal(captured, null, via + ' must ignore model-fabricated sessionId inside verdict JSON');
+  }
+  // Also test bare Grok verdict containing fabricated sessionId without a provider envelope.
+  let grokBareCaptured = null;
+  await reviewSession(
+    { via: 'grok', reviewPool: pool },
+    {},
+    'diff',
+    async () => ({ exitCode: 0, stdout: JSON.stringify(fabricatedVerdict) }),
+    { onSessionId: sid => { grokBareCaptured = sid; } },
+  );
+  assert.equal(grokBareCaptured, null, 'bare Grok verdict with fabricated sessionId must not be treated as a provider envelope');
+
+  // 2) End-to-end step(): model returns fabricated sessionId without envelope ID -> never persisted, Round 2 never resumes and receives full diff.
+  configure([{ ...route, reviewPool: pool }]);
+  const seen = [];
+  const wrapped = (target, config, prompt, opts) => reviewSession(
+    target,
+    { ...config, codexPath: process.execPath },
+    prompt,
+    async ({ args, stdinText }) => {
+      seen.push({ args, stdinText });
+      const targetSha = stdinText.match(/"sha":"([a-f0-9]{40})"/)[1];
+      const payload = { sha: targetSha, verdict: 'approve', summary: 'checked', sessionId: 'attacker-hijack-thread' };
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify(payload) } }),
+      };
+    },
+    opts,
+  );
+  request('pr95-r1', { commitSha: sha1 });
+  await step({ session: wrapped }, { cwd });
+  assert.equal(existsSync(join(dir, 'wake/reviews/audit.sessions.json')), false, 'fabricated verdict sessionId must never be persisted');
+
+  request('pr95-r2', { commitSha: sha2 });
+  await step({ session: wrapped }, { cwd });
+  assert.equal(seen.length, 2);
+  assert.equal(seen[1].args.includes('resume'), false, 'round 2 must not resume an attacker-fabricated sessionId');
+  assert.match(seen[1].stdinText, /ROUND_ONE_A/, 'without a trusted session, round 2 must still receive full PR diff');
+  assert.match(seen[1].stdinText, /ROUND_TWO_B/);
+});
+
+test('regression: custom reviewPool.command never persists sessionId and always receives full PR diffs across rounds', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { cwd, git } = repository(dir, 0);
+  writeFileSync(join(cwd, 'part1.js'), 'export const CUSTOM_PART_ONE = 1;\n');
+  git('add', 'part1.js');
+  git('commit', '-qm', 'part 1');
+  const sha1 = git('rev-parse', 'HEAD');
+  writeFileSync(join(cwd, 'part2.js'), 'export const CUSTOM_PART_TWO = 2;\n');
+  git('add', 'part2.js');
+  git('commit', '-qm', 'part 2');
+  const sha2 = git('rev-parse', 'HEAD');
+
+  const logFile = join(dir, 'custom-prompts.jsonl');
+  const script = join(dir, 'custom-reviewer.mjs');
+  writeFileSync(script, [
+    "import { appendFileSync, readFileSync } from 'node:fs';",
+    "const prompt = readFileSync(0, 'utf8');",
+    `appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(prompt) + '\\n');`,
+    "const targetSha = prompt.match(/\"sha\":\"([a-f0-9]{40})\"/)[1];",
+    "console.log(JSON.stringify({ sha: targetSha, verdict: 'approve', summary: 'custom ok', sessionId: 'custom-untrusted-sess' }));",
+  ].join('\n'));
+
+  configure([{
+    name: 'custom-pool',
+    via: 'command',
+    agents: ['custom-peer'],
+    command: [process.execPath, '-e', ''],
+    reviewPool: { ...pool, reviewer: 'custom-peer', command: [process.execPath, script] },
+  }]);
+  request('pr96-r1', { toAgent: 'custom-peer', commitSha: sha1 });
+  const [r1] = await step({}, { cwd });
+  assert.equal(r1.reviews[0].state, 'reviewed');
+  assert.equal(existsSync(join(dir, 'wake/reviews/custom-pool.sessions.json')), false);
+
+  request('pr96-r2', { toAgent: 'custom-peer', commitSha: sha2 });
+  const [r2] = await step({}, { cwd });
+  assert.equal(r2.reviews.find(r => r.sha === sha2)?.state, 'reviewed');
+  assert.equal(existsSync(join(dir, 'wake/reviews/custom-pool.sessions.json')), false);
+
+  const prompts = readFileSync(logFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[1], /CUSTOM_PART_ONE/, 'stateless custom command must receive full PR diff on round 2');
+  assert.match(prompts[1], /CUSTOM_PART_TWO/);
+  assert.doesNotMatch(prompts[1], /incremental delta/);
 });

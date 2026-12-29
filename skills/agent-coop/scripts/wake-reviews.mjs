@@ -2721,8 +2721,7 @@ function parseClaudeOutput(text, allowFence, resumeId) {
 function parseGrokOutput(text, allowFence, resumeId) {
   const raw = JSON.parse(unwrapFence(text, allowFence));
   const isEnvelope = Boolean(raw && typeof raw === 'object'
-    && (raw.type === 'result' || raw.type === 'error'
-      || typeof raw.sessionId === 'string' || typeof raw.session_id === 'string'));
+    && (raw.type === 'result' || raw.type === 'error'));
   if (!isEnvelope) return { verdict: raw, sessionId: null };
   if (raw.type === 'error' || raw.is_error === true
       || (raw.subtype !== undefined && raw.subtype !== 'success')
@@ -2835,9 +2834,8 @@ export async function reviewSession(target, config, prompt, execute = spawnWithS
     } else if (!pool.command && target.via === 'grok') {
       ({ verdict, sessionId: capturedSessionId } = parseGrokOutput(text, true, resumeId));
     } else {
+      // Custom pool.command has no standardized resume protocol; never capture untrusted session IDs from its verdict JSON.
       verdict = JSON.parse(unwrapFence(text, !pool.command));
-      const customSid = verdict?.sessionId ?? verdict?.session_id;
-      if (validSessionId(customSid)) capturedSessionId = customSid.trim();
     }
     if (capturedSessionId) sessionOpts?.onSessionId?.(capturedSessionId);
     return verdict;
@@ -2859,29 +2857,27 @@ export async function reviewSession(target, config, prompt, execute = spawnWithS
 }
 
 async function runReview({ dir, cwd, job, target, config, session, prevSession = null, scope = null, workspaceId = null }) {
+  const supportsStatefulResume = !target.reviewPool.command;
+  const effectivePrevSession = supportsStatefulResume ? prevSession : null;
   const invoke = async ({ prompt, resumeSessionId, activeWorkspaceId }) => {
     let capturedSessionId = null;
     const sessionOpts = {
-      sessionId: resumeSessionId,
-      workspaceId: activeWorkspaceId,
-      onSessionId: sid => { if (validSessionId(sid)) capturedSessionId = sid.trim(); },
-      round: (prevSession?.roundCount ?? 0) + 1,
-      lastReviewedSha: prevSession?.lastReviewedSha ?? null,
+      sessionId: supportsStatefulResume ? resumeSessionId : null,
+      workspaceId: supportsStatefulResume ? activeWorkspaceId : null,
+      onSessionId: sid => { if (supportsStatefulResume && validSessionId(sid)) capturedSessionId = sid.trim(); },
+      round: (effectivePrevSession?.roundCount ?? 0) + 1,
+      lastReviewedSha: effectivePrevSession?.lastReviewedSha ?? null,
       scope,
     };
     const result = session === reviewSession
       ? await reviewSession(target, config, prompt, spawnWithStdinTimeout, sessionOpts)
       : await session(target, config, prompt, sessionOpts);
-    if (!capturedSessionId && result && typeof result === 'object') {
-      const fromResult = result.sessionId ?? result.session_id;
-      if (validSessionId(fromResult)) capturedSessionId = fromResult.trim();
-    }
     return { result, capturedSessionId };
   };
 
   let prompt;
   try {
-    prompt = await reviewPrompt(cwd, target.reviewPool.base, job, { prevSession, scope });
+    prompt = await reviewPrompt(cwd, target.reviewPool.base, job, { prevSession: effectivePrevSession, scope });
   } catch (error) {
     return {
       state: 'diff-unavailable',
@@ -2893,8 +2889,8 @@ async function runReview({ dir, cwd, job, target, config, session, prevSession =
     return { state: 'reviewed', concurrent: true };
   }
 
-  let activeWorkspaceId = workspaceId;
-  let resumeSessionId = prevSession?.sessionId ?? null;
+  let activeWorkspaceId = supportsStatefulResume ? workspaceId : null;
+  let resumeSessionId = effectivePrevSession?.sessionId ?? null;
   let sessionInvalidated = false;
   let out;
   try {
@@ -2908,7 +2904,7 @@ async function runReview({ dir, cwd, job, target, config, session, prevSession =
     let freshPrompt;
     try {
       freshPrompt = await reviewPrompt(cwd, target.reviewPool.base, job, {
-        prevSession: prevSession ? { ...prevSession, sessionId: null } : null,
+        prevSession: effectivePrevSession ? { ...effectivePrevSession, sessionId: null } : null,
         scope,
         forceFullDiff: true,
         resetReason: 'session-expired',
@@ -2939,15 +2935,15 @@ async function runReview({ dir, cwd, job, target, config, session, prevSession =
   if (!result || typeof result.sha !== 'string' || result.sha.toLowerCase() !== job.sha
       || !['approve', 'request-changes'].includes(result.verdict)
       || typeof result.summary !== 'string' || !result.summary.trim() || result.summary.length > 8000) {
-    if (!prevSession?.sessionId && !capturedSessionId) removeSessionWorkspace(activeWorkspaceId);
+    if (supportsStatefulResume && !effectivePrevSession?.sessionId && !capturedSessionId) removeSessionWorkspace(activeWorkspaceId);
     return { state: 'needs-review', ...(sessionInvalidated ? { sessionInvalidated: true } : {}) };
   }
   recordReview(dir, cwd, {
     reviewer: job.reviewer, explicitAuthor: job.author, commitSha: job.sha,
     verdict: result.verdict, summary: result.summary.trim(), model: null,
   }, target.agents);
-  const finalSessionId = capturedSessionId ?? resumeSessionId ?? null;
-  if (!finalSessionId && !prevSession?.sessionId) removeSessionWorkspace(activeWorkspaceId);
+  const finalSessionId = supportsStatefulResume ? (capturedSessionId ?? resumeSessionId ?? null) : null;
+  if (supportsStatefulResume && !finalSessionId && !effectivePrevSession?.sessionId) removeSessionWorkspace(activeWorkspaceId);
   return {
     state: 'reviewed',
     sessionId: finalSessionId,
@@ -4015,13 +4011,14 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     state.sent++;
     activeSessionKeys.add(scope.keyId);
     if (dry) { row.state = 'ready'; continue; }
-    const existingSession = sessionsState.sessions[scope.keyId];
+    const supportsStatefulResume = !target.reviewPool.command;
+    const existingSession = supportsStatefulResume ? sessionsState.sessions[scope.keyId] : null;
     const prevSession = (existingSession && !existingSession.archivedAt && existingSession.provider === currentProvider)
       ? { ...existingSession }
       : null;
-    const workspaceId = (prevSession?.workspaceId && validWorkspaceId(prevSession.workspaceId))
-      ? prevSession.workspaceId
-      : randomUUID();
+    const workspaceId = supportsStatefulResume
+      ? ((prevSession?.workspaceId && validWorkspaceId(prevSession.workspaceId)) ? prevSession.workspaceId : randomUUID())
+      : null;
     const launchedDay = day;
     const nextAttempts = previousAttempts + 1;
     mkdirSync(home, { recursive: true });
