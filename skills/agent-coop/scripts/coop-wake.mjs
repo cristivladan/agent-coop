@@ -429,7 +429,12 @@ function inlineBody(item) {
 }
 
 function verifyWakeBodyArtifact(dir, item) {
-  if (!dir || !existsSync(dir)) return { ok: true, verified: false };
+  // When stateDir is omitted by a caller (e.g., pure formatting without a local board),
+  // on-disk verification cannot run; when stateDir IS supplied, missing dirs fail closed.
+  if (!dir) return { ok: true, verified: false };
+  if (!existsSync(dir)) {
+    return { ok: false, reason: 'missing state directory' };
+  }
   if (typeof item.bodySha256 !== 'string' || !SHA256_HEX_RE.test(item.bodySha256)) {
     return { ok: false, reason: 'missing or malformed bodySha256' };
   }

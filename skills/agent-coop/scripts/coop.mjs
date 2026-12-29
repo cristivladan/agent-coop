@@ -2251,9 +2251,11 @@ function writeHandoffRecord(
       if (externalBody) sections.push(externalBody.trimEnd());
       const fileBody = sections.join("\n\n").trimEnd() + "\n";
       bodySha256 = sha256Hex(fileBody);
-      // Immutable content-addressed artifact path guarantees an interrupted rewrite never
-      // corrupts or invalidates the previously committed handoff capsule.
-      const relPath = `handoffs/${id.slice(0, 120)}.${bodySha256.slice(0, 12)}.md`;
+      // Immutable content-addressed artifact path keyed by a hash of the FULL handoff ID
+      // guarantees distinct long IDs sharing a prefix never collide and interrupted rewrites
+      // never corrupt or invalidate the previously committed handoff capsule.
+      const idHash = sha256Hex(id).slice(0, 8);
+      const relPath = `handoffs/${id.slice(0, 100)}.${idHash}.${bodySha256.slice(0, 12)}.md`;
       const absBody = path.join(stateDir, relPath);
       atomicWriteFile(absBody, fileBody);
       try {
@@ -2294,12 +2296,22 @@ function writeHandoffRecord(
       SAFE_STATE_ARTIFACT_RE.test(prevCapsule.bodyFile) &&
       prevCapsule.bodyFile.startsWith("handoffs/")
     ) {
-      const oldAbs = path.join(stateDir, prevCapsule.bodyFile);
-      try {
-        const st = fs.lstatSync(oldAbs);
-        if (!st.isSymbolicLink() && st.isFile()) fs.unlinkSync(oldAbs);
-      } catch {
-        // Best-effort post-commit cleanup of superseded versioned body.
+      const stillReferenced = fs
+        .readdirSync(paths.handoffsDir)
+        .filter((f) => f.endsWith(".json") && f !== `${id}.json`)
+        .some(
+          (f) =>
+            readJsonSafe(path.join(paths.handoffsDir, f))?.bodyFile ===
+            prevCapsule.bodyFile
+        );
+      if (!stillReferenced) {
+        const oldAbs = path.join(stateDir, prevCapsule.bodyFile);
+        try {
+          const st = fs.lstatSync(oldAbs);
+          if (!st.isSymbolicLink() && st.isFile()) fs.unlinkSync(oldAbs);
+        } catch {
+          // Best-effort post-commit cleanup of unreferenced superseded versioned body.
+        }
       }
     }
     logEvent(paths, "handoff_written", {

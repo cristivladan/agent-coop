@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -303,6 +303,34 @@ test('regression: coop-sync transfers markdown artifacts across nodes and fails 
         /Unsafe symlink|escapes state directory/,
       );
     }
+
+    // 3. Write-side containment: pulling onto a machine where an ancestor dir (e.g. councils/) is a symlink/junction
+    // pointing outside stateDir MUST fail BEFORE creating nested directories or writing any file into the target.
+    const pcC = join(env.root, 'pc-c');
+    git(env.root, 'clone', env.bare, pcC);
+    git(pcC, 'config', 'user.name', 'Tester');
+    git(pcC, 'config', 'user.email', 'tester@example.com');
+    const stateC = stateDirOf(pcC);
+    // Clean up stateA symlinks first and push a nested council artifact from pcA.
+    rmSync(join(stateA, 'messages'), { recursive: true, force: true });
+    rmSync(join(stateA, 'reviews', 'leaked.md'), { force: true });
+    mkdirSync(join(stateA, 'councils', 'pricing', 'rev-1'), { recursive: true });
+    writeFileSync(join(stateA, 'councils', 'pricing', 'rev-1', 'proposal.md'), 'NESTED_COUNCIL_BODY\n');
+    syncState({ cwd: env.pcA, stateDir: stateA, remote: 'origin', nodeId: 'win-laptop' });
+
+    mkdirSync(stateC, { recursive: true });
+    const outsideWriteTarget = join(env.root, 'outside-write-target');
+    mkdirSync(outsideWriteTarget, { recursive: true });
+    symlinkSync(outsideWriteTarget, join(stateC, 'councils'), process.platform === 'win32' ? 'junction' : 'dir');
+    assert.throws(
+      () => syncState({ cwd: pcC, stateDir: stateC, remote: 'origin', nodeId: 'linux-box' }),
+      /Unsafe symlink|escapes state directory/,
+    );
+    assert.deepEqual(
+      readdirSync(outsideWriteTarget),
+      [],
+      'write-side sync must validate ancestors BEFORE mkdirSync and never create nested dirs or files outside stateDir',
+    );
   } finally {
     rmSync(env.root, { recursive: true, force: true });
   }

@@ -1944,7 +1944,7 @@ test("regression: large reviews, handoffs, and mailbox messages are written to f
     );
     assert.equal(hw.status, 0, hw.stderr);
     const hwObj = JSON.parse(hw.stdout);
-    assert.match(hwObj.bodyFile, /^handoffs\/h-large\.[0-9a-f]{12}\.md$/);
+    assert.match(hwObj.bodyFile, /^handoffs\/h-large\.[0-9a-f]{8}\.[0-9a-f]{12}\.md$/);
     assert.equal(hwObj.bodyPath, path.join(stateDir, hwObj.bodyFile));
     const hr = runCoop(["handoff", "read", "--state-dir", stateDir, "--id", "h-large", "--json"], { cwd: repo });
     assert.equal(hr.status, 0, hr.stderr);
@@ -1964,7 +1964,7 @@ test("regression: large reviews, handoffs, and mailbox messages are written to f
     );
     assert.equal(hwSpill.status, 0, hwSpill.stderr);
     const hwSpillObj = JSON.parse(hwSpill.stdout);
-    assert.match(hwSpillObj.bodyFile, /^handoffs\/h-autospill\.[0-9a-f]{12}\.md$/);
+    assert.match(hwSpillObj.bodyFile, /^handoffs\/h-autospill\.[0-9a-f]{8}\.[0-9a-f]{12}\.md$/);
     assert.ok(Buffer.byteLength(hwSpillObj.goal, "utf8") < 350, "spilled goal in JSON must stay compact");
     assert.ok(hwSpillObj.notes.includes(hwSpillObj.bodyFile), "spilled notes in JSON must point to versioned file");
     const hrSpill = runCoop(["handoff", "read", "--state-dir", stateDir, "--id", "h-autospill", "--json"], { cwd: repo });
@@ -2007,7 +2007,31 @@ test("regression: large reviews, handoffs, and mailbox messages are written to f
     assert.match(JSON.parse(afterCommit.stdout).body, /VERSION_TWO_BODY_PAYLOAD/);
     assert.equal(fs.existsSync(v1Abs), false, "superseded versioned body should be cleaned up post-commit");
 
-    // Tampering with handoffs/h-large.<hash>.md fails closed with exit 4 (ARTIFACT_INTEGRITY_ERROR).
+    // 3d. Two distinct long (> 120 char) handoff IDs sharing the exact same 120-char prefix and identical body
+    // MUST NOT share an artifact file or delete each other's body on rewrite.
+    const sharedPrefix = "h-" + "p".repeat(122);
+    const longIdA = `${sharedPrefix}-alpha`;
+    const longIdB = `${sharedPrefix}-bravo`;
+    const identicalBody = "SHARED_LONG_ID_BODY_CONTENT\n";
+    const longA1 = writeHandoffRecord(stateDir, {
+      id: longIdA, fromAgent: "antigravity", toAgent: "codex", mode: "handoff", commitSha: headSha,
+      goalInput: "Long ID A v1", externalBody: identicalBody,
+    });
+    const longB1 = writeHandoffRecord(stateDir, {
+      id: longIdB, fromAgent: "antigravity", toAgent: "codex", mode: "handoff", commitSha: headSha,
+      goalInput: "Long ID B v1", externalBody: identicalBody,
+    });
+    assert.notEqual(longA1.bodyFile, longB1.bodyFile, "distinct long IDs must produce distinct artifact filenames");
+    // Rewrite A with different body -> must NOT affect B's committed body.
+    writeHandoffRecord(stateDir, {
+      id: longIdA, fromAgent: "antigravity", toAgent: "codex", mode: "handoff", commitSha: headSha,
+      goalInput: "Long ID A v2", externalBody: "UPDATED_LONG_ID_A_BODY\n",
+    });
+    const readLongB = runCoop(["handoff", "read", "--state-dir", stateDir, "--id", longIdB, "--json"], { cwd: repo });
+    assert.equal(readLongB.status, 0, readLongB.stderr);
+    assert.match(JSON.parse(readLongB.stdout).body, /SHARED_LONG_ID_BODY_CONTENT/);
+
+    // Tampering with handoffs/h-large.<idhash>.<hash>.md fails closed with exit 4 (ARTIFACT_INTEGRITY_ERROR).
     fs.writeFileSync(hwObj.bodyPath, "tampered content\n", "utf8");
     const hrTampered = runCoop(["handoff", "read", "--state-dir", stateDir, "--id", "h-large"], { cwd: repo });
     assert.equal(hrTampered.status, 4);
