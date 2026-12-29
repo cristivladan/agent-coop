@@ -357,8 +357,8 @@ export function pending(board, agents, now, options = DEFAULTS) {
       files: Array.isArray(h.files) ? h.files : [],
       failed: h.failed ?? '',
       verify: h.verify ?? '',
-      ...(typeof h.bodyFile === 'string' ? { bodyFile: h.bodyFile } : {}),
-      ...(typeof h.bodySha256 === 'string' ? { bodySha256: h.bodySha256 } : {}),
+      ...(h.bodyFile !== undefined ? { bodyFile: h.bodyFile } : {}),
+      ...(h.bodySha256 !== undefined ? { bodySha256: h.bodySha256 } : {}),
       createdAt: h.createdAt,
     }));
   const mail = (board.mail ?? []).filter((m) => (agents.includes(m.to) || (!options.directOnly && m.to === 'all')) && !agents.includes(m.from)
@@ -372,8 +372,8 @@ export function pending(board, agents, now, options = DEFAULTS) {
       mailKind: m.kind ?? 'question',
       topic: m.topic ?? '',
       text: m.text ?? '',
-      ...(typeof m.bodyFile === 'string' ? { bodyFile: m.bodyFile } : {}),
-      ...(typeof m.bodySha256 === 'string' ? { bodySha256: m.bodySha256 } : {}),
+      ...(m.bodyFile !== undefined ? { bodyFile: m.bodyFile } : {}),
+      ...(m.bodySha256 !== undefined ? { bodySha256: m.bodySha256 } : {}),
       seq: m.seq,
       createdAt: new Date(Number(m.at)).toISOString(),
     }));
@@ -429,14 +429,17 @@ function inlineBody(item) {
 }
 
 function verifyWakeBodyArtifact(dir, item) {
-  // When stateDir is omitted by a caller (e.g., pure formatting without a local board),
-  // on-disk verification cannot run; when stateDir IS supplied, missing dirs fail closed.
-  if (!dir) return { ok: true, verified: false };
-  if (!existsSync(dir)) {
-    return { ok: false, reason: 'missing state directory' };
+  if (typeof item.bodyFile !== 'string' || !SAFE_STATE_MD_RE.test(item.bodyFile)) {
+    return { ok: false, reason: 'invalid or missing bodyFile' };
   }
   if (typeof item.bodySha256 !== 'string' || !SHA256_HEX_RE.test(item.bodySha256)) {
     return { ok: false, reason: 'missing or malformed bodySha256' };
+  }
+  // When stateDir is omitted by a caller (e.g., pure formatting without a local board),
+  // metadata pairing is still validated above; when stateDir IS supplied, missing dirs fail closed.
+  if (!dir) return { ok: true, verified: false };
+  if (!existsSync(dir)) {
+    return { ok: false, reason: 'missing state directory' };
   }
   const fullPath = join(dir, item.bodyFile);
   let st;
@@ -455,8 +458,8 @@ function verifyWakeBodyArtifact(dir, item) {
     if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
       return { ok: false, reason: 'body file escapes state directory' };
     }
-    const content = readFileSync(fullPath, 'utf8');
-    const actual = createHash('sha256').update(content, 'utf8').digest('hex');
+    const rawBuf = readFileSync(fullPath);
+    const actual = createHash('sha256').update(rawBuf).digest('hex');
     if (actual !== item.bodySha256.toLowerCase()) {
       return { ok: false, reason: 'body digest mismatch' };
     }
@@ -480,9 +483,9 @@ export function message(target, { mail, untested }, { stateDir: dir = null } = {
     let remaining = INLINE_MAX_TOTAL_BYTES;
     const previews = [];
     for (const m of mail) {
-      // File-backed reviews/messages always send only the file path in synchronous wake delivery,
-      // and fail closed when on-disk integrity verification detects a missing or tampered body.
-      if (typeof m.bodyFile === 'string' && SAFE_STATE_MD_RE.test(m.bodyFile)) {
+      // Whenever either bodyFile or bodySha256 is present, require valid paired metadata and
+      // verified on-disk bytes; never fall through to inline preview on malformed/unpaired metadata.
+      if (m.bodyFile !== undefined || m.bodySha256 !== undefined) {
         const check = verifyWakeBodyArtifact(dir, m);
         if (!check.ok) {
           const verifyHint = m.kind === 'mail' ? 'mailbox.mjs read' : `coop.mjs handoff read --id ${m.id}`;

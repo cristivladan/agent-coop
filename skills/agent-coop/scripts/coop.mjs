@@ -159,14 +159,15 @@ function readVerifiedStateArtifact(
       4
     );
   }
-  const content = retryFs(() => fs.readFileSync(fullPath, "utf8"));
-  const actual = sha256Hex(content);
+  const rawBuf = retryFs(() => fs.readFileSync(fullPath));
+  const actual = crypto.createHash("sha256").update(rawBuf).digest("hex");
   if (actual !== expectedSha256.toLowerCase()) {
     throw new CliError(
       `ARTIFACT_INTEGRITY_ERROR: Digest mismatch for "${relPath}" (expected ${expectedSha256}, got ${actual}).`,
       4
     );
   }
+  const content = rawBuf.toString("utf8");
   return { absPath: fullPath, content };
 }
 

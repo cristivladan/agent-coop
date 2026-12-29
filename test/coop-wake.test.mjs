@@ -203,7 +203,9 @@ test('synchronous wake delivery emits only file paths for file-backed and large 
       { id: 'm-file', from: 'claude', kind: 'mail', mailKind: 'question', text: hugeBody, bodyFile: 'messages/m-file.md', bodySha256: mSha },
       { id: 'h-large-inline', from: 'grok', kind: 'handoff', goal: hugeBody },
       { id: 'h-short', from: 'codex', kind: 'handoff', goal: 'Short ping' },
-      { id: 'h-evil', from: 'codex', kind: 'handoff', goal: 'Short safe text', bodyFile: '../../.env' },
+      { id: 'h-evil', from: 'codex', kind: 'handoff', goal: 'EVIL_INLINE_MUST_NOT_FALLTHROUGH', bodyFile: '../../.env', bodySha256: hSha },
+      { id: 'm-digest-only', from: 'codex', kind: 'mail', mailKind: 'question', text: 'DIGEST_ONLY_MUST_NOT_FALLTHROUGH', bodySha256: mSha },
+      { id: 'm-no-sha', from: 'codex', kind: 'mail', mailKind: 'question', text: 'UNPAIRED_MUST_NOT_FALLTHROUGH', bodyFile: 'messages/m-file.md' },
     ];
     const text = message(target, { mail: items, untested: [] }, { stateDir: dir });
     assert.ok(text.includes(join(dir, 'handoffs', 'h-file.md')), 'file-backed handoff must include exact file path');
@@ -212,12 +214,18 @@ test('synchronous wake delivery emits only file paths for file-backed and large 
     assert.doesNotMatch(text, /SECRET_LARGE_BODY_MARKER/, 'large/file-backed bodies must not be inlined in synchronous wake delivery');
     assert.match(text, /Short ping/, 'short messages remain concise inline');
     assert.doesNotMatch(text, /\.env/, 'unsafe traversal bodyFile must never be emitted as a path');
+    assert.doesNotMatch(text, /EVIL_INLINE_MUST_NOT_FALLTHROUGH/, 'malformed bodyFile must fail closed with no inline fallthrough');
+    assert.doesNotMatch(text, /DIGEST_ONLY_MUST_NOT_FALLTHROUGH/, 'digest-only metadata must fail closed with no inline fallthrough');
+    assert.doesNotMatch(text, /UNPAIRED_MUST_NOT_FALLTHROUGH/, 'unpaired bodyFile without digest must fail closed with no inline fallthrough');
+    assert.match(text, /h-evil[\s\S]*ARTIFACT_INTEGRITY_ERROR/);
+    assert.match(text, /m-digest-only[\s\S]*ARTIFACT_INTEGRITY_ERROR/);
+    assert.match(text, /m-no-sha[\s\S]*ARTIFACT_INTEGRITY_ERROR/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('regression: wake message verifies on-disk file-backed mailbox artifacts and fails closed when tampered, missing, or stateDir does not exist', async () => {
+test('regression: wake message verifies on-disk raw-byte digests and fails closed when tampered, malformed UTF-8, missing, or stateDir does not exist', async () => {
   const { post } = await import('../skills/agent-coop/scripts/mailbox.mjs');
   const dir = mkdtempSync(join(tmpdir(), 'wake-integrity-'));
   try {
@@ -228,7 +236,7 @@ test('regression: wake message verifies on-disk file-backed mailbox artifacts an
       from: 'codex',
       to: 'claude',
       kind: 'question',
-      body: 'TRUSTED_MAIL_BODY ' + 'x'.repeat(600),
+      body: 'TRUSTED_MAIL_BODY \uFFFD ' + 'x'.repeat(600),
     }, now);
     const board = { handoffs: [], events: [], locks: [], mail: [row] };
     const mailItems = pending(board, ['claude'], now + 1000, { ...DEFAULTS, quietSec: 0 });
@@ -239,6 +247,15 @@ test('regression: wake message verifies on-disk file-backed mailbox artifacts an
     const okNotice = message(target, { mail: mailItems, untested: [] }, { stateDir: dir });
     assert.ok(okNotice.includes(bodyPath), 'verified mailbox body path should be emitted');
     assert.doesNotMatch(okNotice, /TRUSTED_MAIL_BODY/);
+
+    // Invalid raw UTF-8 byte 0xFF that decodes to U+FFFD MUST fail raw-Buffer SHA-256 verification.
+    writeFileSync(
+      bodyPath,
+      Buffer.concat([Buffer.from('TRUSTED_MAIL_BODY ', 'utf8'), Buffer.from([0xff]), Buffer.from(' ' + 'x'.repeat(600) + '\n', 'utf8')]),
+    );
+    const badUtf8Notice = message(target, { mail: mailItems, untested: [] }, { stateDir: dir });
+    assert.match(badUtf8Notice, /ARTIFACT_INTEGRITY_ERROR: body digest mismatch/);
+    assert.equal(badUtf8Notice.includes(`read file ${bodyPath}`), false);
 
     // Tamper with the on-disk message body -> wake notice must NOT direct recipient to tampered file.
     writeFileSync(bodyPath, 'TAMPERED_PAYLOAD\n', 'utf8');

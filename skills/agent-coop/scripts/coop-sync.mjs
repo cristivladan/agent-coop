@@ -402,7 +402,7 @@ function readLocalSyncedFiles(stateDir, myNodeId) {
   return files;
 }
 
-function writeLocalSyncedFiles(stateDir, mergedFiles, myNodeId, previousRemoteKeys = new Set()) {
+export function writeLocalSyncedFiles(stateDir, mergedFiles, myNodeId, previousRemoteKeys = new Set()) {
   mkdirSync(stateDir, { recursive: true });
   const realStateRoot = realpathSync(stateDir);
   const ensureSafeWriteTarget = (targetRel) => {

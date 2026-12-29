@@ -77,12 +77,30 @@ test('regression: receive and inbox verify file-backed mailbox bodies and fail c
   writeFileSync(bodyFilePath, origBody, 'utf8');
   assert.equal((await receive(dir, 'grok', 0, 0)).events[0].id, 'msg-verified');
 
+  // Malformed raw UTF-8 bytes that decode to the same U+FFFD replacement char MUST fail raw-Buffer digest check.
+  const fffdRow = post(dir, {
+    id: 'msg-fffd',
+    topic: 'utf8-bytes',
+    from: 'claude',
+    to: 'grok',
+    kind: 'status',
+    body: 'Marker \uFFFD end',
+  });
+  const fffdPath = join(dir, fffdRow.bodyFile);
+  assert.equal(readVerifiedMessageBody(dir, fffdRow).body, 'Marker \uFFFD end\n');
+  // Replace UTF-8 EF BF BD with invalid single byte 0xFF (which decodes to U+FFFD in UTF-8 string decoding!).
+  writeFileSync(fffdPath, Buffer.concat([Buffer.from('Marker ', 'utf8'), Buffer.from([0xff]), Buffer.from(' end\n', 'utf8')]));
+  assert.throws(() => readVerifiedMessageBody(dir, fffdRow), /ARTIFACT_INTEGRITY_ERROR/);
+  await assert.rejects(() => receive(dir, 'grok', 0, 0), /ARTIFACT_INTEGRITY_ERROR/);
+  // Clean up tampered body before subsequent unpaired metadata test.
+  writeFileSync(fffdPath, Buffer.from('Marker \uFFFD end\n', 'utf8'));
+
   // Unpaired bodyFile without bodySha256 fails closed.
   appendFileSync(
     join(dir, 'mail.jsonl'),
     JSON.stringify({
       id: 'msg-unpaired', topic: 'integrity2', from: 'claude', to: 'grok', kind: 'status',
-      text: 'bad [file: messages/msg-verified.md]', bodyFile: 'messages/msg-verified.md', seq: 2, at: Date.now(),
+      text: 'bad [file: messages/msg-verified.md]', bodyFile: 'messages/msg-verified.md', seq: 3, at: Date.now(),
     }) + '\n',
   );
   await assert.rejects(() => receive(dir, 'grok', 0, 0), /ARTIFACT_INTEGRITY_ERROR/);

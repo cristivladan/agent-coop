@@ -44,11 +44,12 @@ export function readVerifiedMessageBody(dir, row) {
   if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
     throw new Error(`ARTIFACT_INTEGRITY_ERROR: Message body "${row.bodyFile}" escapes state directory.`);
   }
-  const body = readFileSync(fullPath, 'utf8');
-  const actual = createHash('sha256').update(body, 'utf8').digest('hex');
+  const rawBuf = readFileSync(fullPath);
+  const actual = createHash('sha256').update(rawBuf).digest('hex');
   if (actual !== row.bodySha256.toLowerCase()) {
     throw new Error(`ARTIFACT_INTEGRITY_ERROR: Digest mismatch for "${row.bodyFile}" (expected ${row.bodySha256}, got ${actual}).`);
   }
+  const body = rawBuf.toString('utf8');
   return { bodyPath: fullPath, body };
 }
 
