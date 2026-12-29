@@ -109,6 +109,37 @@ function readExternalBodyFile(filePath, cwd, stateDir, label) {
   return raw.replace(/\r\n/g, "\n");
 }
 
+function assertSafeArtifactDir(stateDir, subdirName) {
+  ensureDir(stateDir);
+  const realStateRoot = fs.realpathSync(stateDir);
+  const dirPath = path.join(stateDir, subdirName);
+  let st = null;
+  try {
+    st = fs.lstatSync(dirPath);
+  } catch (err) {
+    if (err?.code !== "ENOENT") throw err;
+  }
+  if (st) {
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new CliError(
+        `ARTIFACT_INTEGRITY_ERROR: Unsafe symlink or non-directory at "${subdirName}" inside state directory.`,
+        4
+      );
+    }
+  } else {
+    fs.mkdirSync(dirPath);
+  }
+  const realDir = fs.realpathSync(dirPath);
+  const rel = path.relative(realStateRoot, realDir);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new CliError(
+      `ARTIFACT_INTEGRITY_ERROR: Artifact directory "${subdirName}" escapes state directory.`,
+      4
+    );
+  }
+  return realDir;
+}
+
 function readVerifiedStateArtifact(
   stateDir,
   relPath,
@@ -2239,6 +2270,7 @@ function writeHandoffRecord(
   const spillToFile = Boolean(externalBody || goalLarge || notesLarge);
 
   return withTxnLock(stateDir, (paths) => {
+    const realHandoffsDir = assertSafeArtifactDir(stateDir, "handoffs");
     const capsulePath = path.join(paths.handoffsDir, `${id}.json`);
     const prevCapsule = readJsonSafe(capsulePath);
     let bodyFile = null;
@@ -2258,6 +2290,18 @@ function writeHandoffRecord(
       const idHash = sha256Hex(id).slice(0, 8);
       const relPath = `handoffs/${id.slice(0, 100)}.${idHash}.${bodySha256.slice(0, 12)}.md`;
       const absBody = path.join(stateDir, relPath);
+      try {
+        const existingBodySt = fs.lstatSync(absBody);
+        if (existingBodySt.isSymbolicLink() || !existingBodySt.isFile()) {
+          throw new CliError(
+            `ARTIFACT_INTEGRITY_ERROR: Unsafe handoff body target "${relPath}".`,
+            4
+          );
+        }
+      } catch (err) {
+        if (err instanceof CliError) throw err;
+        if (err?.code !== "ENOENT") throw err;
+      }
       atomicWriteFile(absBody, fileBody);
       try {
         fs.chmodSync(absBody, 0o600);
@@ -2306,10 +2350,17 @@ function writeHandoffRecord(
             prevCapsule.bodyFile
         );
       if (!stillReferenced) {
+        assertSafeArtifactDir(stateDir, "handoffs");
         const oldAbs = path.join(stateDir, prevCapsule.bodyFile);
         try {
           const st = fs.lstatSync(oldAbs);
-          if (!st.isSymbolicLink() && st.isFile()) fs.unlinkSync(oldAbs);
+          if (!st.isSymbolicLink() && st.isFile()) {
+            const realOld = fs.realpathSync(oldAbs);
+            const relOld = path.relative(realHandoffsDir, realOld);
+            if (relOld && !relOld.startsWith("..") && !path.isAbsolute(relOld)) {
+              fs.unlinkSync(oldAbs);
+            }
+          }
         } catch {
           // Best-effort post-commit cleanup of unreferenced superseded versioned body.
         }
@@ -2841,6 +2892,7 @@ function recordReview(stateDir, cwd, { reviewer, model, verdict, summary, bodyTe
     let reportSha256 = null;
     let storedSummary = summary;
     if (bodyText || summaryLarge) {
+      assertSafeArtifactDir(stateDir, "reviews");
       reportFile = `reviews/${reviewId}.md`;
       const fullBody =
         bodyText && summaryLarge

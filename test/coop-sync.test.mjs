@@ -270,6 +270,12 @@ test('regression: coop-sync transfers markdown artifacts across nodes and fails 
     const handoffReadB = runCoop(env.pcB, ['handoff', 'read', '--id', 'h-sync-md', '--json'], { AGENT_COOP_NODE: 'mac-mini' });
     assert.equal(handoffReadB.status, 0, handoffReadB.stderr);
     assert.match(JSON.parse(handoffReadB.stdout).body, /SYNC_HANDOFF_BODY/);
+    const reviewCheckB = runCoop(env.pcB, ['review', 'check', '--author', 'antigravity', '--sha', headA, '--json'], { AGENT_COOP_NODE: 'mac-mini' });
+    assert.equal(reviewCheckB.status, 0, reviewCheckB.stderr);
+    const reviewObjB = JSON.parse(reviewCheckB.stdout);
+    assert.equal(reviewObjB.status, 'APPROVED');
+    assert.ok(reviewObjB.reviews[0]?.reportPath && existsSync(reviewObjB.reviews[0].reportPath), 'synced review report artifact must exist on Machine B');
+    assert.match(readFileSync(reviewObjB.reviews[0].reportPath, 'utf8'), /SYNC_REVIEW_BODY/);
 
     // 2. External symlink/junction planted under stateDir must fail closed and NEVER leak secret into refs/coop/state.
     const externalDir = join(env.root, 'outside-secrets');

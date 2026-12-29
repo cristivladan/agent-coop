@@ -429,8 +429,12 @@ function inlineBody(item) {
 }
 
 function verifyWakeBodyArtifact(dir, item) {
+  const expectedPrefix = item.kind === 'mail' ? 'messages/' : 'handoffs/';
   if (typeof item.bodyFile !== 'string' || !SAFE_STATE_MD_RE.test(item.bodyFile)) {
     return { ok: false, reason: 'invalid or missing bodyFile' };
+  }
+  if (!item.bodyFile.startsWith(expectedPrefix)) {
+    return { ok: false, reason: `bodyFile must stay under ${expectedPrefix}` };
   }
   if (typeof item.bodySha256 !== 'string' || !SHA256_HEX_RE.test(item.bodySha256)) {
     return { ok: false, reason: 'missing or malformed bodySha256' };

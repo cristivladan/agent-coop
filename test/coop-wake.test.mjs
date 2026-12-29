@@ -206,6 +206,8 @@ test('synchronous wake delivery emits only file paths for file-backed and large 
       { id: 'h-evil', from: 'codex', kind: 'handoff', goal: 'EVIL_INLINE_MUST_NOT_FALLTHROUGH', bodyFile: '../../.env', bodySha256: hSha },
       { id: 'm-digest-only', from: 'codex', kind: 'mail', mailKind: 'question', text: 'DIGEST_ONLY_MUST_NOT_FALLTHROUGH', bodySha256: mSha },
       { id: 'm-no-sha', from: 'codex', kind: 'mail', mailKind: 'question', text: 'UNPAIRED_MUST_NOT_FALLTHROUGH', bodyFile: 'messages/m-file.md' },
+      { id: 'm-cross-dir', from: 'codex', kind: 'mail', mailKind: 'question', text: 'CROSS_DIR_MAIL_MUST_FAIL', bodyFile: 'handoffs/h-file.md', bodySha256: hSha },
+      { id: 'h-cross-dir', from: 'codex', kind: 'handoff', goal: 'CROSS_DIR_HANDOFF_MUST_FAIL', bodyFile: 'messages/m-file.md', bodySha256: mSha },
     ];
     const text = message(target, { mail: items, untested: [] }, { stateDir: dir });
     assert.ok(text.includes(join(dir, 'handoffs', 'h-file.md')), 'file-backed handoff must include exact file path');
@@ -217,9 +219,13 @@ test('synchronous wake delivery emits only file paths for file-backed and large 
     assert.doesNotMatch(text, /EVIL_INLINE_MUST_NOT_FALLTHROUGH/, 'malformed bodyFile must fail closed with no inline fallthrough');
     assert.doesNotMatch(text, /DIGEST_ONLY_MUST_NOT_FALLTHROUGH/, 'digest-only metadata must fail closed with no inline fallthrough');
     assert.doesNotMatch(text, /UNPAIRED_MUST_NOT_FALLTHROUGH/, 'unpaired bodyFile without digest must fail closed with no inline fallthrough');
+    assert.doesNotMatch(text, /CROSS_DIR_MAIL_MUST_FAIL/, 'cross-directory mail bodyFile must fail closed with no inline fallthrough');
+    assert.doesNotMatch(text, /CROSS_DIR_HANDOFF_MUST_FAIL/, 'cross-directory handoff bodyFile must fail closed with no inline fallthrough');
     assert.match(text, /h-evil[\s\S]*ARTIFACT_INTEGRITY_ERROR/);
     assert.match(text, /m-digest-only[\s\S]*ARTIFACT_INTEGRITY_ERROR/);
     assert.match(text, /m-no-sha[\s\S]*ARTIFACT_INTEGRITY_ERROR/);
+    assert.match(text, /m-cross-dir[\s\S]*ARTIFACT_INTEGRITY_ERROR: bodyFile must stay under messages\//);
+    assert.match(text, /h-cross-dir[\s\S]*ARTIFACT_INTEGRITY_ERROR: bodyFile must stay under handoffs\//);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -2031,6 +2031,32 @@ test("regression: large reviews, handoffs, and mailbox messages are written to f
     assert.equal(readLongB.status, 0, readLongB.stderr);
     assert.match(JSON.parse(readLongB.stdout).body, /SHARED_LONG_ID_BODY_CONTENT/);
 
+    // 3e. Symlinked/junctioned handoffs directory pointing outside stateDir MUST fail closed (exit 4)
+    // without writing or deleting any external sentinel file during write or superseded-body cleanup.
+    const symlinkState = path.join(tmp, "state-symlink-handoffs");
+    assert.equal(runCoop(["init", "--state-dir", symlinkState], { cwd: repo }).status, 0);
+    const externalDir = path.join(tmp, "external-handoff-victim");
+    fs.mkdirSync(externalDir, { recursive: true });
+    const victimFile = path.join(externalDir, "victim.md");
+    fs.writeFileSync(victimFile, "EXTERNAL_VICTIM_DO_NOT_DELETE\n", "utf8");
+    fs.writeFileSync(
+      path.join(externalDir, "h-victim.json"),
+      JSON.stringify({ id: "h-victim", bodyFile: "handoffs/victim.md", bodySha256: "a".repeat(64) }),
+      "utf8"
+    );
+    fs.rmSync(path.join(symlinkState, "handoffs"), { recursive: true, force: true });
+    fs.symlinkSync(externalDir, path.join(symlinkState, "handoffs"), process.platform === "win32" ? "junction" : "dir");
+    const symWrite = runCoop(
+      [
+        "handoff", "write", "--state-dir", symlinkState, "--id", "h-victim",
+        "--from", "antigravity", "--to", "codex", "--goal", "Rewrite victim", "--body-file", extHandoffFile,
+      ],
+      { cwd: repo }
+    );
+    assert.equal(symWrite.status, 4);
+    assert.match(symWrite.stderr, /ARTIFACT_INTEGRITY_ERROR/);
+    assert.equal(fs.readFileSync(victimFile, "utf8"), "EXTERNAL_VICTIM_DO_NOT_DELETE\n", "external victim file must never be deleted or modified");
+
     // Tampering with handoffs/h-large.<idhash>.<hash>.md fails closed with exit 4 (ARTIFACT_INTEGRITY_ERROR).
     fs.writeFileSync(hwObj.bodyPath, "tampered content\n", "utf8");
     const hrTampered = runCoop(["handoff", "read", "--state-dir", stateDir, "--id", "h-large"], { cwd: repo });
