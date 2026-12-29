@@ -228,4 +228,9 @@ test('mergeSnapshots respects owner authority for released claims and detects cr
   assert.ok(govConflicts.some((c) => c.type === 'architect_conflict' && c.needsHuman === true));
   assert.ok(govConflicts.some((c) => c.type === 'feature_overlap' && c.feature === 'billing' && c.needsHuman === true));
   assert.equal(isSyncedRelPath('escalations.jsonl'), true);
+  assert.equal(isSyncedRelPath('handoffs/h-large.md'), true);
+  assert.equal(isSyncedRelPath('reviews/rev-123.md'), true);
+  assert.equal(isSyncedRelPath('messages/msg-123.md'), true);
+  assert.equal(isSyncedRelPath('reviews/../secret.md'), false);
+  assert.equal(isSyncedRelPath('wake/reviews/audit.sessions.json'), false);
 });

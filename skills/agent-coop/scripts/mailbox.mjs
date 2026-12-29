@@ -1,13 +1,54 @@
 #!/usr/bin/env node
 // Trusted local peers only. No process control, network connection or implicit execution.
-import { readFileSync, appendFileSync, watch } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { readFileSync, appendFileSync, mkdirSync, renameSync, statSync, unlinkSync, watch, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveStateDir, withTxnLock } from './coop.mjs';
+import { assertNotInsideStateDir } from './council.mjs';
 
 const valid = value => typeof value === 'string' && /^[a-z0-9][a-z0-9._-]{0,79}$/i.test(value);
 const requireThat = (ok, detail) => { if (!ok) throw new Error(detail); };
 const logPath = dir => join(dir, 'mail.jsonl');
+const LARGE_MAIL_INLINE_BYTES = 512;
+const MAX_MAIL_BODY_BYTES = 512 * 1024;
+
+function truncateUtf8Bytes(text, maxBytes) {
+  const buf = Buffer.from(text, 'utf8');
+  if (buf.length <= maxBytes) return text;
+  let end = maxBytes;
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1;
+  return buf.subarray(0, end).toString('utf8').trimEnd();
+}
+
+function writeMessageBodyAtomic(dir, id, bodyText) {
+  const relPath = `messages/${id}.md`;
+  const messagesDir = join(dir, 'messages');
+  mkdirSync(messagesDir, { recursive: true });
+  const target = join(messagesDir, `${id}.md`);
+  const tmp = `${target}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
+  try {
+    writeFileSync(tmp, bodyText, { encoding: 'utf8', mode: 0o600 });
+    renameSync(tmp, target);
+  } catch (err) {
+    try { unlinkSync(tmp); } catch { /* ignore */ }
+    throw err;
+  }
+  const bodySha256 = createHash('sha256').update(bodyText, 'utf8').digest('hex');
+  return { bodyFile: relPath, bodySha256 };
+}
+
+function deriveShortLine(bodyText, relPath) {
+  const firstLine = bodyText
+    .split('\n')
+    .map(l => l.replace(/^#+\s*/, '').trim())
+    .find(Boolean) || 'Message body';
+  const suffix = ` [file: ${relPath}]`;
+  const clean = firstLine.replace(/[\x00-\x1f]/g, ' ').replace(/\s+/g, ' ').trim();
+  const maxPrefixBytes = Math.max(16, LARGE_MAIL_INLINE_BYTES - Buffer.byteLength(suffix, 'utf8'));
+  const prefix = truncateUtf8Bytes(clean, maxPrefixBytes) || 'Message';
+  return `${prefix}${suffix}`;
+}
 
 function history(dir) {
   let text;
@@ -19,25 +60,63 @@ function history(dir) {
 }
 
 export function post(dir, input, now = Date.now()) {
-  const { id, topic, from, to = 'all', kind, text, pool, band, ttlSec } = input;
+  const { id, topic, from, to = 'all', kind, text, body: rawBody, pool, band, ttlSec } = input;
   requireThat([id, topic, from, to].every(valid) && from !== 'all', 'Invalid message labels');
   const body = { id, topic, from, to, kind };
+  let normalizedBody = null;
   if (kind === 'capacity') {
-    requireThat(!text && valid(pool) && ['available','limited','blocked','unknown'].includes(band),
+    requireThat(!text && !rawBody && valid(pool) && ['available','limited','blocked','unknown'].includes(band),
       'Use only a pool alias and a capacity band');
     requireThat(Number.isInteger(ttlSec) && ttlSec >= 1 && ttlSec <= 3600, 'Invalid TTL');
     Object.assign(body, { pool, band, ttlSec });
   } else {
     requireThat(['question','answer','decision','status'].includes(kind), 'Invalid message type');
-    requireThat(typeof text === 'string' && text.trim() && text.length <= 640 && !/[\x00-\x1f]/.test(text),
-      'Use one short, non-sensitive line');
-    body.text = text;
+    const hasRawBody = rawBody !== undefined && rawBody !== null && rawBody !== '';
+    const hasText = text !== undefined && text !== null && text !== '';
+    if (hasRawBody) {
+      requireThat(typeof rawBody === 'string' && rawBody.trim() && !rawBody.includes('\x00')
+        && Buffer.byteLength(rawBody, 'utf8') <= MAX_MAIL_BODY_BYTES,
+        'Invalid message body (must be non-empty UTF-8 <= 512 KiB without NUL bytes)');
+    }
+    if (hasText) {
+      requireThat(typeof text === 'string' && text.trim() && !text.includes('\x00'),
+        'Use one short, non-sensitive line (<= 512 UTF-8 bytes)');
+    }
+    const textLarge = hasText && Buffer.byteLength(text, 'utf8') > LARGE_MAIL_INLINE_BYTES;
+    if (textLarge) {
+      requireThat(Buffer.byteLength(text, 'utf8') <= MAX_MAIL_BODY_BYTES && !/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(text),
+        'Invalid message body (must be non-empty UTF-8 <= 512 KiB without control bytes)');
+    }
+    if (hasRawBody || textLarge) {
+      const combined = hasRawBody && textLarge
+        ? `${text.replace(/\r\n/g, '\n').trimEnd()}\n\n${rawBody.replace(/\r\n/g, '\n').trimEnd()}`
+        : (hasRawBody ? rawBody : text).replace(/\r\n/g, '\n').trimEnd();
+      normalizedBody = `${combined}\n`;
+      requireThat(Buffer.byteLength(normalizedBody, 'utf8') <= MAX_MAIL_BODY_BYTES,
+        'Invalid message body (must be non-empty UTF-8 <= 512 KiB without NUL bytes)');
+      body.bodyFile = `messages/${id}.md`;
+      body.bodySha256 = createHash('sha256').update(normalizedBody, 'utf8').digest('hex');
+    }
+    const effectiveText = textLarge
+      ? deriveShortLine(text, body.bodyFile)
+      : (!hasText && normalizedBody
+        ? deriveShortLine(normalizedBody, body.bodyFile)
+        : text);
+    requireThat(
+      typeof effectiveText === 'string'
+        && effectiveText.trim()
+        && Buffer.byteLength(effectiveText, 'utf8') <= LARGE_MAIL_INLINE_BYTES
+        && !/[\x00-\x1f]/.test(effectiveText),
+      'Use one short, non-sensitive line (<= 512 UTF-8 bytes)'
+    );
+    body.text = effectiveText;
   }
   return withTxnLock(dir, () => {
     const rows = history(dir);
     const old = rows.find(row => row.id === id);
     if (old) {
-      requireThat(Object.keys(body).every(key => body[key] === old[key]), 'Message ID already used');
+      requireThat(Object.keys(body).every(key => body[key] === old[key])
+        && old.bodyFile === body.bodyFile && old.bodySha256 === body.bodySha256, 'Message ID already used');
       return old;
     }
     const thread = rows.filter(row => row.topic === topic);
@@ -54,6 +133,9 @@ export function post(dir, input, now = Date.now()) {
         requireThat(question?.from === from && thread.some(r => r.kind === 'answer'),
           'Only the proposer closes after receiving a response');
       }
+    }
+    if (normalizedBody) {
+      writeMessageBodyAtomic(dir, id, normalizedBody);
     }
     const row = { ...body, seq: rows.length + 1, at: now };
     appendFileSync(logPath(dir), JSON.stringify(row) + '\n', { encoding:'utf8', mode:0o600 });
@@ -109,13 +191,35 @@ export async function receive(dir, agent, after, seconds) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const [, , action, agent, cursor = '0', wait = '0'] = process.argv;
+  const [, , action, ...rest] = process.argv;
   try {
     const dir = resolveStateDir();
-    requireThat(['post','read'].includes(action), 'Use post with JSON on stdin or read AGENT [CURSOR] [WAIT_SECONDS]');
-    const value = action === 'post'
-      ? post(dir, JSON.parse(readFileSync(0,'utf8').replace(/^\uFEFF/,'')))
-      : await receive(dir, agent, Number(cursor), Number(wait));
+    requireThat(['post','read'].includes(action), 'Use post [--body-file <path>] with JSON on stdin or read AGENT [CURSOR] [WAIT_SECONDS]');
+    let value;
+    if (action === 'post') {
+      let bodyFile = null;
+      for (let i = 0; i < rest.length; i++) {
+        if (rest[i] === '--body-file' && rest[i + 1]) {
+          bodyFile = rest[++i];
+        } else {
+          throw new Error('Unknown argument for post: ' + rest[i]);
+        }
+      }
+      const payload = JSON.parse(readFileSync(0, 'utf8').replace(/^\uFEFF/, ''));
+      if (bodyFile) {
+        class MailboxErr extends Error {}
+        assertNotInsideStateDir(bodyFile, dir, '--body-file', MailboxErr);
+        const resolvedBody = resolve(process.cwd(), bodyFile);
+        assertNotInsideStateDir(resolvedBody, dir, '--body-file', MailboxErr);
+        const st = statSync(resolvedBody);
+        requireThat(st.isFile() && st.size <= MAX_MAIL_BODY_BYTES, 'Invalid --body-file (must be a regular file <= 512 KiB)');
+        payload.body = readFileSync(resolvedBody, 'utf8');
+      }
+      value = post(dir, payload);
+    } else {
+      const [agent, cursor = '0', wait = '0'] = rest;
+      value = await receive(dir, agent, Number(cursor), Number(wait));
+    }
     console.log(JSON.stringify(value));
   } catch (e) {
     console.error(e instanceof SyntaxError ? 'Invalid message JSON' : e.message);

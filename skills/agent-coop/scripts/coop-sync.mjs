@@ -77,7 +77,13 @@ export function isSyncedRelPath(relPath) {
   if (SYNC_JSONL_FILES.has(norm)) return true;
   const parts = norm.split('/');
   if (parts.some((p) => !SAFE_SEGMENT_RE.test(p))) return false;
-  if (parts.length === 2 && ['claims', 'handoffs', 'progress', 'nodes'].includes(parts[0]) && parts[1].endsWith('.json')) {
+  if (parts.length === 2 && ['claims', 'progress', 'nodes'].includes(parts[0]) && parts[1].endsWith('.json')) {
+    return true;
+  }
+  if (parts.length === 2 && parts[0] === 'handoffs' && /\.(json|md)$/i.test(parts[1])) {
+    return true;
+  }
+  if (parts.length === 2 && ['reviews', 'messages'].includes(parts[0]) && parts[1].endsWith('.md')) {
     return true;
   }
   if (parts.length === 4 && parts[0] === 'councils' && /^rev-\d+$/.test(parts[2]) && /\.(md|json)$/i.test(parts[3])) {
@@ -326,22 +332,23 @@ function readLocalSyncedFiles(stateDir, myNodeId) {
     const full = join(stateDir, name);
     if (existsSync(full)) files.set(name, readFileSync(full));
   }
-  for (const sub of ['claims', 'handoffs', 'progress', 'nodes']) {
+  for (const sub of ['claims', 'handoffs', 'progress', 'nodes', 'reviews', 'messages']) {
     const dir = join(stateDir, sub);
     if (!existsSync(dir)) continue;
     for (const name of readdirSync(dir)) {
-      if (!name.endsWith('.json')) continue;
       const full = join(dir, name);
       if (!statSync(full).isFile()) continue;
-      const buf = readFileSync(full);
       if (sub === 'claims') {
+        if (!name.endsWith('.json')) continue;
+        const buf = readFileSync(full);
         const claim = parseJsonSafe(buf);
         // Legacy local claims created before nodeId existed stay local unless claimed with nodeId.
         const key = remoteClaimPath(claim, name);
         if (isSyncedRelPath(key)) files.set(key, buf);
       } else {
         const key = `${sub}/${name}`;
-        if (isSyncedRelPath(key)) files.set(key, buf);
+        if (!isSyncedRelPath(key)) continue;
+        files.set(key, readFileSync(full));
       }
     }
   }
