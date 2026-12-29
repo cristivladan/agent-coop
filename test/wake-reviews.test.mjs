@@ -4480,3 +4480,154 @@ test('regression: swapped session records in sessions.json fail closed and never
   assert.equal(launches, 2, 'must never resume a swapped PR session');
   assert.equal(records(dir).filter(r => r.commitSha === p71r2).length, 0);
 });
+
+test('regression: Grok envelope with conflicting sessionId and session_id is rejected and records no delta approval', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { cwd, git } = repository(dir, 0);
+  writeFileSync(join(cwd, 'g1.js'), 'export const GROK_R1 = 1;\n');
+  git('add', 'g1.js');
+  git('commit', '-qm', 'r1');
+  const sha1 = git('rev-parse', 'HEAD');
+  writeFileSync(join(cwd, 'g2.js'), 'export const GROK_R2 = 2;\n');
+  git('add', 'g2.js');
+  git('commit', '-qm', 'r2');
+  const sha2 = git('rev-parse', 'HEAD');
+
+  const grokRoute = { name: 'grok-pool', via: 'grok', agents: ['grok'], command: [process.execPath, '-e', ''] };
+  configure([{ ...grokRoute, reviewPool: { ...pool, reviewer: 'grok' } }]);
+  let callNum = 0;
+  const wrappedSession = (target, config, prompt, opts) => reviewSession(
+    target,
+    config,
+    prompt,
+    async () => {
+      callNum++;
+      const targetSha = prompt.match(/"sha":"([a-f0-9]{40})"/)[1];
+      if (callNum === 1) {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            type: 'result', subtype: 'success', is_error: false, stopReason: 'end_turn',
+            sessionId: 'grok-sess-1',
+            result: JSON.stringify({ sha: targetSha, verdict: 'request-changes', summary: 'grok r1' }),
+          }),
+        };
+      }
+      // Contradictory sessionId vs session_id on resumed delta turn!
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({
+          type: 'result', subtype: 'success', is_error: false, stopReason: 'end_turn',
+          sessionId: 'grok-sess-1',
+          session_id: 'grok-sess-CONFLICT',
+          result: JSON.stringify({ sha: targetSha, verdict: 'approve', summary: 'ambiguous grok delta approve' }),
+        }),
+      };
+    },
+    opts,
+  );
+
+  request('pr68-r1', { toAgent: 'grok', commitSha: sha1 });
+  await step({ session: wrappedSession }, { cwd });
+  const sessionsPath = join(dir, 'wake/reviews/grok-pool.sessions.json');
+  const rec1 = Object.values(JSON.parse(readFileSync(sessionsPath, 'utf8')).sessions)[0];
+  assert.equal(rec1.sessionId, 'grok-sess-1');
+  t.after(() => rmSync(join(tmpdir(), 'coop-peer-session-' + rec1.workspaceId), { recursive: true, force: true }));
+
+  request('pr68-r2', { toAgent: 'grok', commitSha: sha2 });
+  const [r2] = await step({ session: wrappedSession }, { cwd });
+  assert.equal(r2.reviews.find(r => r.sha === sha2)?.state, 'failed');
+  assert.equal(records(dir).filter(r => r.commitSha === sha2).length, 0, 'conflicting Grok session IDs must never record a delta approval');
+});
+
+test('regression: resumed full-diff review without returned session ID invalidates stored session so round 3 starts fresh', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { cwd, git } = repository(dir, 0);
+  writeFileSync(join(cwd, 'f1.js'), 'export const R1_FILE = 1;\n');
+  git('add', 'f1.js');
+  git('commit', '-qm', 'r1');
+  const sha1 = git('rev-parse', 'HEAD');
+
+  configure([{ ...route, reviewPool: pool }]);
+  const calls = [];
+  const wrappedSession = (target, config, prompt, opts) => reviewSession(
+    target,
+    { ...config, codexPath: process.execPath },
+    prompt,
+    async ({ args }) => {
+      calls.push({ args, prompt });
+      const targetSha = prompt.match(/"sha":"([a-f0-9]{40})"/)[1];
+      if (calls.length === 1) {
+        return {
+          exitCode: 0,
+          stdout: [
+            JSON.stringify({ type: 'thread.started', thread_id: 'codex-r1-stale' }),
+            JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify({ sha: targetSha, verdict: 'request-changes', summary: 'r1' }) } }),
+            JSON.stringify({ type: 'turn.completed' }),
+          ].join('\n'),
+        };
+      }
+      if (calls.length === 2) {
+        // Resumed full-diff turn (after amend) returns valid verdict WITHOUT thread.started (no session ID).
+        return {
+          exitCode: 0,
+          stdout: [
+            JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify({ sha: targetSha, verdict: 'request-changes', summary: 'r2 full diff no sid' }) } }),
+            JSON.stringify({ type: 'turn.completed' }),
+          ].join('\n'),
+        };
+      }
+      return {
+        exitCode: 0,
+        stdout: [
+          JSON.stringify({ type: 'thread.started', thread_id: 'codex-r3-fresh' }),
+          JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify({ sha: targetSha, verdict: 'approve', summary: 'r3 fresh full diff' }) } }),
+          JSON.stringify({ type: 'turn.completed' }),
+        ].join('\n'),
+      };
+    },
+    opts,
+  );
+
+  // Round 1: persists codex-r1-stale + ws1.
+  request('pr74-r1', { commitSha: sha1 });
+  await step({ session: wrappedSession }, { cwd });
+  const sessionsPath = join(dir, 'wake/reviews/audit.sessions.json');
+  const rec1 = Object.values(JSON.parse(readFileSync(sessionsPath, 'utf8')).sessions)[0];
+  assert.equal(rec1.sessionId, 'codex-r1-stale');
+  const ws1 = join(tmpdir(), 'coop-peer-session-' + rec1.workspaceId);
+  t.after(() => rmSync(ws1, { recursive: true, force: true }));
+
+  // Round 2: amend commit (triggers full-resumed), provider succeeds without returning session ID -> must invalidate session & remove ws1.
+  writeFileSync(join(cwd, 'f2.js'), 'export const R2_AMENDED = 2;\n');
+  git('add', 'f2.js');
+  git('commit', '--amend', '-qm', 'r2 amended');
+  const sha2 = git('rev-parse', 'HEAD');
+
+  request('pr74-r2', { commitSha: sha2 });
+  const [r2] = await step({ session: wrappedSession }, { cwd });
+  assert.equal(r2.reviews.find(r => r.sha === sha2)?.state, 'reviewed');
+  assert.equal(calls[1].args.includes('resume'), true);
+  assert.equal(existsSync(ws1), false, 'stale workspace must be removed when resumed full-diff review lacks session ID');
+  const rec2 = Object.values(JSON.parse(readFileSync(sessionsPath, 'utf8')).sessions)[0];
+  assert.equal(rec2.sessionId, null, 'stored sessionId must be cleared when resumed full-diff review lacks identity');
+  assert.equal(rec2.workspaceId, null, 'stored workspaceId must be cleared when resumed full-diff review lacks identity');
+
+  // Round 3: must NOT resume codex-r1-stale; starts a fresh session with full PR diff!
+  writeFileSync(join(cwd, 'f3.js'), 'export const R3_FINAL = 3;\n');
+  git('add', 'f3.js');
+  git('commit', '-qm', 'r3');
+  const sha3 = git('rev-parse', 'HEAD');
+
+  request('pr74-r3', { commitSha: sha3 });
+  const [r3] = await step({ session: wrappedSession }, { cwd });
+  assert.equal(r3.reviews.find(r => r.sha === sha3)?.state, 'reviewed');
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].args.includes('resume'), false, 'round 3 must start fresh instead of resuming invalidated session');
+  assert.match(calls[2].prompt, /R1_FILE/);
+  assert.match(calls[2].prompt, /R2_AMENDED/);
+  assert.match(calls[2].prompt, /R3_FINAL/);
+  const rec3 = Object.values(JSON.parse(readFileSync(sessionsPath, 'utf8')).sessions)[0];
+  assert.equal(rec3.sessionId, 'codex-r3-fresh');
+  t.after(() => rmSync(join(tmpdir(), 'coop-peer-session-' + rec3.workspaceId), { recursive: true, force: true }));
+});

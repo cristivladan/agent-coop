@@ -2835,8 +2835,14 @@ function parseGrokOutput(text, allowFence, resumeId) {
   const body = typeof raw.result === 'string' ? raw.result
     : (typeof raw.text === 'string' ? raw.text : null);
   if (body === null) throw new Error('session incomplete');
-  const sid = validSessionId(raw.sessionId) ? raw.sessionId.trim()
-    : (validSessionId(raw.session_id) ? raw.session_id.trim() : null);
+  const grokSids = new Set();
+  for (const candidate of [raw.sessionId, raw.session_id]) {
+    if (candidate === undefined || candidate === null) continue;
+    if (!validSessionId(candidate)) throw new Error('session incomplete');
+    grokSids.add(candidate.trim());
+  }
+  if (grokSids.size > 1) throw new Error('session incomplete');
+  const [sid = null] = grokSids;
   return {
     verdict: JSON.parse(unwrapFence(body, allowFence)),
     sessionId: sid,
@@ -3060,6 +3066,12 @@ async function runReview({ dir, cwd, job, target, config, session, prevSession =
       verdict: result.verdict, summary: result.summary.trim(), model: null,
     }, target.agents);
     const finalSessionId = supportsStatefulResume ? (capturedSessionId ?? null) : null;
+    // If a resumed full-diff review succeeded without returning a verified session ID,
+    // invalidate the previously stored session/workspace so later rounds cannot resume
+    // a stale conversation with an older lastReviewedSha.
+    if (resumeSessionId && !finalSessionId) {
+      sessionInvalidated = true;
+    }
     persistedWorkspaceId = finalSessionId ? activeWorkspaceId : null;
     return {
       state: 'reviewed',
