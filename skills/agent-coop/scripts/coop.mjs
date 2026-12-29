@@ -66,7 +66,7 @@ const VALID_TIERS = new Set(Object.keys(TIER_RANK));
 const LARGE_INLINE_BYTES = 512;
 const MAX_BODY_FILE_BYTES = 512 * 1024;
 const SAFE_STATE_ARTIFACT_RE =
-  /^(handoffs|reviews|messages)\/[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}\.md$/;
+  /^(handoffs|reviews|messages)\/[a-zA-Z0-9][a-zA-Z0-9._-]{0,160}\.md$/;
 
 function sha256Hex(content) {
   return crypto.createHash("sha256").update(content, "utf8").digest("hex");
@@ -2216,6 +2216,104 @@ function cmdPreflight(flags) {
   else if (hasConflict) process.exitCode = 1;
 }
 
+function writeHandoffRecord(
+  stateDir,
+  {
+    id,
+    fromAgent,
+    toAgent = "any",
+    mode = "handoff",
+    commitSha = null,
+    goalInput,
+    files = [],
+    failedHypotheses = [],
+    verifyCmd = "",
+    rawNotes = "",
+    externalBody = null,
+  },
+  preCommitFence = null
+) {
+  const goalLarge = Buffer.byteLength(goalInput, "utf8") > LARGE_INLINE_BYTES;
+  const notesLarge = Buffer.byteLength(rawNotes, "utf8") > LARGE_INLINE_BYTES;
+  const spillToFile = Boolean(externalBody || goalLarge || notesLarge);
+
+  return withTxnLock(stateDir, (paths) => {
+    const capsulePath = path.join(paths.handoffsDir, `${id}.json`);
+    const prevCapsule = readJsonSafe(capsulePath);
+    let bodyFile = null;
+    let bodySha256 = null;
+    let goal = goalInput;
+    let notes = rawNotes;
+    if (spillToFile) {
+      const sections = [];
+      if (goalLarge) sections.push(`## Goal\n\n${goalInput}`);
+      if (notesLarge) sections.push(`## Notes\n\n${rawNotes}`);
+      if (externalBody) sections.push(externalBody.trimEnd());
+      const fileBody = sections.join("\n\n").trimEnd() + "\n";
+      bodySha256 = sha256Hex(fileBody);
+      // Immutable content-addressed artifact path guarantees an interrupted rewrite never
+      // corrupts or invalidates the previously committed handoff capsule.
+      const relPath = `handoffs/${id.slice(0, 120)}.${bodySha256.slice(0, 12)}.md`;
+      const absBody = path.join(stateDir, relPath);
+      atomicWriteFile(absBody, fileBody);
+      try {
+        fs.chmodSync(absBody, 0o600);
+      } catch {
+        // ignore on Windows
+      }
+      bodyFile = relPath;
+      if (goalLarge) {
+        goal = `${truncateUtf8OneLine(goalInput, 240)} [see ${relPath}]`;
+      }
+      if (notesLarge) {
+        notes = `See ${relPath}`;
+      }
+    }
+    const capsule = {
+      schemaVersion: 1,
+      id,
+      fromAgent,
+      toAgent,
+      mode,
+      commitSha,
+      goal,
+      files,
+      failedHypotheses,
+      verifyCmd,
+      notes,
+      ...(bodyFile ? { bodyFile, bodySha256 } : {}),
+      createdAt: nowIso(),
+    };
+    if (typeof preCommitFence === "function") {
+      preCommitFence({ capsulePath, capsule, prevCapsule });
+    }
+    atomicWriteJson(capsulePath, capsule);
+    if (
+      prevCapsule?.bodyFile &&
+      prevCapsule.bodyFile !== bodyFile &&
+      SAFE_STATE_ARTIFACT_RE.test(prevCapsule.bodyFile) &&
+      prevCapsule.bodyFile.startsWith("handoffs/")
+    ) {
+      const oldAbs = path.join(stateDir, prevCapsule.bodyFile);
+      try {
+        const st = fs.lstatSync(oldAbs);
+        if (!st.isSymbolicLink() && st.isFile()) fs.unlinkSync(oldAbs);
+      } catch {
+        // Best-effort post-commit cleanup of superseded versioned body.
+      }
+    }
+    logEvent(paths, "handoff_written", {
+      id,
+      fromAgent,
+      toAgent,
+      mode,
+      commitSha,
+      ...(bodyFile ? { bodyFile } : {}),
+    });
+    return capsule;
+  });
+}
+
 function cmdHandoff(subcmd, flags) {
   const cwd = getStringFlag(flags, "cwd")
     ? path.resolve(getStringFlag(flags, "cwd"))
@@ -2261,63 +2359,18 @@ function cmdHandoff(subcmd, flags) {
       getStringFlag(flags, "sha") ||
       (headRes.status === 0 ? headRes.stdout : null);
 
-    const goalLarge = Buffer.byteLength(goalInput, "utf8") > LARGE_INLINE_BYTES;
-    const notesLarge = Buffer.byteLength(rawNotes, "utf8") > LARGE_INLINE_BYTES;
-    const spillToFile = Boolean(externalBody || goalLarge || notesLarge);
-
-    const record = withTxnLock(stateDir, (paths) => {
-      let bodyFile = null;
-      let bodySha256 = null;
-      let goal = goalInput;
-      let notes = rawNotes;
-      if (spillToFile) {
-        const relPath = `handoffs/${id}.md`;
-        const sections = [];
-        if (goalLarge) sections.push(`## Goal\n\n${goalInput}`);
-        if (notesLarge) sections.push(`## Notes\n\n${rawNotes}`);
-        if (externalBody) sections.push(externalBody.trimEnd());
-        const fileBody = sections.join("\n\n").trimEnd() + "\n";
-        const absBody = path.join(paths.handoffsDir, `${id}.md`);
-        atomicWriteFile(absBody, fileBody);
-        try {
-          fs.chmodSync(absBody, 0o600);
-        } catch {
-          // ignore on Windows
-        }
-        bodyFile = relPath;
-        bodySha256 = sha256Hex(fileBody);
-        if (goalLarge) {
-          goal = `${truncateUtf8OneLine(goalInput, 240)} [see ${relPath}]`;
-        }
-        if (notesLarge) {
-          notes = `See ${relPath}`;
-        }
-      }
-      const capsule = {
-        schemaVersion: 1,
-        id,
-        fromAgent,
-        toAgent,
-        mode,
-        commitSha,
-        goal,
-        files,
-        failedHypotheses,
-        verifyCmd,
-        notes,
-        ...(bodyFile ? { bodyFile, bodySha256 } : {}),
-        createdAt: nowIso(),
-      };
-      atomicWriteJson(path.join(paths.handoffsDir, `${id}.json`), capsule);
-      logEvent(paths, "handoff_written", {
-        id,
-        fromAgent,
-        toAgent,
-        mode,
-        commitSha,
-        ...(bodyFile ? { bodyFile } : {}),
-      });
-      return capsule;
+    const record = writeHandoffRecord(stateDir, {
+      id,
+      fromAgent,
+      toAgent,
+      mode,
+      commitSha,
+      goalInput,
+      files,
+      failedHypotheses,
+      verifyCmd,
+      rawNotes,
+      externalBody,
     });
 
     const emitted = record.bodyFile
@@ -3531,6 +3584,7 @@ export {
   validateReviewEvent,
   readReviewsStrict,
   recordReview,
+  writeHandoffRecord,
   resolveCommitSha,
   parseArgs,
   parseBool,

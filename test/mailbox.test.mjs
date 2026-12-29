@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, rmSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { inbox, post, receive } from '../skills/agent-coop/scripts/mailbox.mjs';
+import { inbox, post, readVerifiedMessageBody, receive } from '../skills/agent-coop/scripts/mailbox.mjs';
 
 function sandbox(t) {
   const dir = mkdtempSync(join(tmpdir(), 'mail-test-'));
@@ -44,4 +44,46 @@ test('a waiting reader wakes on a targeted event and does not send an acknowledg
   setTimeout(()=>post(dir,ask),40);
   assert.equal((await pending).events[0].id, 'q');
   assert.equal(inbox(dir,'claude').cursor,1);
+});
+
+test('regression: receive and inbox verify file-backed mailbox bodies and fail closed on tampering, deletion, or unpaired metadata', async t => {
+  const dir = sandbox(t);
+  const posted = post(dir, {
+    id: 'msg-verified',
+    topic: 'integrity',
+    from: 'claude',
+    to: 'grok',
+    kind: 'question',
+    body: '# Full Question\n\nVerified payload body.\n',
+  });
+  const got = await receive(dir, 'grok', 0, 0);
+  assert.equal(got.events.length, 1);
+  assert.equal(got.events[0].bodyPath, join(dir, 'messages', 'msg-verified.md'));
+  const readBack = readVerifiedMessageBody(dir, got.events[0]);
+  assert.match(readBack.body, /Verified payload body/);
+
+  // Tampering with messages/msg-verified.md must fail closed on receive() and inbox().
+  const bodyFilePath = join(dir, 'messages', 'msg-verified.md');
+  const origBody = readFileSync(bodyFilePath, 'utf8');
+  writeFileSync(bodyFilePath, 'TAMPERED MAIL BODY\n', 'utf8');
+  await assert.rejects(() => receive(dir, 'grok', 0, 0), /ARTIFACT_INTEGRITY_ERROR/);
+  assert.throws(() => inbox(dir, 'grok', 0), /ARTIFACT_INTEGRITY_ERROR/);
+
+  // Deleting messages/msg-verified.md must also fail closed.
+  unlinkSync(bodyFilePath);
+  await assert.rejects(() => receive(dir, 'grok', 0, 0), /ARTIFACT_INTEGRITY_ERROR/);
+
+  // Restoring the original body restores verified reads.
+  writeFileSync(bodyFilePath, origBody, 'utf8');
+  assert.equal((await receive(dir, 'grok', 0, 0)).events[0].id, 'msg-verified');
+
+  // Unpaired bodyFile without bodySha256 fails closed.
+  appendFileSync(
+    join(dir, 'mail.jsonl'),
+    JSON.stringify({
+      id: 'msg-unpaired', topic: 'integrity2', from: 'claude', to: 'grok', kind: 'status',
+      text: 'bad [file: messages/msg-verified.md]', bodyFile: 'messages/msg-verified.md', seq: 2, at: Date.now(),
+    }) + '\n',
+  );
+  await assert.rejects(() => receive(dir, 'grok', 0, 0), /ARTIFACT_INTEGRITY_ERROR/);
 });

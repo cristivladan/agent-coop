@@ -1931,7 +1931,8 @@ test("regression: large reviews, handoffs, and mailbox messages are written to f
     // Restore original report before subsequent assertions.
     fs.writeFileSync(revCombinedObj.reportPath, origCombinedReport, "utf8");
 
-    // 3. handoff write --body-file & large goal/notes auto-spill to handoffs/<id>.md; handoff read verifies SHA-256.
+    // 3. handoff write --body-file & automatic goal/notes spill use immutable versioned handoffs/<id>.<hash>.md; handoff read verifies SHA-256.
+    const { writeHandoffRecord } = await import("../skills/agent-coop/scripts/coop.mjs");
     const extHandoffFile = path.join(tmp, "handoff-body.md");
     fs.writeFileSync(extHandoffFile, "# Architecture Handoff\n\nLong context payload.\n", "utf8");
     const hw = runCoop(
@@ -1943,15 +1944,70 @@ test("regression: large reviews, handoffs, and mailbox messages are written to f
     );
     assert.equal(hw.status, 0, hw.stderr);
     const hwObj = JSON.parse(hw.stdout);
-    assert.equal(hwObj.bodyFile, "handoffs/h-large.md");
-    assert.equal(hwObj.bodyPath, path.join(stateDir, "handoffs", "h-large.md"));
+    assert.match(hwObj.bodyFile, /^handoffs\/h-large\.[0-9a-f]{12}\.md$/);
+    assert.equal(hwObj.bodyPath, path.join(stateDir, hwObj.bodyFile));
     const hr = runCoop(["handoff", "read", "--state-dir", stateDir, "--id", "h-large", "--json"], { cwd: repo });
     assert.equal(hr.status, 0, hr.stderr);
     const hrObj = JSON.parse(hr.stdout);
     assert.equal(hrObj.bodyPath, hwObj.bodyPath);
     assert.match(hrObj.body, /Long context payload/);
 
-    // Tampering with handoffs/h-large.md fails closed with exit 4 (ARTIFACT_INTEGRITY_ERROR).
+    // 3b. Automatic spill for large --goal (> 512 B) and large --notes (> 512 B) WITHOUT --body-file.
+    const bigGoal = "AUTO_GOAL_START " + "goal-clause ".repeat(60) + "AUTO_GOAL_END";
+    const bigNotes = "AUTO_NOTES_START " + "note-clause ".repeat(60) + "AUTO_NOTES_END";
+    const hwSpill = runCoop(
+      [
+        "handoff", "write", "--state-dir", stateDir, "--id", "h-autospill",
+        "--from", "antigravity", "--to", "codex", "--goal", bigGoal, "--notes", bigNotes, "--json",
+      ],
+      { cwd: repo }
+    );
+    assert.equal(hwSpill.status, 0, hwSpill.stderr);
+    const hwSpillObj = JSON.parse(hwSpill.stdout);
+    assert.match(hwSpillObj.bodyFile, /^handoffs\/h-autospill\.[0-9a-f]{12}\.md$/);
+    assert.ok(Buffer.byteLength(hwSpillObj.goal, "utf8") < 350, "spilled goal in JSON must stay compact");
+    assert.ok(hwSpillObj.notes.includes(hwSpillObj.bodyFile), "spilled notes in JSON must point to versioned file");
+    const hrSpill = runCoop(["handoff", "read", "--state-dir", stateDir, "--id", "h-autospill", "--json"], { cwd: repo });
+    assert.equal(hrSpill.status, 0, hrSpill.stderr);
+    const hrSpillObj = JSON.parse(hrSpill.stdout);
+    assert.match(hrSpillObj.body, /AUTO_GOAL_START[\s\S]*AUTO_GOAL_END/);
+    assert.match(hrSpillObj.body, /AUTO_NOTES_START[\s\S]*AUTO_NOTES_END/);
+
+    // 3c. Interrupted replacement of an existing handoff must NEVER corrupt the previously committed capsule/body digest.
+    const v1 = writeHandoffRecord(stateDir, {
+      id: "h-tx", fromAgent: "antigravity", toAgent: "codex", mode: "handoff", commitSha: headSha,
+      goalInput: "Version 1 handoff", externalBody: "VERSION_ONE_BODY_PAYLOAD\n",
+    });
+    const v1Abs = path.join(stateDir, v1.bodyFile);
+    assert.throws(
+      () => writeHandoffRecord(
+        stateDir,
+        {
+          id: "h-tx", fromAgent: "antigravity", toAgent: "codex", mode: "handoff", commitSha: headSha,
+          goalInput: "Version 2 handoff", externalBody: "VERSION_TWO_BODY_PAYLOAD\n",
+        },
+        () => { throw new Error("simulated crash before capsule JSON commit"); }
+      ),
+      /simulated crash before capsule JSON commit/
+    );
+    // Version 1 must still read cleanly with verified digest!
+    const afterCrash = runCoop(["handoff", "read", "--state-dir", stateDir, "--id", "h-tx", "--json"], { cwd: repo });
+    assert.equal(afterCrash.status, 0, afterCrash.stderr);
+    assert.match(JSON.parse(afterCrash.stdout).body, /VERSION_ONE_BODY_PAYLOAD/);
+    assert.equal(fs.existsSync(v1Abs), true);
+
+    // Completing Version 2 commits the new body and cleans up superseded v1 artifact post-commit.
+    const v2 = writeHandoffRecord(stateDir, {
+      id: "h-tx", fromAgent: "antigravity", toAgent: "codex", mode: "handoff", commitSha: headSha,
+      goalInput: "Version 2 handoff", externalBody: "VERSION_TWO_BODY_PAYLOAD\n",
+    });
+    assert.notEqual(v2.bodyFile, v1.bodyFile);
+    const afterCommit = runCoop(["handoff", "read", "--state-dir", stateDir, "--id", "h-tx", "--json"], { cwd: repo });
+    assert.equal(afterCommit.status, 0, afterCommit.stderr);
+    assert.match(JSON.parse(afterCommit.stdout).body, /VERSION_TWO_BODY_PAYLOAD/);
+    assert.equal(fs.existsSync(v1Abs), false, "superseded versioned body should be cleaned up post-commit");
+
+    // Tampering with handoffs/h-large.<hash>.md fails closed with exit 4 (ARTIFACT_INTEGRITY_ERROR).
     fs.writeFileSync(hwObj.bodyPath, "tampered content\n", "utf8");
     const hrTampered = runCoop(["handoff", "read", "--state-dir", stateDir, "--id", "h-large"], { cwd: repo });
     assert.equal(hrTampered.status, 4);

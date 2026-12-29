@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -233,4 +233,77 @@ test('mergeSnapshots respects owner authority for released claims and detects cr
   assert.equal(isSyncedRelPath('messages/msg-123.md'), true);
   assert.equal(isSyncedRelPath('reviews/../secret.md'), false);
   assert.equal(isSyncedRelPath('wake/reviews/audit.sessions.json'), false);
+});
+
+test('regression: coop-sync transfers markdown artifacts across nodes and fails closed on symlinks escaping stateDir', () => {
+  const env = setupTwoMachines();
+  try {
+    const stateA = stateDirOf(env.pcA);
+    const stateB = stateDirOf(env.pcB);
+    const headA = git(env.pcA, 'rev-parse', 'HEAD');
+
+    // 1. Real markdown artifacts (review report, handoff body, mailbox body) sync cleanly to Machine B.
+    const bigReview = 'SYNC_REVIEW_BODY ' + 'evidence '.repeat(80);
+    assert.equal(
+      runCoop(env.pcA, [
+        'review', 'record', '--agent', 'codex', '--author', 'antigravity',
+        '--sha', headA, '--verdict', 'approve', '--summary', bigReview,
+      ], { AGENT_COOP_NODE: 'win-laptop' }).status,
+      0,
+    );
+    const bigGoal = 'SYNC_HANDOFF_BODY ' + 'detail '.repeat(80);
+    assert.equal(
+      runCoop(env.pcA, [
+        'handoff', 'write', '--id', 'h-sync-md', '--from', 'antigravity', '--to', 'codex',
+        '--goal', bigGoal,
+      ], { AGENT_COOP_NODE: 'win-laptop' }).status,
+      0,
+    );
+    mkdirSync(join(stateA, 'messages'), { recursive: true });
+    writeFileSync(join(stateA, 'messages', 'msg-sync.md'), 'SYNC_MAIL_BODY\n');
+
+    const pushed = syncState({ cwd: env.pcA, stateDir: stateA, remote: 'origin', nodeId: 'win-laptop' });
+    assert.equal(pushed.pushed, true);
+    syncState({ cwd: env.pcB, stateDir: stateB, remote: 'origin', nodeId: 'mac-mini' });
+    assert.equal(readFileSync(join(stateB, 'messages', 'msg-sync.md'), 'utf8'), 'SYNC_MAIL_BODY\n');
+    const handoffReadB = runCoop(env.pcB, ['handoff', 'read', '--id', 'h-sync-md', '--json'], { AGENT_COOP_NODE: 'mac-mini' });
+    assert.equal(handoffReadB.status, 0, handoffReadB.stderr);
+    assert.match(JSON.parse(handoffReadB.stdout).body, /SYNC_HANDOFF_BODY/);
+
+    // 2. External symlink/junction planted under stateDir must fail closed and NEVER leak secret into refs/coop/state.
+    const externalDir = join(env.root, 'outside-secrets');
+    mkdirSync(externalDir, { recursive: true });
+    const secretFile = join(externalDir, 'secret.md');
+    writeFileSync(secretFile, 'TOP_SECRET_OUTSIDE_STATE_DIR\n');
+
+    let plantedFileSymlink = false;
+    try {
+      symlinkSync(secretFile, join(stateA, 'reviews', 'leaked.md'), 'file');
+      plantedFileSymlink = true;
+    } catch {
+      // On Windows without Developer Mode / symlink privilege, test directory junction on messages/ instead.
+      rmSync(join(stateA, 'messages'), { recursive: true, force: true });
+      symlinkSync(externalDir, join(stateA, 'messages'), 'junction');
+    }
+
+    assert.throws(
+      () => syncState({ cwd: env.pcA, stateDir: stateA, remote: 'origin', nodeId: 'win-laptop' }),
+      /Unsafe symlink|escapes state directory/,
+    );
+    const remoteTree = git(env.bare, 'ls-tree', '-r', '--name-only', STATE_REF);
+    assert.equal(remoteTree.includes('reviews/leaked.md'), false, 'symlinked review file must never reach remote state ref');
+    assert.equal(remoteTree.includes('messages/secret.md'), false, 'junctioned external file must never reach remote state ref');
+    if (plantedFileSymlink) {
+      // Also verify directory junction is rejected even on platforms supporting file symlinks.
+      rmSync(join(stateA, 'reviews', 'leaked.md'), { force: true });
+      rmSync(join(stateA, 'messages'), { recursive: true, force: true });
+      symlinkSync(externalDir, join(stateA, 'messages'), process.platform === 'win32' ? 'junction' : 'dir');
+      assert.throws(
+        () => syncState({ cwd: env.pcA, stateDir: stateA, remote: 'origin', nodeId: 'win-laptop' }),
+        /Unsafe symlink|escapes state directory/,
+      );
+    }
+  } finally {
+    rmSync(env.root, { recursive: true, force: true });
+  }
 });
