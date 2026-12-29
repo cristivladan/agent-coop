@@ -1931,7 +1931,8 @@ test("regression: large reviews, handoffs, and mailbox messages are written to f
     // Restore original report before subsequent assertions.
     fs.writeFileSync(revCombinedObj.reportPath, origCombinedReport, "utf8");
 
-    // 3. handoff write --body-file & large goal/notes auto-spill to handoffs/<id>.md; handoff read verifies SHA-256.
+    // 3. handoff write --body-file & automatic goal/notes spill use immutable versioned handoffs/<id>.<hash>.md; handoff read verifies SHA-256.
+    const { writeHandoffRecord } = await import("../skills/agent-coop/scripts/coop.mjs");
     const extHandoffFile = path.join(tmp, "handoff-body.md");
     fs.writeFileSync(extHandoffFile, "# Architecture Handoff\n\nLong context payload.\n", "utf8");
     const hw = runCoop(
@@ -1943,15 +1944,167 @@ test("regression: large reviews, handoffs, and mailbox messages are written to f
     );
     assert.equal(hw.status, 0, hw.stderr);
     const hwObj = JSON.parse(hw.stdout);
-    assert.equal(hwObj.bodyFile, "handoffs/h-large.md");
-    assert.equal(hwObj.bodyPath, path.join(stateDir, "handoffs", "h-large.md"));
+    assert.match(hwObj.bodyFile, /^handoffs\/h-large\.[0-9a-f]{8}\.[0-9a-f]{12}\.md$/);
+    assert.equal(hwObj.bodyPath, path.join(stateDir, hwObj.bodyFile));
     const hr = runCoop(["handoff", "read", "--state-dir", stateDir, "--id", "h-large", "--json"], { cwd: repo });
     assert.equal(hr.status, 0, hr.stderr);
     const hrObj = JSON.parse(hr.stdout);
     assert.equal(hrObj.bodyPath, hwObj.bodyPath);
     assert.match(hrObj.body, /Long context payload/);
 
-    // Tampering with handoffs/h-large.md fails closed with exit 4 (ARTIFACT_INTEGRITY_ERROR).
+    // 3b. Automatic spill for large --goal (> 512 B) and large --notes (> 512 B) WITHOUT --body-file.
+    const bigGoal = "AUTO_GOAL_START " + "goal-clause ".repeat(60) + "AUTO_GOAL_END";
+    const bigNotes = "AUTO_NOTES_START " + "note-clause ".repeat(60) + "AUTO_NOTES_END";
+    const hwSpill = runCoop(
+      [
+        "handoff", "write", "--state-dir", stateDir, "--id", "h-autospill",
+        "--from", "antigravity", "--to", "codex", "--goal", bigGoal, "--notes", bigNotes, "--json",
+      ],
+      { cwd: repo }
+    );
+    assert.equal(hwSpill.status, 0, hwSpill.stderr);
+    const hwSpillObj = JSON.parse(hwSpill.stdout);
+    assert.match(hwSpillObj.bodyFile, /^handoffs\/h-autospill\.[0-9a-f]{8}\.[0-9a-f]{12}\.md$/);
+    assert.ok(Buffer.byteLength(hwSpillObj.goal, "utf8") < 350, "spilled goal in JSON must stay compact");
+    assert.ok(hwSpillObj.notes.includes(hwSpillObj.bodyFile), "spilled notes in JSON must point to versioned file");
+    const hrSpill = runCoop(["handoff", "read", "--state-dir", stateDir, "--id", "h-autospill", "--json"], { cwd: repo });
+    assert.equal(hrSpill.status, 0, hrSpill.stderr);
+    const hrSpillObj = JSON.parse(hrSpill.stdout);
+    assert.match(hrSpillObj.body, /AUTO_GOAL_START[\s\S]*AUTO_GOAL_END/);
+    assert.match(hrSpillObj.body, /AUTO_NOTES_START[\s\S]*AUTO_NOTES_END/);
+
+    // 3c. Interrupted replacement of an existing handoff must NEVER corrupt the previously committed capsule/body digest.
+    const v1 = writeHandoffRecord(stateDir, {
+      id: "h-tx", fromAgent: "antigravity", toAgent: "codex", mode: "handoff", commitSha: headSha,
+      goalInput: "Version 1 handoff", externalBody: "VERSION_ONE_BODY_PAYLOAD\n",
+    });
+    const v1Abs = path.join(stateDir, v1.bodyFile);
+    assert.throws(
+      () => writeHandoffRecord(
+        stateDir,
+        {
+          id: "h-tx", fromAgent: "antigravity", toAgent: "codex", mode: "handoff", commitSha: headSha,
+          goalInput: "Version 2 handoff", externalBody: "VERSION_TWO_BODY_PAYLOAD\n",
+        },
+        () => { throw new Error("simulated crash before capsule JSON commit"); }
+      ),
+      /simulated crash before capsule JSON commit/
+    );
+    // Version 1 must still read cleanly with verified digest!
+    const afterCrash = runCoop(["handoff", "read", "--state-dir", stateDir, "--id", "h-tx", "--json"], { cwd: repo });
+    assert.equal(afterCrash.status, 0, afterCrash.stderr);
+    assert.match(JSON.parse(afterCrash.stdout).body, /VERSION_ONE_BODY_PAYLOAD/);
+    assert.equal(fs.existsSync(v1Abs), true);
+
+    // Completing Version 2 commits the new body and cleans up superseded v1 artifact post-commit.
+    const v2 = writeHandoffRecord(stateDir, {
+      id: "h-tx", fromAgent: "antigravity", toAgent: "codex", mode: "handoff", commitSha: headSha,
+      goalInput: "Version 2 handoff", externalBody: "VERSION_TWO_BODY_PAYLOAD\n",
+    });
+    assert.notEqual(v2.bodyFile, v1.bodyFile);
+    const afterCommit = runCoop(["handoff", "read", "--state-dir", stateDir, "--id", "h-tx", "--json"], { cwd: repo });
+    assert.equal(afterCommit.status, 0, afterCommit.stderr);
+    assert.match(JSON.parse(afterCommit.stdout).body, /VERSION_TWO_BODY_PAYLOAD/);
+    assert.equal(fs.existsSync(v1Abs), false, "superseded versioned body should be cleaned up post-commit");
+
+    // 3d. Two distinct long (> 120 char) handoff IDs sharing the exact same 120-char prefix and identical body
+    // MUST NOT share an artifact file or delete each other's body on rewrite.
+    const sharedPrefix = "h-" + "p".repeat(122);
+    const longIdA = `${sharedPrefix}-alpha`;
+    const longIdB = `${sharedPrefix}-bravo`;
+    const identicalBody = "SHARED_LONG_ID_BODY_CONTENT\n";
+    const longA1 = writeHandoffRecord(stateDir, {
+      id: longIdA, fromAgent: "antigravity", toAgent: "codex", mode: "handoff", commitSha: headSha,
+      goalInput: "Long ID A v1", externalBody: identicalBody,
+    });
+    const longB1 = writeHandoffRecord(stateDir, {
+      id: longIdB, fromAgent: "antigravity", toAgent: "codex", mode: "handoff", commitSha: headSha,
+      goalInput: "Long ID B v1", externalBody: identicalBody,
+    });
+    assert.notEqual(longA1.bodyFile, longB1.bodyFile, "distinct long IDs must produce distinct artifact filenames");
+    // Rewrite A with different body -> must NOT affect B's committed body.
+    writeHandoffRecord(stateDir, {
+      id: longIdA, fromAgent: "antigravity", toAgent: "codex", mode: "handoff", commitSha: headSha,
+      goalInput: "Long ID A v2", externalBody: "UPDATED_LONG_ID_A_BODY\n",
+    });
+    const readLongB = runCoop(["handoff", "read", "--state-dir", stateDir, "--id", longIdB, "--json"], { cwd: repo });
+    assert.equal(readLongB.status, 0, readLongB.stderr);
+    assert.match(JSON.parse(readLongB.stdout).body, /SHARED_LONG_ID_BODY_CONTENT/);
+
+    // 3e. Symlinked/junctioned handoffs directory pointing outside stateDir MUST fail closed (exit 4)
+    // without writing or deleting any external sentinel file during write or superseded-body cleanup.
+    const symlinkState = path.join(tmp, "state-symlink-handoffs");
+    assert.equal(runCoop(["init", "--state-dir", symlinkState], { cwd: repo }).status, 0);
+    const externalDir = path.join(tmp, "external-handoff-victim");
+    fs.mkdirSync(externalDir, { recursive: true });
+    const victimFile = path.join(externalDir, "victim.md");
+    fs.writeFileSync(victimFile, "EXTERNAL_VICTIM_DO_NOT_DELETE\n", "utf8");
+    fs.writeFileSync(
+      path.join(externalDir, "h-victim.json"),
+      JSON.stringify({ id: "h-victim", bodyFile: "handoffs/victim.md", bodySha256: "a".repeat(64) }),
+      "utf8"
+    );
+    fs.rmSync(path.join(symlinkState, "handoffs"), { recursive: true, force: true });
+    fs.symlinkSync(externalDir, path.join(symlinkState, "handoffs"), process.platform === "win32" ? "junction" : "dir");
+    const symWrite = runCoop(
+      [
+        "handoff", "write", "--state-dir", symlinkState, "--id", "h-victim",
+        "--from", "antigravity", "--to", "codex", "--goal", "Rewrite victim", "--body-file", extHandoffFile,
+      ],
+      { cwd: repo }
+    );
+    assert.equal(symWrite.status, 4);
+    assert.match(symWrite.stderr, /ARTIFACT_INTEGRITY_ERROR/);
+    assert.equal(fs.readFileSync(victimFile, "utf8"), "EXTERNAL_VICTIM_DO_NOT_DELETE\n", "external victim file must never be deleted or modified");
+
+    // 3f. Legacy-name collision: a legacy handoff whose ID equals the exact generated versioned stem
+    // MUST NOT have its committed .md body overwritten when a new handoff collides with that stem.
+    const { createHash } = await import("node:crypto");
+    const newId = "h-collide";
+    const newBody = "NEW_COLLIDING_HANDOFF_BODY\n";
+    const newIdHash = createHash("sha256").update(newId, "utf8").digest("hex").slice(0, 8);
+    const newBodyHash12 = createHash("sha256").update(newBody, "utf8").digest("hex").slice(0, 12);
+    const legacyId = `${newId}.${newIdHash}.${newBodyHash12}`;
+    const legacyBody = "LEGACY_COMMITTED_BODY_MUST_SURVIVE\n";
+    const legacyBodySha = createHash("sha256").update(legacyBody, "utf8").digest("hex");
+    const legacyRelPath = `handoffs/${legacyId}.md`;
+    fs.writeFileSync(path.join(stateDir, legacyRelPath), legacyBody, "utf8");
+    fs.writeFileSync(
+      path.join(stateDir, "handoffs", `${legacyId}.json`),
+      JSON.stringify({
+        schemaVersion: 1, id: legacyId, fromAgent: "antigravity", toAgent: "codex", mode: "handoff",
+        commitSha: headSha, goal: "Legacy handoff", files: [], failedHypotheses: [], verifyCmd: "", notes: "",
+        bodyFile: legacyRelPath, bodySha256: legacyBodySha, createdAt: new Date().toISOString(),
+      }),
+      "utf8"
+    );
+    // Even an interrupted write of h-collide must not overwrite legacyRelPath!
+    assert.throws(
+      () => writeHandoffRecord(
+        stateDir,
+        { id: newId, fromAgent: "antigravity", toAgent: "codex", mode: "handoff", commitSha: headSha, goalInput: "New colliding", externalBody: newBody },
+        () => { throw new Error("abort before commit"); }
+      ),
+      /abort before commit/
+    );
+    const legacyAfterAbort = runCoop(["handoff", "read", "--state-dir", stateDir, "--id", legacyId, "--json"], { cwd: repo });
+    assert.equal(legacyAfterAbort.status, 0, legacyAfterAbort.stderr);
+    assert.equal(JSON.parse(legacyAfterAbort.stdout).body, legacyBody);
+
+    // Committing h-collide allocates a distinct non-colliding .md artifact and preserves the legacy capsule intact.
+    const committedNew = writeHandoffRecord(stateDir, {
+      id: newId, fromAgent: "antigravity", toAgent: "codex", mode: "handoff", commitSha: headSha,
+      goalInput: "New colliding", externalBody: newBody,
+    });
+    assert.notEqual(committedNew.bodyFile, legacyRelPath, "colliding handoff must allocate a distinct immutable path");
+    const legacyAfterCommit = runCoop(["handoff", "read", "--state-dir", stateDir, "--id", legacyId, "--json"], { cwd: repo });
+    assert.equal(legacyAfterCommit.status, 0, legacyAfterCommit.stderr);
+    assert.equal(JSON.parse(legacyAfterCommit.stdout).body, legacyBody);
+    const newReadBack = runCoop(["handoff", "read", "--state-dir", stateDir, "--id", newId, "--json"], { cwd: repo });
+    assert.equal(newReadBack.status, 0, newReadBack.stderr);
+    assert.equal(JSON.parse(newReadBack.stdout).body, newBody);
+
+    // Tampering with handoffs/h-large.<idhash>.<hash>.md fails closed with exit 4 (ARTIFACT_INTEGRITY_ERROR).
     fs.writeFileSync(hwObj.bodyPath, "tampered content\n", "utf8");
     const hrTampered = runCoop(["handoff", "read", "--state-dir", stateDir, "--id", "h-large"], { cwd: repo });
     assert.equal(hrTampered.status, 4);
