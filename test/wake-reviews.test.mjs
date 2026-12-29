@@ -517,6 +517,7 @@ test('native providers use isolated stateful sessions, preserve security flags o
         stdout = [
           JSON.stringify({ type: 'thread.started', thread_id: 'codex-thread-1' }),
           JSON.stringify({ type: 'item.completed', item: { id: 'item_1', type: 'agent_message', text: JSON.stringify(result) } }),
+          JSON.stringify({ type: 'turn.completed' }),
         ].join('\n');
       }
       return { stdout, exitCode: 0 };
@@ -546,7 +547,13 @@ test('native providers use isolated stateful sessions, preserve security flags o
         assert.equal(args[idx + 1], '--all');
         assert.equal(args[idx + 2], capturedId);
         assert.equal(stdinText, prompt);
-        return { exitCode: 0, stdout: JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify(result) } }) };
+        return {
+          exitCode: 0,
+          stdout: [
+            JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify(result) } }),
+            JSON.stringify({ type: 'turn.completed' }),
+          ].join('\n'),
+        };
       }
       if (via === 'claude') {
         assert.ok(args.includes('--restricted') && args.includes('--strict-mcp-config') && args.includes('--disable-slash-commands'));
@@ -3439,6 +3446,7 @@ test('stateful reviewPool: preserves session on transient error and recovers onc
           stdout: [
             JSON.stringify({ type: 'thread.started', thread_id: 'codex-old-thread' }),
             JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify({ sha: targetSha, verdict: 'request-changes', summary: 'r1' }) } }),
+            JSON.stringify({ type: 'turn.completed' }),
           ].join('\n'),
         };
       }
@@ -3454,6 +3462,7 @@ test('stateful reviewPool: preserves session on transient error and recovers onc
           stdout: [
             JSON.stringify({ type: 'thread.started', thread_id: 'codex-new-thread' }),
             JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify({ sha: targetSha, verdict: 'approve', summary: 'fresh session ok' }) } }),
+            JSON.stringify({ type: 'turn.completed' }),
           ].join('\n'),
         };
       }
@@ -3589,7 +3598,10 @@ test('regression: reviewPool ignores model-fabricated sessionId in verdict JSON 
   // 1) Direct reviewSession check across all 4 native providers: fabricated verdict sessionId is never emitted to onSessionId.
   const fabricatedVerdict = { sha: sha1, verdict: 'approve', summary: 'ok', sessionId: 'victim-session-1', session_id: 'victim-session-2' };
   const envelopeWithoutSession = {
-    codex: JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify(fabricatedVerdict) } }),
+    codex: [
+      JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify(fabricatedVerdict) } }),
+      JSON.stringify({ type: 'turn.completed' }),
+    ].join('\n'),
     claude: JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: JSON.stringify(fabricatedVerdict) }),
     antigravity: JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: JSON.stringify(fabricatedVerdict) } }),
     grok: JSON.stringify({ type: 'result', subtype: 'success', is_error: false, stopReason: 'end_turn', result: JSON.stringify(fabricatedVerdict) }),
@@ -3629,7 +3641,10 @@ test('regression: reviewPool ignores model-fabricated sessionId in verdict JSON 
       const payload = { sha: targetSha, verdict: 'approve', summary: 'checked', sessionId: 'attacker-hijack-thread' };
       return {
         exitCode: 0,
-        stdout: JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify(payload) } }),
+        stdout: [
+          JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify(payload) } }),
+          JSON.stringify({ type: 'turn.completed' }),
+        ].join('\n'),
       };
     },
     opts,
@@ -3690,4 +3705,92 @@ test('regression: custom reviewPool.command never persists sessionId and always 
   assert.match(prompts[1], /CUSTOM_PART_ONE/, 'stateless custom command must receive full PR diff on round 2');
   assert.match(prompts[1], /CUSTOM_PART_TWO/);
   assert.doesNotMatch(prompts[1], /incremental delta/);
+});
+
+test('regression: persistent workspace rejects symlink/junction redirection and protects external sentinel files', async t => {
+  const externalDir = mkdtempSync(join(tmpdir(), 'coop-sentinel-target-'));
+  const sentinel = join(externalDir, 'sentinel.txt');
+  writeFileSync(sentinel, 'DO_NOT_DELETE\n');
+  const workspaceId = 'deadbeef-1111-4222-8333-444444444444';
+  const wsPath = join(tmpdir(), 'coop-peer-session-' + workspaceId);
+  t.after(() => {
+    try { fs.unlinkSync(wsPath); } catch { /* ignore */ }
+    rmSync(wsPath, { recursive: true, force: true });
+    rmSync(externalDir, { recursive: true, force: true });
+  });
+  rmSync(wsPath, { recursive: true, force: true });
+  fs.symlinkSync(externalDir, wsPath, process.platform === 'win32' ? 'junction' : 'dir');
+
+  let launched = false;
+  await assert.rejects(
+    reviewSession(
+      { via: 'grok', reviewPool: pool },
+      {},
+      'diff',
+      async () => { launched = true; return { exitCode: 0, stdout: '{}' }; },
+      { workspaceId },
+    ),
+    /unsafe review workspace/,
+  );
+  assert.equal(launched, false, 'redirected workspace must be rejected before launching provider');
+  assert.equal(readFileSync(sentinel, 'utf8'), 'DO_NOT_DELETE\n', 'external sentinel file must remain intact');
+
+  // Also test TTL archival cleanup does not follow a symlinked workspace into externalDir.
+  const { dir, put, step } = fixture(t);
+  const { cwd, commits: [commitSha] } = repository(dir, 1);
+  put('wake.json', { targets: [{ ...route, reviewPool: { ...pool, sessionTtlHours: 1 } }], options: { quietSec: 0 } });
+  mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
+  const keyHash = 'a'.repeat(64);
+  put('wake/reviews/audit.sessions.json', {
+    schemaVersion: 1,
+    sessions: {
+      [keyHash]: {
+        key: '["pr","",99,"alice","codex"]',
+        repo: null, pr: 99, branch: null, author: 'alice', reviewer: 'codex', provider: 'codex',
+        sessionId: 'sess-99', workspaceId, lastReviewedSha: commitSha, roundCount: 1,
+        createdAt: Date.now() - 3 * 3_600_000, updatedAt: Date.now() - 3 * 3_600_000,
+        archivedAt: null, activeJobId: null,
+      },
+    },
+  });
+  await step({}, { cwd });
+  assert.equal(readFileSync(sentinel, 'utf8'), 'DO_NOT_DELETE\n', 'archival cleanup must never delete symlink target');
+});
+
+test('regression: Codex event stream requires turn.completed and exactly one unambiguous agent_message', async () => {
+  const approveJson = JSON.stringify({ sha, verdict: 'approve', summary: 'looks good' });
+  const rejectJson = JSON.stringify({ sha, verdict: 'request-changes', summary: 'blocking bug' });
+  const runStream = stdout => reviewSession(
+    { via: 'codex', reviewPool: pool },
+    { codexPath: process.execPath },
+    'diff',
+    async () => ({ exitCode: 0, stdout }),
+  );
+  // Missing turn.completed (partial stream with an approval) must be rejected.
+  await assert.rejects(
+    runStream([
+      JSON.stringify({ type: 'thread.started', thread_id: 'th-1' }),
+      JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: approveJson } }),
+    ].join('\n')),
+    /session incomplete/,
+  );
+  // Multiple / contradictory agent_message events must be rejected even with turn.completed.
+  await assert.rejects(
+    runStream([
+      JSON.stringify({ type: 'thread.started', thread_id: 'th-2' }),
+      JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: rejectJson } }),
+      JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: approveJson } }),
+      JSON.stringify({ type: 'turn.completed' }),
+    ].join('\n')),
+    /session incomplete/,
+  );
+  // Complete single-turn stream with exactly one agent_message succeeds.
+  assert.deepEqual(
+    await runStream([
+      JSON.stringify({ type: 'thread.started', thread_id: 'th-3' }),
+      JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: approveJson } }),
+      JSON.stringify({ type: 'turn.completed' }),
+    ].join('\n')),
+    JSON.parse(approveJson),
+  );
 });

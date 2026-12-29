@@ -1,9 +1,9 @@
 // Independent, opt-in PR reviews. No board text selects a command, cwd or reviewer.
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { readReviewsStrict, recordReview, validateReviewEvent } from './coop.mjs';
 import { spawnWithStdinTimeout } from './summon.mjs';
@@ -37,18 +37,65 @@ const normalizeBranch = raw => {
   return trimmed;
 };
 
+function isOwnedRealDir(dirPath) {
+  let st;
+  try { st = lstatSync(dirPath); } catch { return false; }
+  if (st.isSymbolicLink() || !st.isDirectory()) return false;
+  if (typeof process.getuid === 'function' && st.uid !== process.getuid()) return false;
+  try {
+    const realTmp = realpathSync(tmpdir());
+    const realDir = realpathSync(dirPath);
+    const rel = relative(realTmp, realDir);
+    if (!rel || rel.startsWith('..') || isAbsolute(rel) || rel.includes('/') || rel.includes('\\')) return false;
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+function ensureSafeSessionWorkspace(workspaceId) {
+  if (!validWorkspaceId(workspaceId)) throw new Error('invalid workspace id');
+  const dirPath = sessionWorkspaceDir(workspaceId);
+  try {
+    const st = lstatSync(dirPath);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error('unsafe review workspace');
+    }
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      mkdirSync(dirPath, { mode: 0o700 });
+    } else {
+      throw err;
+    }
+  }
+  if (!isOwnedRealDir(dirPath)) {
+    throw new Error('unsafe review workspace');
+  }
+  return dirPath;
+}
+
 function removeSessionWorkspace(workspaceId) {
   if (!validWorkspaceId(workspaceId)) return;
+  const dirPath = sessionWorkspaceDir(workspaceId);
+  if (!isOwnedRealDir(dirPath)) return;
   try {
-    rmSync(sessionWorkspaceDir(workspaceId), { recursive: true, force: true, maxRetries: 3 });
+    rmSync(dirPath, { recursive: true, force: true, maxRetries: 3 });
   } catch { /* Best-effort cleanup of temp workspace dir. */ }
 }
 
 function clearWorkspaceFiles(cwd) {
+  if (!isOwnedRealDir(cwd)) throw new Error('unsafe review workspace');
   let entries;
   try { entries = readdirSync(cwd); } catch { return; }
   for (const name of entries) {
-    rmSync(join(cwd, name), { recursive: true, force: true, maxRetries: 3 });
+    const full = join(cwd, name);
+    let st;
+    try { st = lstatSync(full); } catch { continue; }
+    if (st.isSymbolicLink()) {
+      unlinkSync(full);
+    } else {
+      rmSync(full, { recursive: true, force: true, maxRetries: 3 });
+    }
   }
 }
 
@@ -2687,11 +2734,13 @@ function parseCodexOutput(text, allowFence, resumeId) {
       }
       throw new Error('session incomplete');
     }
+    const completedTurns = parsedLines.filter(e => e?.type === 'turn.completed');
+    if (completedTurns.length !== 1) throw new Error('session incomplete');
     const started = parsedLines.find(e => e?.type === 'thread.started' && validSessionId(e.thread_id));
     const messages = parsedLines.filter(e => e?.type === 'item.completed'
       && e?.item?.type === 'agent_message' && typeof e.item.text === 'string');
-    if (!messages.length) throw new Error('session incomplete');
-    const raw = messages.at(-1).item.text;
+    if (messages.length !== 1) throw new Error('session incomplete');
+    const raw = messages[0].item.text;
     return {
       verdict: JSON.parse(unwrapFence(raw, allowFence)),
       sessionId: started ? started.thread_id.trim() : null,
@@ -2748,9 +2797,8 @@ export async function reviewSession(target, config, prompt, execute = spawnWithS
   const resumeId = validSessionId(sessionOpts?.sessionId) ? sessionOpts.sessionId.trim() : null;
   const persistentWorkspace = validWorkspaceId(sessionOpts?.workspaceId);
   const cwd = persistentWorkspace
-    ? sessionWorkspaceDir(sessionOpts.workspaceId)
+    ? ensureSafeSessionWorkspace(sessionOpts.workspaceId)
     : mkdtempSync(join(tmpdir(), 'coop-peer-'));
-  if (persistentWorkspace) mkdirSync(cwd, { recursive: true, mode: 0o700 });
   let command = pool.command;
   let stdinText = prompt;
   try {
