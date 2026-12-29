@@ -415,7 +415,6 @@ function maskCodeBrowserUrls(text) {
 const fullPrUrlPrefixRe = /(?:https?:\/\/(?:patch-diff\.githubusercontent\.com\/raw|[^/\s#?]+)|\bgithub\.com)\/([^/\s#?]+\/[^/\s#?]+)(?=\/pull\/\d+(?![A-Za-z0-9]))/gi;
 const pathSegStartRe = /^(?:[\p{L}\p{N}_@~+$%=(\[{\/-]|\.[\p{L}\p{N}_]|\.{1,2}\/|\.\.(?!\.)|[:!][\p{L}\p{N}_])/u;
 const cmdDotSegRe = /^\.(?!\.)/;
-const mdRefLinePrefixRe = /^ {0,3}(?:>(?: {0,4}|\t {0,3})|(?:[-+*]|\d{1,9}[.)])(?: {1,4}|\t {0,3}))*$/;
 const mdRefPrefixCharRe = /[ \t>0-9.*+)-]/;
 const mdHtmlType1StartRe = /^<(?:pre|script|style|textarea)(?:[ \t>]|$)/i;
 const mdHtmlType1EndRe = /<\/(?:pre|script|style|textarea)>/i;
@@ -426,8 +425,10 @@ const handoffFields = h => [
   [h.verifyCmd, true],
   [h.verify, true],
 ];
-function buildMdNonCodeLineStarts(str) {
-  const valid = new Set();
+function buildMdBlockContext(str) {
+  const validStarts = new Set();
+  const lineStarts = [];
+  const lineIsNonCode = [];
   const stack = [];
   const bqIndices = [];
   let firstEmpty = Infinity;
@@ -641,6 +642,7 @@ function buildMdNonCodeLineStarts(str) {
     return ln;
   };
   const tryConsumeLinkRefDef = (startPos, startEnd, startNext) => {
+    const extraLineStarts = [];
     let q = startPos + 1;
     let cEnd = startEnd;
     let cNext = startNext;
@@ -651,6 +653,7 @@ function buildMdNonCodeLineStarts(str) {
       if (q >= cEnd) {
         const nl = readContinuationLine(cNext);
         if (!nl) return null;
+        extraLineStarts.push(cNext);
         chars++;
         q = nl.pos;
         cEnd = nl.lineEnd;
@@ -684,6 +687,7 @@ function buildMdNonCodeLineStarts(str) {
     if (q >= cEnd) {
       const nl = readContinuationLine(cNext);
       if (!nl) return null;
+      extraLineStarts.push(cNext);
       q = nl.pos;
       cEnd = nl.lineEnd;
       cNext = nl.nextI;
@@ -728,10 +732,11 @@ function buildMdNonCodeLineStarts(str) {
       hadSep = true;
       q++;
     }
-    const parseTitleAt = (tPos, tEnd, tNext) => {
+    const parseTitleAt = (tPos, tEnd, tNext, initLineStarts) => {
       const openCh = str[tPos];
       const closeCh = openCh === '"' ? '"' : openCh === "'" ? "'" : openCh === '(' ? ')' : '';
       if (!closeCh || tPos < noTitleCloseUntil[openCh]) return null;
+      const titleLines = initLineStarts ? [...initLineStarts] : [];
       let p = tPos + 1;
       let e = tEnd;
       let nx = tNext;
@@ -742,6 +747,7 @@ function buildMdNonCodeLineStarts(str) {
             noTitleCloseUntil[openCh] = nx;
             return null;
           }
+          titleLines.push(nx);
           p = nl.pos;
           e = nl.lineEnd;
           nx = nl.nextI;
@@ -756,7 +762,7 @@ function buildMdNonCodeLineStarts(str) {
         if (ch === closeCh) {
           p++;
           while (p < e && (str[p] === ' ' || str[p] === '\t')) p++;
-          return p === e ? { nextI: nx } : null;
+          return p === e ? { nextI: nx, extraLineStarts: [...extraLineStarts, ...titleLines] } : null;
         }
         p++;
       }
@@ -764,17 +770,20 @@ function buildMdNonCodeLineStarts(str) {
     if (q === cEnd) {
       const nl = readContinuationLine(cNext);
       if (nl) {
-        const tRes = parseTitleAt(nl.pos, nl.lineEnd, nl.nextI);
+        const tRes = parseTitleAt(nl.pos, nl.lineEnd, nl.nextI, [cNext]);
         if (tRes) return tRes;
       }
-      return { nextI: cNext };
+      return { nextI: cNext, extraLineStarts };
     }
     if (!hadSep) return null;
-    return parseTitleAt(q, cEnd, cNext);
+    return parseTitleAt(q, cEnd, cNext, null);
   };
 
   while (i <= n) {
     const lineStart = i;
+    const li = lineStarts.length;
+    lineStarts.push(lineStart);
+    lineIsNonCode.push(false);
     const ln = matchContainersOnLine(lineStart);
     let { pos, col, spaces, matched } = ln;
     const { lineEnd, nextI } = ln;
@@ -873,7 +882,8 @@ function buildMdNonCodeLineStarts(str) {
         || Boolean(matchHtmlBlockStart(pos, lineEnd, inParagraph))
       );
       if (inParagraph && !startsBlock) {
-        if (spaces <= 3) valid.add(pos);
+        lineIsNonCode[li] = true;
+        if (spaces <= 3) validStarts.add(pos);
         firstEmpty = Infinity;
         inParagraph = true;
         i = nextI;
@@ -929,13 +939,12 @@ function buildMdNonCodeLineStarts(str) {
       break;
     }
 
-    if (spaces <= 3) valid.add(pos);
-
     if (pos >= lineEnd) {
       firstEmpty = firstNewList;
       inParagraph = false;
     } else if (spaces >= 4) {
       if (openedContainer || matched < stackLenBeforeTrim) inParagraph = false;
+      else if (inParagraph) lineIsNonCode[li] = true;
     } else {
       const openedFence = matchFenceOpen(pos, lineEnd);
       if (openedFence) {
@@ -948,33 +957,64 @@ function buildMdNonCodeLineStarts(str) {
             htmlBlock = { type: htmlType, depth: stack.length };
           }
           inParagraph = false;
-        } else if (lineInPara && !openedContainer && isSetextUnderline(pos, lineEnd)) {
-          inParagraph = false;
-        } else if (isThematicBreak(pos) || isAtxHeading(pos, lineEnd)) {
-          inParagraph = false;
-        } else if (!lineInPara && str[pos] === '[') {
-          const refDef = tryConsumeLinkRefDef(pos, lineEnd, nextI);
-          if (refDef) {
-            inParagraph = false;
-            i = refDef.nextI;
-            continue;
-          }
-          inParagraph = true;
         } else {
-          inParagraph = true;
+          lineIsNonCode[li] = true;
+          validStarts.add(pos);
+          if (lineInPara && !openedContainer && isSetextUnderline(pos, lineEnd)) {
+            inParagraph = false;
+          } else if (isThematicBreak(pos) || isAtxHeading(pos, lineEnd)) {
+            inParagraph = false;
+          } else if (!lineInPara && str[pos] === '[') {
+            const refDef = tryConsumeLinkRefDef(pos, lineEnd, nextI);
+            if (refDef) {
+              for (const ls of refDef.extraLineStarts) {
+                lineStarts.push(ls);
+                lineIsNonCode.push(true);
+              }
+              inParagraph = false;
+              i = refDef.nextI;
+              continue;
+            }
+            inParagraph = true;
+          } else {
+            inParagraph = true;
+          }
         }
       }
     }
     i = nextI;
   }
-  return valid;
+  return { validStarts, lineStarts, lineIsNonCode };
+}
+function lineIndexAt(lineStarts, idx) {
+  let lo = 0;
+  let hi = lineStarts.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (lineStarts[mid] <= idx) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo;
+}
+function allLinesNonCode(blocks, fromIdx, toIdx) {
+  const { lineStarts, lineIsNonCode } = blocks;
+  if (!lineStarts.length) return false;
+  const fromLine = lineIndexAt(lineStarts, fromIdx);
+  const toLine = lineIndexAt(lineStarts, toIdx);
+  for (let li = fromLine; li <= toLine; li++) {
+    if (!lineIsNonCode[li]) return false;
+  }
+  return true;
 }
 function isMdDestBeforeAt(str, pos, mdCtx = null) {
   let i = pos - 1;
   if (i >= 0 && str[i] === '<') i--;
   let j = i;
   while (j >= 0 && /\s/.test(str[j])) j--;
-  if (j >= 1 && str[j] === '(' && str[j - 1] === ']') return true;
+  if (j >= 1 && str[j] === '(' && str[j - 1] === ']') {
+    const blocks = mdCtx ? (mdCtx.blocks ??= buildMdBlockContext(str)) : buildMdBlockContext(str);
+    return allLinesNonCode(blocks, j, pos);
+  }
   let k = i;
   while (k >= 0 && (str[k] === ' ' || str[k] === '\t' || str[k] === '>')) k--;
   if (k >= 0 && (str[k] === '\n' || str[k] === '\r')) {
@@ -1008,10 +1048,8 @@ function isMdDestBeforeAt(str, pos, mdCtx = null) {
   let lineStart = open - 1;
   while (lineStart >= 0 && mdRefPrefixCharRe.test(str[lineStart])) lineStart--;
   if (lineStart >= 0 && str[lineStart] !== '\n' && str[lineStart] !== '\r') return false;
-  const prefix = str.slice(lineStart + 1, open);
-  if (mdRefLinePrefixRe.test(prefix)) return true;
-  const validStarts = mdCtx ? (mdCtx.validStarts ??= buildMdNonCodeLineStarts(str)) : buildMdNonCodeLineStarts(str);
-  return validStarts.has(open);
+  const blocks = mdCtx ? (mdCtx.blocks ??= buildMdBlockContext(str)) : buildMdBlockContext(str);
+  return blocks.validStarts.has(open) && allLinesNonCode(blocks, open, pos);
 }
 function isNonSentenceDotAt(str, dotIdx) {
   if (str[dotIdx] !== '.' || str[dotIdx + 1] === '.') return false;
@@ -1178,7 +1216,7 @@ function textPrNumbers(text, { includeBareHash = false, isCommand = false } = {}
   const pullScan = maskCodeBrowserUrls(text)
     .replace(fullPrUrlPrefixRe, '\u0001');
   const getPathToken = createPathTokenTracker(pullScan);
-  const mdCtx = { validStarts: null };
+  const mdCtx = { blocks: null };
   for (const m of pullScan.matchAll(/(?:\/|\b)pull\/(\d+)(?![A-Za-z0-9])/gi)) {
     const idx = m.index;
     const endIdx = idx + m[0].length;
@@ -1253,7 +1291,7 @@ function handoffMentionedRepos(h) {
       }
     }
     const pullScan = scanText.replace(fullPrUrlPrefixRe, '\u0001');
-    const mdCtx = { validStarts: null };
+    const mdCtx = { blocks: null };
     for (const m of pullScan.matchAll(/(?<![A-Za-z0-9_./-])\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)(?![A-Za-z0-9])/gi)) {
       if (isValidPullSuffixAt(pullScan, m.index + m[0].length, false, isCommand)) {
         repos.add(m[1].toLowerCase());
@@ -1276,7 +1314,7 @@ function handoffRelativeRepoNames(h) {
   for (const [field, isCommand] of handoffFields(h)) {
     if (typeof field !== 'string' || !field) continue;
     const pullScan = maskCodeBrowserUrls(field).replace(fullPrUrlPrefixRe, '\u0001');
-    const mdCtx = { validStarts: null };
+    const mdCtx = { blocks: null };
     for (const m of pullScan.matchAll(/(?<![A-Za-z0-9_./-])(?:\.\.\/)+(?!\.\.?\/)([A-Za-z0-9_.-]+)\/pull\/(\d+)(?![A-Za-z0-9])/gi)) {
       if (isMdDestBeforeAt(pullScan, m.index, mdCtx) && isValidPullSuffixAt(pullScan, m.index + m[0].length, false, isCommand)) {
         names.add(m[1].toLowerCase());
