@@ -2256,6 +2256,7 @@ function writeHandoffRecord(
     toAgent = "any",
     mode = "handoff",
     commitSha = null,
+    branch = null,
     goalInput,
     files = [],
     failedHypotheses = [],
@@ -2265,6 +2266,18 @@ function writeHandoffRecord(
   },
   preCommitFence = null
 ) {
+  if (branch !== null && branch !== undefined && typeof branch !== "string") {
+    throw new CliError("Invalid --branch for handoff write.", 64);
+  }
+  const normalizedBranch = typeof branch === "string" ? branch.trim() || null : null;
+  if (
+    normalizedBranch &&
+    (/[\0\r\n]/.test(normalizedBranch) ||
+      normalizedBranch.startsWith("-") ||
+      normalizedBranch.includes(".."))
+  ) {
+    throw new CliError(`Invalid --branch "${normalizedBranch}" for handoff write.`, 64);
+  }
   const goalLarge = Buffer.byteLength(goalInput, "utf8") > LARGE_INLINE_BYTES;
   const notesLarge = Buffer.byteLength(rawNotes, "utf8") > LARGE_INLINE_BYTES;
   const spillToFile = Boolean(externalBody || goalLarge || notesLarge);
@@ -2351,6 +2364,7 @@ function writeHandoffRecord(
       toAgent,
       mode,
       commitSha,
+      ...(normalizedBranch ? { branch: normalizedBranch } : {}),
       goal,
       files,
       failedHypotheses,
@@ -2446,6 +2460,10 @@ function cmdHandoff(subcmd, flags) {
     const failedHypotheses = getListFlag(flags, "failed");
     const verifyCmd = getStringFlag(flags, "verify", "");
     const rawNotes = getStringFlag(flags, "notes", "");
+    const branch = getStringFlag(flags, "branch", "").trim() || null;
+    if (branch && (/[\0\r\n]/.test(branch) || branch.startsWith("-") || branch.includes(".."))) {
+      throw new CliError(`Invalid --branch "${branch}" for handoff write.`, 64);
+    }
     const headRes = runGit(["rev-parse", "HEAD"], cwd);
     const commitSha =
       getStringFlag(flags, "sha") ||
@@ -2457,6 +2475,7 @@ function cmdHandoff(subcmd, flags) {
       toAgent,
       mode,
       commitSha,
+      branch,
       goalInput,
       files,
       failedHypotheses,

@@ -608,6 +608,7 @@ async function reviewSnapshot(dir, targets, config, options, { listPrs = listPul
       target => {
         try { return readWakeMemory(join(dir, 'wake', target.name + '.json'), {}).items; } catch { return null; }
       },
+      target => savedSessionPrs(dir, target, repo),
     );
     const numbers = pending.filter(n => {
       const cached = json(file(n), null);
@@ -665,6 +666,22 @@ function savedSuperseded(dir, target) {
     const sup = readJson(join(dir, 'wake', 'reviews', target.name + '.json'), {}).superseded;
     return sup && typeof sup === 'object' && !Array.isArray(sup) ? sup : undefined;
   } catch { /* Handled by scheduleReviews. */ }
+}
+
+function savedSessionPrs(dir, target, repo) {
+  try {
+    const sessions = readJson(join(dir, 'wake', 'reviews', target.name + '.sessions.json'), {}).sessions;
+    if (!sessions || typeof sessions !== 'object' || Array.isArray(sessions)) return [];
+    const repoLower = typeof repo === 'string' ? repo.toLowerCase() : null;
+    const prs = [];
+    for (const rec of Object.values(sessions)) {
+      if (!rec || rec.archivedAt) continue;
+      if (!Number.isSafeInteger(rec.pr) || rec.pr <= 0) continue;
+      if (rec.repo && repoLower && rec.repo.toLowerCase() !== repoLower) continue;
+      prs.push(rec.pr);
+    }
+    return prs;
+  } catch { /* Handled by scheduleReviews. */ return []; }
 }
 
 function resolveLiveAck(dir, id, acks, handoffPaths) {

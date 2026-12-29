@@ -2104,6 +2104,28 @@ test("regression: large reviews, handoffs, and mailbox messages are written to f
     assert.equal(newReadBack.status, 0, newReadBack.stderr);
     assert.equal(JSON.parse(newReadBack.stdout).body, newBody);
 
+    // 3f. writeHandoffRecord preserves trimmed branch alongside file-backed bodies and rejects invalid/non-string branch.
+    const branchRec = writeHandoffRecord(stateDir, {
+      id: "h-branch-body", fromAgent: "antigravity", toAgent: "codex", mode: "review", commitSha: headSha,
+      branch: "  feat/branch-with-body  ", goalInput: "Review branch with file body", externalBody: "BRANCH_BODY_PAYLOAD\n",
+    });
+    assert.equal(branchRec.branch, "feat/branch-with-body");
+    assert.match(branchRec.bodyFile, /^handoffs\/h-branch-body\.[0-9a-f]{8}\.[0-9a-f]{12}\.md$/);
+    const branchReadBack = runCoop(["handoff", "read", "--state-dir", stateDir, "--id", "h-branch-body", "--json"], { cwd: repo });
+    assert.equal(branchReadBack.status, 0, branchReadBack.stderr);
+    const branchParsed = JSON.parse(branchReadBack.stdout);
+    assert.equal(branchParsed.branch, "feat/branch-with-body");
+    assert.equal(branchParsed.body, "BRANCH_BODY_PAYLOAD\n");
+    for (const badBranch of ["../escape", "-flag", "bad\nline", 42]) {
+      assert.throws(
+        () => writeHandoffRecord(stateDir, {
+          id: "h-branch-bad", fromAgent: "antigravity", toAgent: "codex", mode: "review", commitSha: headSha,
+          branch: badBranch, goalInput: "Bad branch",
+        }),
+        /Invalid --branch/
+      );
+    }
+
     // Tampering with handoffs/h-large.<idhash>.<hash>.md fails closed with exit 4 (ARTIFACT_INTEGRITY_ERROR).
     fs.writeFileSync(hwObj.bodyPath, "tampered content\n", "utf8");
     const hrTampered = runCoop(["handoff", "read", "--state-dir", stateDir, "--id", "h-large"], { cwd: repo });

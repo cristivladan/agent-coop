@@ -487,6 +487,7 @@ export function loadWakeConfig(dir, flags = {}) {
           || typeof pool.base !== 'string' || !/^[\w][\w./+@-]*$/.test(pool.base) || pool.base.includes('..') || pool.base.includes('@{')
           || (pool.timeoutSec !== undefined && (!Number.isInteger(pool.timeoutSec) || pool.timeoutSec < 1 || pool.timeoutSec > 3600))
           || (pool.maxPerDay !== undefined && (!Number.isInteger(pool.maxPerDay) || pool.maxPerDay < 1 || pool.maxPerDay > 10000))
+          || (pool.sessionTtlHours !== undefined && (!Number.isInteger(pool.sessionTtlHours) || pool.sessionTtlHours < 1 || pool.sessionTtlHours > 8760))
           || pool.shell !== undefined || (t.via === 'command' && !pool.command)
           || (pool.command !== undefined && (!Array.isArray(pool.command) || !pool.command.length
             || !pool.command.every(s => typeof s === 'string' && !s.includes('\0'))
