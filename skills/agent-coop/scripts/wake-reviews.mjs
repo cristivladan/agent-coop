@@ -2923,8 +2923,20 @@ export async function reviewSession(target, config, prompt, execute = spawnWithS
         }
         throw new Error('session incomplete');
       }
-      const convId = results[0].result?.conversation_id ?? events.find(e => e.event === 'init')?.conversation_id;
-      if (validSessionId(convId)) capturedSessionId = convId.trim();
+      const convIds = new Set();
+      for (const ev of events) {
+        if (ev?.event === 'init' && ev.conversation_id !== undefined) {
+          if (!validSessionId(ev.conversation_id)) throw new Error('session incomplete');
+          convIds.add(ev.conversation_id.trim());
+        }
+      }
+      if (results[0].result?.conversation_id !== undefined) {
+        if (!validSessionId(results[0].result.conversation_id)) throw new Error('session incomplete');
+        convIds.add(results[0].result.conversation_id.trim());
+      }
+      if (convIds.size > 1) throw new Error('session incomplete');
+      const [convId = null] = convIds;
+      if (convId) capturedSessionId = convId;
       verdict = JSON.parse(unwrapFence(results[0].result.response, true));
     } else if (!pool.command && target.via === 'codex') {
       ({ verdict, sessionId: capturedSessionId } = parseCodexOutput(text, true, resumeId));
@@ -3561,13 +3573,44 @@ function validSessionRecord(rec) {
   if (!Number.isFinite(rec.createdAt) || !Number.isFinite(rec.updatedAt)) return false;
   if (rec.archivedAt !== null && rec.archivedAt !== undefined && !Number.isFinite(rec.archivedAt)) return false;
   if (rec.activeJobId !== null && rec.activeJobId !== undefined && (typeof rec.activeJobId !== 'string' || !/^[0-9a-f]{64}$/.test(rec.activeJobId))) return false;
+  let parsedKey;
+  try { parsedKey = JSON.parse(rec.key); } catch { return false; }
+  if (!Array.isArray(parsedKey) || parsedKey.length !== 5) return false;
+  const [kind, keyRepo, keyTarget, keyAuthor, keyReviewer] = parsedKey;
+  const normRepo = rec.repo ? rec.repo.toLowerCase() : '';
+  const normAuthor = rec.author.toLowerCase();
+  const normReviewer = rec.reviewer.toLowerCase();
+  if (keyRepo !== normRepo || keyAuthor !== normAuthor || keyReviewer !== normReviewer) return false;
+  if (kind === 'pr') {
+    if (!validPrNumber(keyTarget) || rec.pr !== keyTarget || (rec.branch !== null && rec.branch !== undefined)) return false;
+  } else if (kind === 'branch') {
+    if (typeof keyTarget !== 'string' || normalizeBranch(keyTarget) !== keyTarget || rec.branch !== keyTarget || (rec.pr !== null && rec.pr !== undefined)) return false;
+  } else if (kind === 'sha') {
+    if (typeof keyTarget !== 'string' || !fullSha.test(keyTarget) || keyTarget !== keyTarget.toLowerCase()
+        || (rec.pr !== null && rec.pr !== undefined) || (rec.branch !== null && rec.branch !== undefined)) return false;
+  } else {
+    return false;
+  }
+  if (rec.key !== JSON.stringify([kind, normRepo, keyTarget, normAuthor, normReviewer])) return false;
   return true;
+}
+
+function sessionMatchesScope(rec, scope) {
+  if (!rec || !scope) return false;
+  return rec.key === scope.key
+    && (rec.repo ?? null) === (scope.repo ?? null)
+    && (rec.pr ?? null) === (scope.pr ?? null)
+    && (rec.branch ?? null) === (scope.branch ?? null)
+    && rec.author.toLowerCase() === scope.author
+    && rec.reviewer.toLowerCase() === scope.reviewer;
 }
 
 function loadSessions(file) {
   const state = readJson(file, { schemaVersion: 1, sessions: {} });
   if (!isPlainObject(state) || state.schemaVersion !== 1 || !isPlainObject(state.sessions)
-      || Object.entries(state.sessions).some(([id, rec]) => !/^[0-9a-f]{64}$/.test(id) || !validSessionRecord(rec))) {
+      || Object.entries(state.sessions).some(([id, rec]) => !/^[0-9a-f]{64}$/.test(id)
+        || !validSessionRecord(rec)
+        || createHash('sha256').update(rec.key).digest('hex') !== id)) {
     throw new Error('invalid review session state');
   }
   return state;
@@ -4131,7 +4174,8 @@ function scheduleJobs({ dir, cwd, target, board, config, options, now, dry, task
     if (dry) { row.state = 'ready'; continue; }
     const supportsStatefulResume = !target.reviewPool.command;
     const existingSession = supportsStatefulResume ? sessionsState.sessions[scope.keyId] : null;
-    const prevSession = (existingSession && !existingSession.archivedAt && existingSession.provider === currentProvider)
+    const prevSession = (existingSession && !existingSession.archivedAt
+      && existingSession.provider === currentProvider && sessionMatchesScope(existingSession, scope))
       ? { ...existingSession }
       : null;
     const workspaceId = supportsStatefulResume

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -3740,12 +3741,13 @@ test('regression: persistent workspace rejects symlink/junction redirection and 
   const { cwd, commits: [commitSha] } = repository(dir, 1);
   put('wake.json', { targets: [{ ...route, reviewPool: { ...pool, sessionTtlHours: 1 } }], options: { quietSec: 0 } });
   mkdirSync(join(dir, 'wake/reviews'), { recursive: true });
-  const keyHash = 'a'.repeat(64);
+  const keyStr = '["pr","",99,"alice","codex"]';
+  const keyHash = createHash('sha256').update(keyStr).digest('hex');
   put('wake/reviews/audit.sessions.json', {
     schemaVersion: 1,
     sessions: {
       [keyHash]: {
-        key: '["pr","",99,"alice","codex"]',
+        key: keyStr,
         repo: null, pr: 99, branch: null, author: 'alice', reviewer: 'codex', provider: 'codex',
         sessionId: 'sess-99', workspaceId, lastReviewedSha: commitSha, roundCount: 1,
         createdAt: Date.now() - 3 * 3_600_000, updatedAt: Date.now() - 3 * 3_600_000,
@@ -4324,9 +4326,9 @@ test('regression: Codex stream with conflicting thread.started IDs is rejected a
     target,
     { ...config, codexPath: process.execPath },
     prompt,
-    async ({ stdinText }) => {
+    async () => {
       callNum++;
-      const targetSha = stdinText.match(/"sha":"([a-f0-9]{40})"/)[1];
+      const targetSha = prompt.match(/"sha":"([a-f0-9]{40})"/)[1];
       if (callNum === 1) {
         return {
           exitCode: 0,
@@ -4360,4 +4362,121 @@ test('regression: Codex stream with conflicting thread.started IDs is rejected a
   const [r2] = await step({ session: wrappedSession }, { cwd });
   assert.equal(r2.reviews.find(r => r.sha === sha2)?.state, 'failed');
   assert.equal(records(dir).filter(r => r.commitSha === sha2).length, 0, 'conflicting thread IDs must never record a delta approval');
+});
+
+test('regression: Antigravity stream with conflicting init/result conversation_id is rejected and records no delta approval', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { cwd, git } = repository(dir, 0);
+  writeFileSync(join(cwd, 'ag1.js'), 'export const AG_R1 = 1;\n');
+  git('add', 'ag1.js');
+  git('commit', '-qm', 'r1');
+  const sha1 = git('rev-parse', 'HEAD');
+  writeFileSync(join(cwd, 'ag2.js'), 'export const AG_R2 = 2;\n');
+  git('add', 'ag2.js');
+  git('commit', '-qm', 'r2');
+  const sha2 = git('rev-parse', 'HEAD');
+
+  const agRoute = { name: 'ag-pool', via: 'antigravity', agents: ['antigravity'], conversation: 'main-conv' };
+  configure([{ ...agRoute, reviewPool: { ...pool, reviewer: 'antigravity' } }]);
+  let callNum = 0;
+  const wrappedSession = (target, config, prompt, opts) => reviewSession(
+    target,
+    config,
+    prompt,
+    async () => {
+      callNum++;
+      const targetSha = prompt.match(/"sha":"([a-f0-9]{40})"/)[1];
+      if (callNum === 1) {
+        return {
+          exitCode: 0,
+          stdout: [
+            JSON.stringify({ event: 'init', conversation_id: 'ag-conv-1' }),
+            JSON.stringify({ event: 'result', result: { status: 'SUCCESS', conversation_id: 'ag-conv-1', response: JSON.stringify({ sha: targetSha, verdict: 'request-changes', summary: 'ag r1' }) } }),
+          ].join('\n'),
+        };
+      }
+      // Contradictory init vs result conversation_id even though result matches requested ag-conv-1!
+      return {
+        exitCode: 0,
+        stdout: [
+          JSON.stringify({ event: 'init', conversation_id: 'ag-conv-OTHER' }),
+          JSON.stringify({ event: 'result', result: { status: 'SUCCESS', conversation_id: 'ag-conv-1', response: JSON.stringify({ sha: targetSha, verdict: 'approve', summary: 'ambiguous ag delta approve' }) } }),
+        ].join('\n'),
+      };
+    },
+    opts,
+  );
+
+  request('pr67-r1', { toAgent: 'antigravity', commitSha: sha1 });
+  await step({ session: wrappedSession }, { cwd });
+  const sessionsPath = join(dir, 'wake/reviews/ag-pool.sessions.json');
+  const rec1 = Object.values(JSON.parse(readFileSync(sessionsPath, 'utf8')).sessions)[0];
+  assert.equal(rec1.sessionId, 'ag-conv-1');
+  t.after(() => rmSync(join(tmpdir(), 'coop-peer-session-' + rec1.workspaceId), { recursive: true, force: true }));
+
+  request('pr67-r2', { toAgent: 'antigravity', commitSha: sha2 });
+  const [r2] = await step({ session: wrappedSession }, { cwd });
+  assert.equal(r2.reviews.find(r => r.sha === sha2)?.state, 'failed');
+  assert.equal(records(dir).filter(r => r.commitSha === sha2).length, 0, 'conflicting Antigravity conversation IDs must never record a delta approval');
+});
+
+test('regression: swapped session records in sessions.json fail closed and never cross-resume another PR conversation', async t => {
+  const { dir, configure, put, request, step } = fixture(t);
+  const { cwd, git } = repository(dir, 0);
+  const baseSha = git('rev-parse', 'main');
+  git('checkout', '-q', '-B', 'pr71', baseSha);
+  writeFileSync(join(cwd, 'p71a.js'), 'export const P71_A = 1;\n');
+  git('add', 'p71a.js');
+  git('commit', '-qm', 'p71 r1');
+  const p71r1 = git('rev-parse', 'HEAD');
+  writeFileSync(join(cwd, 'p71b.js'), 'export const P71_B = 2;\n');
+  git('add', 'p71b.js');
+  git('commit', '-qm', 'p71 r2');
+  const p71r2 = git('rev-parse', 'HEAD');
+
+  git('checkout', '-q', '-B', 'pr72', baseSha);
+  writeFileSync(join(cwd, 'p72a.js'), 'export const P72_A = 1;\n');
+  git('add', 'p72a.js');
+  git('commit', '-qm', 'p72 r1');
+  const p72r1 = git('rev-parse', 'HEAD');
+  git('checkout', '-q', 'main');
+
+  configure([{ ...route, reviewPool: pool }]);
+  let launches = 0;
+  const session = async (_, __, prompt, opts) => {
+    launches++;
+    const targetSha = prompt.match(/"sha":"([a-f0-9]{40})"/)[1];
+    opts?.onSessionId?.(opts?.sessionId ?? ('sess-' + targetSha.slice(0, 8)));
+    return { sha: targetSha, verdict: 'request-changes', summary: 'r1' };
+  };
+
+  request('pr71-r1', { commitSha: p71r1 });
+  request('pr72-r1', { commitSha: p72r1 });
+  await step({ session }, { cwd });
+  assert.equal(launches, 2);
+
+  const sessionsPath = join(dir, 'wake/reviews/audit.sessions.json');
+  const saved = JSON.parse(readFileSync(sessionsPath, 'utf8'));
+  const entries = Object.entries(saved.sessions);
+  assert.equal(entries.length, 2);
+  const [[k1, r1Rec], [k2, r2Rec]] = entries;
+  t.after(() => {
+    rmSync(join(tmpdir(), 'coop-peer-session-' + r1Rec.workspaceId), { recursive: true, force: true });
+    rmSync(join(tmpdir(), 'coop-peer-session-' + r2Rec.workspaceId), { recursive: true, force: true });
+  });
+
+  // Swap the two structurally valid session records under each other's map keys!
+  put('wake/reviews/audit.sessions.json', {
+    schemaVersion: 1,
+    sessions: {
+      [k1]: r2Rec,
+      [k2]: r1Rec,
+    },
+  });
+
+  request('pr71-r2', { commitSha: p71r2 });
+  const [res] = await step({ session }, { cwd });
+  assert.match(res.reviewError, /state unavailable/, 'swapped session records must fail closed on scope/hash validation');
+  assert.equal(launches, 2, 'must never resume a swapped PR session');
+  assert.equal(records(dir).filter(r => r.commitSha === p71r2).length, 0);
 });
