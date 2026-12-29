@@ -3794,3 +3794,119 @@ test('regression: Codex event stream requires turn.completed and exactly one una
     JSON.parse(approveJson),
   );
 });
+
+test('regression: non-empty persistent workspace (including planted review.txt file or symlink) fails closed before Grok writes', async t => {
+  const externalDir = mkdtempSync(join(tmpdir(), 'coop-grok-sentinel-'));
+  const sentinel = join(externalDir, 'sentinel.txt');
+  writeFileSync(sentinel, 'EXTERNAL_SENTINEL_INTACT\n');
+  const workspaceId = 'cafebabe-1111-4222-8333-444444444444';
+  const wsPath = join(tmpdir(), 'coop-peer-session-' + workspaceId);
+  t.after(() => {
+    rmSync(wsPath, { recursive: true, force: true });
+    rmSync(externalDir, { recursive: true, force: true });
+  });
+  rmSync(wsPath, { recursive: true, force: true });
+  mkdirSync(wsPath, { recursive: true });
+  const plantedPath = join(wsPath, 'review.txt');
+  try {
+    fs.symlinkSync(sentinel, plantedPath, 'file');
+  } catch {
+    // On Windows without symlink privilege, fall back to a stray pre-existing file (non-empty workspace check still blocks).
+    writeFileSync(plantedPath, 'STRAY_FILE\n');
+  }
+
+  let launched = false;
+  await assert.rejects(
+    reviewSession(
+      { via: 'grok', reviewPool: pool },
+      {},
+      'SECRET_DIFF_PAYLOAD',
+      async () => { launched = true; return { exitCode: 0, stdout: '{}' }; },
+      { workspaceId },
+    ),
+    /unsafe review workspace/,
+  );
+  assert.equal(launched, false, 'non-empty persistent workspace must fail closed before launching provider');
+  assert.equal(readFileSync(sentinel, 'utf8'), 'EXTERNAL_SENTINEL_INTACT\n', 'external sentinel must never be overwritten');
+});
+
+test('regression: stateful reviewPool falls back to full PR diff in same session when merge-base changes (upstream main merged into PR)', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { cwd, git } = repository(dir, 0);
+  const mainBase0 = git('rev-parse', 'main');
+
+  // Create PR branch from initial main and commit Round 1 change.
+  git('checkout', '-q', '-b', 'feat/merge-base-shift', mainBase0);
+  writeFileSync(join(cwd, 'pr_round1.js'), 'export const PR_ROUND1_MARKER = 1;\n');
+  git('add', 'pr_round1.js');
+  git('commit', '-qm', 'pr round 1');
+  const sha1 = git('rev-parse', 'HEAD');
+
+  configure([{ ...route, reviewPool: pool }]);
+  const seen = [];
+  const session = async (_, __, prompt, opts) => {
+    seen.push({ sessionId: opts?.sessionId ?? null, prompt });
+    const targetSha = prompt.match(/"sha":"([a-f0-9]{40})"/)[1];
+    opts?.onSessionId?.(opts?.sessionId ?? 'sess-merge-base-55');
+    return {
+      sha: targetSha,
+      verdict: targetSha === sha1 ? 'request-changes' : 'approve',
+      summary: 'checked ' + targetSha.slice(0, 8),
+    };
+  };
+
+  request('pr55-r1', { commitSha: sha1 });
+  const [r1] = await step({ session }, { cwd });
+  assert.equal(r1.reviews.find(r => r.sha === sha1)?.state, 'reviewed');
+  const sessionsPath = join(dir, 'wake/reviews/audit.sessions.json');
+  const rec1 = Object.values(JSON.parse(readFileSync(sessionsPath, 'utf8')).sessions)[0];
+  assert.equal(rec1.lastReviewedSha, sha1);
+  assert.equal(rec1.lastMergeBase, mainBase0.toLowerCase());
+  t.after(() => rmSync(join(tmpdir(), 'coop-peer-session-' + rec1.workspaceId), { recursive: true, force: true }));
+
+  // Advance upstream main with an unrelated file, then merge main into the PR branch and add Round 2 fix.
+  // Note: sha1 is STILL an ancestor of sha2, so an ancestor-only check would mistakenly send upstream.js in sha1..sha2!
+  git('checkout', '-q', 'main');
+  writeFileSync(join(cwd, 'upstream.js'), 'export const UPSTREAM_MAIN_ONLY = 999;\n');
+  git('add', 'upstream.js');
+  git('commit', '-qm', 'upstream main advance');
+  const mainBase1 = git('rev-parse', 'HEAD');
+
+  git('checkout', '-q', 'feat/merge-base-shift');
+  git('merge', '-q', '--no-edit', 'main');
+  writeFileSync(join(cwd, 'pr_round2.js'), 'export const PR_ROUND2_FIX = 2;\n');
+  git('add', 'pr_round2.js');
+  git('commit', '-qm', 'pr round 2 after merging main');
+  const sha2 = git('rev-parse', 'HEAD');
+
+  request('pr55-r2', { commitSha: sha2 });
+  const [r2] = await step({ session }, { cwd });
+  assert.equal(r2.reviews.find(r => r.sha === sha2)?.state, 'reviewed');
+  assert.equal(seen.length, 2);
+  assert.equal(seen[1].sessionId, 'sess-merge-base-55', 'must keep the same stateful session on merge-base shift');
+  assert.match(seen[1].prompt, /merge base against .* changed/i);
+  assert.match(seen[1].prompt, /PR_ROUND1_MARKER/, 'full PR diff must include Round 1 PR changes');
+  assert.match(seen[1].prompt, /PR_ROUND2_FIX/, 'full PR diff must include Round 2 PR changes');
+  assert.doesNotMatch(seen[1].prompt, /UPSTREAM_MAIN_ONLY/, 'must NOT leak unrelated upstream main commits into PR review diff');
+
+  const rec2 = Object.values(JSON.parse(readFileSync(sessionsPath, 'utf8')).sessions)[0];
+  assert.equal(rec2.lastReviewedSha, sha2);
+  assert.equal(rec2.lastMergeBase, mainBase1.toLowerCase());
+
+  // Round 3 on top of sha2 with unchanged merge-base (mainBase1) resumes incremental delta cleanly.
+  writeFileSync(join(cwd, 'pr_round3.js'), 'export const PR_ROUND3_DELTA = 3;\n');
+  git('add', 'pr_round3.js');
+  git('commit', '-qm', 'pr round 3 delta');
+  const sha3 = git('rev-parse', 'HEAD');
+
+  request('pr55-r3', { commitSha: sha3 });
+  const [r3] = await step({ session }, { cwd });
+  assert.equal(r3.reviews.find(r => r.sha === sha3)?.state, 'reviewed');
+  assert.equal(seen.length, 3);
+  assert.equal(seen[2].sessionId, 'sess-merge-base-55');
+  assert.match(seen[2].prompt, /incremental delta/i);
+  assert.match(seen[2].prompt, /PR_ROUND3_DELTA/);
+  assert.doesNotMatch(seen[2].prompt, /PR_ROUND1_MARKER/);
+  assert.doesNotMatch(seen[2].prompt, /PR_ROUND2_FIX/);
+  assert.doesNotMatch(seen[2].prompt, /UPSTREAM_MAIN_ONLY/);
+});
