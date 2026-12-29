@@ -3910,3 +3910,202 @@ test('regression: stateful reviewPool falls back to full PR diff in same session
   assert.doesNotMatch(seen[2].prompt, /PR_ROUND2_FIX/);
   assert.doesNotMatch(seen[2].prompt, /UPSTREAM_MAIN_ONLY/);
 });
+
+test('regression: mismatched resume session ID rejects delta approval and retries once with full PR diff', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { cwd, git } = repository(dir, 0);
+  writeFileSync(join(cwd, 'part1.js'), 'export const MISMATCH_PART_ONE = 1;\n');
+  git('add', 'part1.js');
+  git('commit', '-qm', 'r1');
+  const sha1 = git('rev-parse', 'HEAD');
+  writeFileSync(join(cwd, 'part2.js'), 'export const MISMATCH_PART_TWO = 2;\n');
+  git('add', 'part2.js');
+  git('commit', '-qm', 'r2');
+  const sha2 = git('rev-parse', 'HEAD');
+
+  configure([{ ...route, reviewPool: pool }]);
+  const calls = [];
+  const wrappedSession = (target, config, prompt, opts) => reviewSession(
+    target,
+    { ...config, codexPath: process.execPath },
+    prompt,
+    async ({ args, stdinText, cwd: runCwd }) => {
+      calls.push({ args, stdinText, cwd: runCwd });
+      const targetSha = stdinText.match(/"sha":"([a-f0-9]{40})"/)[1];
+      if (calls.length === 1) {
+        return {
+          exitCode: 0,
+          stdout: [
+            JSON.stringify({ type: 'thread.started', thread_id: 'codex-orig-thread' }),
+            JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify({ sha: targetSha, verdict: 'request-changes', summary: 'r1 finding' }) } }),
+            JSON.stringify({ type: 'turn.completed' }),
+          ].join('\n'),
+        };
+      }
+      if (calls.length === 2) {
+        // Provider silently started a DIFFERENT thread while we asked to resume codex-orig-thread with an incremental delta!
+        return {
+          exitCode: 0,
+          stdout: [
+            JSON.stringify({ type: 'thread.started', thread_id: 'codex-silent-wrong-thread' }),
+            JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify({ sha: targetSha, verdict: 'approve', summary: 'premature delta approve' }) } }),
+            JSON.stringify({ type: 'turn.completed' }),
+          ].join('\n'),
+        };
+      }
+      // Fresh full-diff retry returns authoritative verdict on the full PR diff.
+      return {
+        exitCode: 0,
+        stdout: [
+          JSON.stringify({ type: 'thread.started', thread_id: 'codex-fresh-verified-thread' }),
+          JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify({ sha: targetSha, verdict: 'request-changes', summary: 'full diff caught unresolved r1 issue' }) } }),
+          JSON.stringify({ type: 'turn.completed' }),
+        ].join('\n'),
+      };
+    },
+    opts,
+  );
+
+  request('pr61-r1', { commitSha: sha1 });
+  await step({ session: wrappedSession }, { cwd });
+  const sessionsPath = join(dir, 'wake/reviews/audit.sessions.json');
+  const rec1 = Object.values(JSON.parse(readFileSync(sessionsPath, 'utf8')).sessions)[0];
+  const oldWs = join(tmpdir(), 'coop-peer-session-' + rec1.workspaceId);
+  t.after(() => rmSync(oldWs, { recursive: true, force: true }));
+
+  request('pr61-r2', { commitSha: sha2 });
+  const [r2] = await step({ session: wrappedSession }, { cwd });
+  assert.equal(r2.reviews.find(r => r.sha === sha2)?.state, 'reviewed');
+  assert.equal(calls.length, 3, 'mismatched resume ID must trigger one fresh full-diff retry');
+  assert.equal(calls[1].args.includes('resume'), true);
+  assert.equal(calls[2].args.includes('resume'), false);
+  assert.match(calls[2].stdinText, /MISMATCH_PART_ONE/, 'retry after session mismatch must receive full PR diff');
+  assert.match(calls[2].stdinText, /MISMATCH_PART_TWO/);
+  assert.equal(existsSync(oldWs), false, 'old workspace must be cleaned up on session mismatch');
+
+  const sha2Reviews = records(dir).filter(r => r.commitSha === sha2);
+  assert.equal(sha2Reviews.length, 1, 'premature delta approval must never be recorded');
+  assert.equal(sha2Reviews[0].verdict, 'request-changes');
+  assert.match(sha2Reviews[0].summary, /full diff caught/);
+
+  const rec2 = Object.values(JSON.parse(readFileSync(sessionsPath, 'utf8')).sessions)[0];
+  assert.equal(rec2.sessionId, 'codex-fresh-verified-thread');
+  t.after(() => rmSync(join(tmpdir(), 'coop-peer-session-' + rec2.workspaceId), { recursive: true, force: true }));
+});
+
+test('regression: replacement workspace is cleaned up when expired-session recovery is inconclusive or returns no session ID', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { cwd, git } = repository(dir, 0);
+  writeFileSync(join(cwd, 'a.js'), 'export const A = 1;\n');
+  git('add', 'a.js');
+  git('commit', '-qm', 'c1');
+  const sha1 = git('rev-parse', 'HEAD');
+  writeFileSync(join(cwd, 'b.js'), 'export const B = 2;\n');
+  git('add', 'b.js');
+  git('commit', '-qm', 'c2');
+  const sha2 = git('rev-parse', 'HEAD');
+  writeFileSync(join(cwd, 'c.js'), 'export const C = 3;\n');
+  git('add', 'c.js');
+  git('commit', '-qm', 'c3');
+  const sha3 = git('rev-parse', 'HEAD');
+
+  configure([{ ...route, reviewPool: pool }]);
+  let scenario = 'r1';
+  const observedCwds = [];
+  const wrappedSession = (target, config, prompt, opts) => reviewSession(
+    target,
+    { ...config, codexPath: process.execPath },
+    prompt,
+    async ({ args, stdinText, cwd: runCwd }) => {
+      observedCwds.push({ scenario, resume: args.includes('resume'), cwd: runCwd });
+      const targetSha = stdinText.match(/"sha":"([a-f0-9]{40})"/)[1];
+      if (scenario === 'r1') {
+        return {
+          exitCode: 0,
+          stdout: [
+            JSON.stringify({ type: 'thread.started', thread_id: 'codex-exp-1' }),
+            JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify({ sha: targetSha, verdict: 'request-changes', summary: 'r1' }) } }),
+            JSON.stringify({ type: 'turn.completed' }),
+          ].join('\n'),
+        };
+      }
+      if (scenario === 'expired-inconclusive') {
+        if (args.includes('resume')) {
+          return { exitCode: 1, stdout: '', stderr: 'Error: thread codex-exp-1 not found' };
+        }
+        return {
+          exitCode: 0,
+          stdout: [
+            JSON.stringify({ type: 'thread.started', thread_id: 'codex-leaked-if-buggy' }),
+            JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify({ sha: targetSha, verdict: 'needs-context', summary: 'inconclusive' }) } }),
+            JSON.stringify({ type: 'turn.completed' }),
+          ].join('\n'),
+        };
+      }
+      if (scenario === 'r2-reseed') {
+        return {
+          exitCode: 0,
+          stdout: [
+            JSON.stringify({ type: 'thread.started', thread_id: 'codex-exp-2' }),
+            JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify({ sha: targetSha, verdict: 'request-changes', summary: 'reseed' }) } }),
+            JSON.stringify({ type: 'turn.completed' }),
+          ].join('\n'),
+        };
+      }
+      if (scenario === 'expired-no-session-id') {
+        if (args.includes('resume')) {
+          return { exitCode: 1, stdout: '', stderr: 'Error: thread codex-exp-2 not found' };
+        }
+        // Valid verdict on full diff, but provider envelope omitted thread.started (no sessionId).
+        return {
+          exitCode: 0,
+          stdout: [
+            JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify({ sha: targetSha, verdict: 'approve', summary: 'ok without session id' }) } }),
+            JSON.stringify({ type: 'turn.completed' }),
+          ].join('\n'),
+        };
+      }
+      throw new Error('unexpected scenario');
+    },
+    opts,
+  );
+
+  // Subcase A: expired session -> fresh retry returns needs-context (inconclusive) -> replacement workspace must be removed!
+  request('pr62-r1', { commitSha: sha1 });
+  await step({ session: wrappedSession }, { cwd });
+  const sessionsPath = join(dir, 'wake/reviews/audit.sessions.json');
+  const ws1 = join(tmpdir(), 'coop-peer-session-' + Object.values(JSON.parse(readFileSync(sessionsPath, 'utf8')).sessions)[0].workspaceId);
+  t.after(() => rmSync(ws1, { recursive: true, force: true }));
+
+  scenario = 'expired-inconclusive';
+  request('pr62-r2', { commitSha: sha2 });
+  const [resA] = await step({ session: wrappedSession }, { cwd });
+  assert.equal(resA.reviews.find(r => r.sha === sha2)?.state, 'needs-review');
+  const replacementWsA = observedCwds.filter(c => c.scenario === 'expired-inconclusive' && !c.resume)[0]?.cwd;
+  assert.ok(replacementWsA && replacementWsA !== ws1);
+  t.after(() => rmSync(replacementWsA, { recursive: true, force: true }));
+  assert.equal(existsSync(ws1), false, 'expired original workspace must be removed');
+  assert.equal(existsSync(replacementWsA), false, 'replacement workspace must be removed when fresh recovery returns needs-review');
+
+  // Subcase B: establish a stateful session on PR #63 (distinct author so sha1 is unreviewed), then expire it -> fresh retry succeeds WITHOUT sessionId -> replacement workspace must be removed!
+  scenario = 'r2-reseed';
+  request('pr63-r1', { fromAgent: 'bob', commitSha: sha1 });
+  await step({ session: wrappedSession }, { cwd });
+  const rec63 = Object.values(JSON.parse(readFileSync(sessionsPath, 'utf8')).sessions).find(s => s.pr === 63);
+  assert.ok(rec63, 'PR #63 session should be recorded');
+  const ws63 = join(tmpdir(), 'coop-peer-session-' + rec63.workspaceId);
+  t.after(() => rmSync(ws63, { recursive: true, force: true }));
+
+  scenario = 'expired-no-session-id';
+  request('pr63-r2', { fromAgent: 'bob', commitSha: sha3 });
+  const [resB] = await step({ session: wrappedSession }, { cwd });
+  assert.equal(resB.reviews.find(r => r.sha === sha3)?.state, 'reviewed');
+  const replacementWsB = observedCwds.filter(c => c.scenario === 'expired-no-session-id' && !c.resume)[0]?.cwd;
+  assert.ok(replacementWsB && replacementWsB !== ws63);
+  t.after(() => rmSync(replacementWsB, { recursive: true, force: true }));
+  assert.equal(existsSync(ws63), false, 'expired original workspace must be removed');
+  assert.equal(existsSync(replacementWsB), false, 'replacement workspace must be removed when fresh recovery has no sessionId');
+  const rec63After = Object.values(JSON.parse(readFileSync(sessionsPath, 'utf8')).sessions).find(s => s.pr === 63);
+  assert.equal(rec63After.sessionId, null, 'stale sessionId must be cleared after invalidation without a new sessionId');
+  assert.equal(rec63After.workspaceId, null, 'stale workspaceId must be cleared after invalidation without a new sessionId');
+});
