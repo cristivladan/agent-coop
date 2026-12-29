@@ -17,6 +17,7 @@ import { promisify } from 'node:util';
 import { appendWakeJournal, claimWorker, commitWakeMemory, hasWakeJournal, isLegacyDeliveryMemory, loadWakeConfig, nextWakeWalGen, readJson, readWakeMemory, receiptAckId, receiptIdentityTarget, receiptMatchesSession, receiptSessionId, wakeHealth } from './wake-state.mjs';
 import { syncState } from './coop-sync.mjs';
 import { atomicWriteJson as write } from './coop.mjs';
+import { isSafeMailBodyFile } from './mailbox.mjs';
 import { canDeliver, codexActivity, deliver, unreachableReason } from './wake-adapters.mjs';
 import { deliveryKey, isHandoffReviewed, pendingReviewPrs, readSessionFallbackCoverage, recordLimitFallbackAccepted, reviewHandoffPr, reviewKeysWithOffset, scheduleReviews, splitReviews, syncSupersededStates, validReviewKey } from './wake-reviews.mjs';
 
@@ -30,7 +31,7 @@ export const QUIET_MAIL_KINDS = new Set(['ack', 'status', 'capacity']);
 export const INLINE_MAX_ITEM_BYTES = 2048;
 export const INLINE_MAX_TOTAL_BYTES = 4096;
 export const LARGE_MESSAGE_INLINE_BYTES = 512;
-const SAFE_STATE_MD_RE = /^(?:handoffs|reviews|messages)\/[a-zA-Z0-9][a-zA-Z0-9._-]{0,160}\.md$/;
+const SAFE_HANDOFF_MD_RE = /^handoffs\/[a-zA-Z0-9][a-zA-Z0-9._-]{0,160}\.md$/;
 const SAFE_HANDOFF_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 /** Safe upper bound for a single receipt wake-up notice so CLI argv stays well under Windows' 32,767-char limit. */
@@ -429,12 +430,23 @@ function inlineBody(item) {
 }
 
 function verifyWakeBodyArtifact(dir, item) {
-  const expectedPrefix = item.kind === 'mail' ? 'messages/' : 'handoffs/';
-  if (typeof item.bodyFile !== 'string' || !SAFE_STATE_MD_RE.test(item.bodyFile)) {
+  if (typeof item.bodyFile !== 'string') {
     return { ok: false, reason: 'invalid or missing bodyFile' };
   }
-  if (!item.bodyFile.startsWith(expectedPrefix)) {
-    return { ok: false, reason: `bodyFile must stay under ${expectedPrefix}` };
+  if (item.kind === 'mail') {
+    if (!item.bodyFile.startsWith('messages/')) {
+      return { ok: false, reason: 'bodyFile must stay under messages/' };
+    }
+    if (!isSafeMailBodyFile(item.bodyFile)) {
+      return { ok: false, reason: 'invalid or missing bodyFile' };
+    }
+  } else {
+    if (!item.bodyFile.startsWith('handoffs/')) {
+      return { ok: false, reason: 'bodyFile must stay under handoffs/' };
+    }
+    if (!SAFE_HANDOFF_MD_RE.test(item.bodyFile)) {
+      return { ok: false, reason: 'invalid or missing bodyFile' };
+    }
   }
   if (typeof item.bodySha256 !== 'string' || !SHA256_HEX_RE.test(item.bodySha256)) {
     return { ok: false, reason: 'missing or malformed bodySha256' };

@@ -2057,6 +2057,53 @@ test("regression: large reviews, handoffs, and mailbox messages are written to f
     assert.match(symWrite.stderr, /ARTIFACT_INTEGRITY_ERROR/);
     assert.equal(fs.readFileSync(victimFile, "utf8"), "EXTERNAL_VICTIM_DO_NOT_DELETE\n", "external victim file must never be deleted or modified");
 
+    // 3f. Legacy-name collision: a legacy handoff whose ID equals the exact generated versioned stem
+    // MUST NOT have its committed .md body overwritten when a new handoff collides with that stem.
+    const { createHash } = await import("node:crypto");
+    const newId = "h-collide";
+    const newBody = "NEW_COLLIDING_HANDOFF_BODY\n";
+    const newIdHash = createHash("sha256").update(newId, "utf8").digest("hex").slice(0, 8);
+    const newBodyHash12 = createHash("sha256").update(newBody, "utf8").digest("hex").slice(0, 12);
+    const legacyId = `${newId}.${newIdHash}.${newBodyHash12}`;
+    const legacyBody = "LEGACY_COMMITTED_BODY_MUST_SURVIVE\n";
+    const legacyBodySha = createHash("sha256").update(legacyBody, "utf8").digest("hex");
+    const legacyRelPath = `handoffs/${legacyId}.md`;
+    fs.writeFileSync(path.join(stateDir, legacyRelPath), legacyBody, "utf8");
+    fs.writeFileSync(
+      path.join(stateDir, "handoffs", `${legacyId}.json`),
+      JSON.stringify({
+        schemaVersion: 1, id: legacyId, fromAgent: "antigravity", toAgent: "codex", mode: "handoff",
+        commitSha: headSha, goal: "Legacy handoff", files: [], failedHypotheses: [], verifyCmd: "", notes: "",
+        bodyFile: legacyRelPath, bodySha256: legacyBodySha, createdAt: new Date().toISOString(),
+      }),
+      "utf8"
+    );
+    // Even an interrupted write of h-collide must not overwrite legacyRelPath!
+    assert.throws(
+      () => writeHandoffRecord(
+        stateDir,
+        { id: newId, fromAgent: "antigravity", toAgent: "codex", mode: "handoff", commitSha: headSha, goalInput: "New colliding", externalBody: newBody },
+        () => { throw new Error("abort before commit"); }
+      ),
+      /abort before commit/
+    );
+    const legacyAfterAbort = runCoop(["handoff", "read", "--state-dir", stateDir, "--id", legacyId, "--json"], { cwd: repo });
+    assert.equal(legacyAfterAbort.status, 0, legacyAfterAbort.stderr);
+    assert.equal(JSON.parse(legacyAfterAbort.stdout).body, legacyBody);
+
+    // Committing h-collide allocates a distinct non-colliding .md artifact and preserves the legacy capsule intact.
+    const committedNew = writeHandoffRecord(stateDir, {
+      id: newId, fromAgent: "antigravity", toAgent: "codex", mode: "handoff", commitSha: headSha,
+      goalInput: "New colliding", externalBody: newBody,
+    });
+    assert.notEqual(committedNew.bodyFile, legacyRelPath, "colliding handoff must allocate a distinct immutable path");
+    const legacyAfterCommit = runCoop(["handoff", "read", "--state-dir", stateDir, "--id", legacyId, "--json"], { cwd: repo });
+    assert.equal(legacyAfterCommit.status, 0, legacyAfterCommit.stderr);
+    assert.equal(JSON.parse(legacyAfterCommit.stdout).body, legacyBody);
+    const newReadBack = runCoop(["handoff", "read", "--state-dir", stateDir, "--id", newId, "--json"], { cwd: repo });
+    assert.equal(newReadBack.status, 0, newReadBack.stderr);
+    assert.equal(JSON.parse(newReadBack.stdout).body, newBody);
+
     // Tampering with handoffs/h-large.<idhash>.<hash>.md fails closed with exit 4 (ARTIFACT_INTEGRITY_ERROR).
     fs.writeFileSync(hwObj.bodyPath, "tampered content\n", "utf8");
     const hrTampered = runCoop(["handoff", "read", "--state-dir", stateDir, "--id", "h-large"], { cwd: repo });

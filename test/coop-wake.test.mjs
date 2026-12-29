@@ -198,9 +198,15 @@ test('synchronous wake delivery emits only file paths for file-backed and large 
     writeFileSync(join(dir, 'messages', 'm-file.md'), mBody, 'utf8');
     const hSha = createHash('sha256').update(hBody, 'utf8').digest('hex');
     const mSha = createHash('sha256').update(mBody, 'utf8').digest('hex');
+    const stem80 = 'm'.repeat(80);
+    const stem81 = 'm'.repeat(81);
+    writeFileSync(join(dir, 'messages', `${stem80}.md`), mBody, 'utf8');
+    writeFileSync(join(dir, 'messages', `${stem81}.md`), mBody, 'utf8');
     const items = [
       { id: 'h-file', from: 'codex', kind: 'handoff', goal: hugeBody, bodyFile: 'handoffs/h-file.md', bodySha256: hSha },
       { id: 'm-file', from: 'claude', kind: 'mail', mailKind: 'question', text: hugeBody, bodyFile: 'messages/m-file.md', bodySha256: mSha },
+      { id: 'm-stem-80', from: 'claude', kind: 'mail', mailKind: 'question', text: 'stem 80', bodyFile: `messages/${stem80}.md`, bodySha256: mSha },
+      { id: 'm-stem-81', from: 'claude', kind: 'mail', mailKind: 'question', text: 'STEM_81_MUST_FAIL', bodyFile: `messages/${stem81}.md`, bodySha256: mSha },
       { id: 'h-large-inline', from: 'grok', kind: 'handoff', goal: hugeBody },
       { id: 'h-short', from: 'codex', kind: 'handoff', goal: 'Short ping' },
       { id: 'h-evil', from: 'codex', kind: 'handoff', goal: 'EVIL_INLINE_MUST_NOT_FALLTHROUGH', bodyFile: '../../.env', bodySha256: hSha },
@@ -212,6 +218,10 @@ test('synchronous wake delivery emits only file paths for file-backed and large 
     const text = message(target, { mail: items, untested: [] }, { stateDir: dir });
     assert.ok(text.includes(join(dir, 'handoffs', 'h-file.md')), 'file-backed handoff must include exact file path');
     assert.ok(text.includes(join(dir, 'messages', 'm-file.md')), 'file-backed mail must include exact file path');
+    assert.ok(text.includes(join(dir, 'messages', `${stem80}.md`)), '80-char mail stem must match mailbox.mjs and be accepted');
+    assert.equal(text.includes(`read file ${join(dir, 'messages', `${stem81}.md`)}`), false, '81-char mail stem must be rejected by shared mailbox validator');
+    assert.doesNotMatch(text, /STEM_81_MUST_FAIL/);
+    assert.match(text, /m-stem-81[\s\S]*ARTIFACT_INTEGRITY_ERROR/);
     assert.ok(text.includes(join(dir, 'handoffs', 'h-large-inline.json')), 'large inline handoff must point to its JSON file');
     assert.doesNotMatch(text, /SECRET_LARGE_BODY_MARKER/, 'large/file-backed bodies must not be inlined in synchronous wake delivery');
     assert.match(text, /Short ping/, 'short messages remain concise inline');

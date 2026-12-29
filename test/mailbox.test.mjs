@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { appendFileSync, mkdtempSync, rmSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { inbox, post, readVerifiedMessageBody, receive } from '../skills/agent-coop/scripts/mailbox.mjs';
+import { inbox, isSafeMailBodyFile, post, readVerifiedMessageBody, receive } from '../skills/agent-coop/scripts/mailbox.mjs';
 
 function sandbox(t) {
   const dir = mkdtempSync(join(tmpdir(), 'mail-test-'));
@@ -94,6 +95,28 @@ test('regression: receive and inbox verify file-backed mailbox bodies and fail c
   await assert.rejects(() => receive(dir, 'grok', 0, 0), /ARTIFACT_INTEGRITY_ERROR/);
   // Clean up tampered body before subsequent unpaired metadata test.
   writeFileSync(fffdPath, Buffer.from('Marker \uFFFD end\n', 'utf8'));
+
+  // Boundary check on shared 80-char message stem validator: 80 chars accepted, 81 chars rejected.
+  const stem80 = 'm'.repeat(80);
+  const stem81 = 'm'.repeat(81);
+  assert.equal(isSafeMailBodyFile(`messages/${stem80}.md`), true);
+  assert.equal(isSafeMailBodyFile(`messages/${stem81}.md`), false);
+  const row80 = post(dir, {
+    id: stem80,
+    topic: 'stem-boundary',
+    from: 'claude',
+    to: 'grok',
+    kind: 'status',
+    body: 'Boundary 80 body',
+  });
+  assert.equal(readVerifiedMessageBody(dir, row80).body, 'Boundary 80 body\n');
+  const body81 = 'Boundary 81 body\n';
+  writeFileSync(join(dir, 'messages', `${stem81}.md`), body81, 'utf8');
+  const sha81 = createHash('sha256').update(body81, 'utf8').digest('hex');
+  assert.throws(
+    () => readVerifiedMessageBody(dir, { id: 'over', bodyFile: `messages/${stem81}.md`, bodySha256: sha81 }),
+    /ARTIFACT_INTEGRITY_ERROR/,
+  );
 
   // Unpaired bodyFile without bodySha256 fails closed.
   appendFileSync(

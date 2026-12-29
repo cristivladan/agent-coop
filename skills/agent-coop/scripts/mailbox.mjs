@@ -12,7 +12,8 @@ const requireThat = (ok, detail) => { if (!ok) throw new Error(detail); };
 const logPath = dir => join(dir, 'mail.jsonl');
 const LARGE_MAIL_INLINE_BYTES = 512;
 const MAX_MAIL_BODY_BYTES = 512 * 1024;
-const SAFE_MAIL_BODY_RE = /^messages\/[a-z0-9][a-z0-9._-]{0,79}\.md$/i;
+export const SAFE_MAIL_BODY_RE = /^messages\/[a-z0-9][a-z0-9._-]{0,79}\.md$/i;
+export const isSafeMailBodyFile = relPath => typeof relPath === 'string' && SAFE_MAIL_BODY_RE.test(relPath);
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 
 export function readVerifiedMessageBody(dir, row) {
@@ -22,7 +23,7 @@ export function readVerifiedMessageBody(dir, row) {
   if (hasFile !== hasSha) {
     throw new Error(`ARTIFACT_INTEGRITY_ERROR: Message "${row?.id ?? 'unknown'}" has unpaired bodyFile/bodySha256 metadata.`);
   }
-  if (typeof row.bodyFile !== 'string' || !SAFE_MAIL_BODY_RE.test(row.bodyFile)) {
+  if (!isSafeMailBodyFile(row.bodyFile)) {
     throw new Error(`ARTIFACT_INTEGRITY_ERROR: Invalid message bodyFile "${row.bodyFile}".`);
   }
   if (typeof row.bodySha256 !== 'string' || !SHA256_HEX_RE.test(row.bodySha256)) {

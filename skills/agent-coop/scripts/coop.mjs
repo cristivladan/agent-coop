@@ -2285,28 +2285,56 @@ function writeHandoffRecord(
       const fileBody = sections.join("\n\n").trimEnd() + "\n";
       bodySha256 = sha256Hex(fileBody);
       // Immutable content-addressed artifact path keyed by a hash of the FULL handoff ID
-      // guarantees distinct long IDs sharing a prefix never collide and interrupted rewrites
-      // never corrupt or invalidate the previously committed handoff capsule.
+      // guarantees distinct long IDs sharing a prefix never collide, and exclusive creation
+      // with content verification guarantees a legacy handoff sharing the generated stem
+      // can never have its committed body overwritten.
       const idHash = sha256Hex(id).slice(0, 8);
-      const relPath = `handoffs/${id.slice(0, 100)}.${idHash}.${bodySha256.slice(0, 12)}.md`;
-      const absBody = path.join(stateDir, relPath);
-      try {
-        const existingBodySt = fs.lstatSync(absBody);
-        if (existingBodySt.isSymbolicLink() || !existingBodySt.isFile()) {
-          throw new CliError(
-            `ARTIFACT_INTEGRITY_ERROR: Unsafe handoff body target "${relPath}".`,
-            4
-          );
+      const bodyBuf = Buffer.from(fileBody, "utf8");
+      let relPath = `handoffs/${id.slice(0, 100)}.${idHash}.${bodySha256.slice(0, 12)}.md`;
+      let written = false;
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const absBody = path.join(stateDir, relPath);
+        let existingBodySt = null;
+        try {
+          existingBodySt = fs.lstatSync(absBody);
+        } catch (err) {
+          if (err?.code !== "ENOENT") throw err;
         }
-      } catch (err) {
-        if (err instanceof CliError) throw err;
-        if (err?.code !== "ENOENT") throw err;
+        if (existingBodySt) {
+          if (existingBodySt.isSymbolicLink() || !existingBodySt.isFile()) {
+            throw new CliError(
+              `ARTIFACT_INTEGRITY_ERROR: Unsafe handoff body target "${relPath}".`,
+              4
+            );
+          }
+          const existingBuf = retryFs(() => fs.readFileSync(absBody));
+          if (existingBuf.equals(bodyBuf)) {
+            written = true;
+            break;
+          }
+          // Legacy-name collision with different content: allocate a distinct immutable filename.
+          const nonce = crypto.randomBytes(4).toString("hex");
+          relPath = `handoffs/${id.slice(0, 80)}.${idHash}.${bodySha256.slice(0, 12)}.${nonce}.md`;
+          continue;
+        }
+        try {
+          fs.writeFileSync(absBody, bodyBuf, { flag: "wx", mode: 0o600 });
+          written = true;
+          break;
+        } catch (err) {
+          if (err?.code === "EEXIST") {
+            const nonce = crypto.randomBytes(4).toString("hex");
+            relPath = `handoffs/${id.slice(0, 80)}.${idHash}.${bodySha256.slice(0, 12)}.${nonce}.md`;
+            continue;
+          }
+          throw err;
+        }
       }
-      atomicWriteFile(absBody, fileBody);
-      try {
-        fs.chmodSync(absBody, 0o600);
-      } catch {
-        // ignore on Windows
+      if (!written) {
+        throw new CliError(
+          `ARTIFACT_INTEGRITY_ERROR: Could not allocate immutable handoff body path for "${id}".`,
+          4
+        );
       }
       bodyFile = relPath;
       if (goalLarge) {
