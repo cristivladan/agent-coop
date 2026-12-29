@@ -2650,9 +2650,18 @@ async function reviewPrompt(cwd, base, job, sessionContext = null) {
     ? ('PR #' + sessionContext.scope.pr)
     : (sessionContext?.scope?.branch ? ('branch ' + sessionContext.scope.branch) : 'this review');
 
+  // Always validate the full PR diff against diffBase first so a commit that reverts all
+  // PR changes (empty full PR diff) or introduces a binary/oversized PR diff is rejected
+  // fail-closed as incomplete-diff even when an incremental delta is nonempty.
+  const fullDiff = await git(['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--binary', '--submodule=short',
+    diffBase + '...' + job.sha, '--']);
+  if (!fullDiff.trim() || /^(?:GIT binary patch|Binary files .* differ)$/m.test(fullDiff)) {
+    throw Object.assign(new Error('incomplete diff'), { diffReason: 'incomplete-diff' });
+  }
+
   let mode = resuming ? 'full-resumed' : 'full';
   let fallbackReason = null;
-  let diff = null;
+  let diff = fullDiff;
   if (resuming && prevSha) {
     if (prevSha.toLowerCase() === job.sha.toLowerCase()) {
       fallbackReason = 'same-sha';
@@ -2685,13 +2694,6 @@ async function reviewPrompt(cwd, base, job, sessionContext = null) {
       } else {
         fallbackReason = 'non-ancestor';
       }
-    }
-  }
-  if (mode !== 'delta') {
-    diff = await git(['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--binary', '--submodule=short',
-      diffBase + '...' + job.sha, '--']);
-    if (!diff.trim() || /^(?:GIT binary patch|Binary files .* differ)$/m.test(diff)) {
-      throw Object.assign(new Error('incomplete diff'), { diffReason: 'incomplete-diff' });
     }
   }
 
@@ -2778,14 +2780,21 @@ function parseCodexOutput(text, allowFence, resumeId) {
     }
     const completedTurns = parsedLines.filter(e => e?.type === 'turn.completed');
     if (completedTurns.length !== 1) throw new Error('session incomplete');
-    const started = parsedLines.find(e => e?.type === 'thread.started' && validSessionId(e.thread_id));
+    const startedEvents = parsedLines.filter(e => e?.type === 'thread.started');
+    const startedIds = new Set();
+    for (const ev of startedEvents) {
+      if (!validSessionId(ev.thread_id)) throw new Error('session incomplete');
+      startedIds.add(ev.thread_id.trim());
+    }
+    if (startedIds.size > 1) throw new Error('session incomplete');
+    const [threadId = null] = startedIds;
     const messages = parsedLines.filter(e => e?.type === 'item.completed'
       && e?.item?.type === 'agent_message' && typeof e.item.text === 'string');
     if (messages.length !== 1) throw new Error('session incomplete');
     const raw = messages[0].item.text;
     return {
       verdict: JSON.parse(unwrapFence(raw, allowFence)),
-      sessionId: started ? started.thread_id.trim() : null,
+      sessionId: threadId,
     };
   }
   return { verdict: JSON.parse(unwrapFence(text, allowFence)), sessionId: null };
