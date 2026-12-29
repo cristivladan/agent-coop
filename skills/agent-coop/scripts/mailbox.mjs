@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Trusted local peers only. No process control, network connection or implicit execution.
 import { createHash, randomBytes } from 'node:crypto';
-import { readFileSync, appendFileSync, mkdirSync, renameSync, statSync, unlinkSync, watch, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { lstatSync, readFileSync, appendFileSync, mkdirSync, realpathSync, renameSync, statSync, unlinkSync, watch, writeFileSync } from 'node:fs';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveStateDir, withTxnLock } from './coop.mjs';
 import { assertNotInsideStateDir } from './council.mjs';
@@ -12,6 +12,45 @@ const requireThat = (ok, detail) => { if (!ok) throw new Error(detail); };
 const logPath = dir => join(dir, 'mail.jsonl');
 const LARGE_MAIL_INLINE_BYTES = 512;
 const MAX_MAIL_BODY_BYTES = 512 * 1024;
+const SAFE_MAIL_BODY_RE = /^messages\/[a-z0-9][a-z0-9._-]{0,79}\.md$/i;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+
+export function readVerifiedMessageBody(dir, row) {
+  const hasFile = row?.bodyFile !== undefined;
+  const hasSha = row?.bodySha256 !== undefined;
+  if (!hasFile && !hasSha) return null;
+  if (hasFile !== hasSha) {
+    throw new Error(`ARTIFACT_INTEGRITY_ERROR: Message "${row?.id ?? 'unknown'}" has unpaired bodyFile/bodySha256 metadata.`);
+  }
+  if (typeof row.bodyFile !== 'string' || !SAFE_MAIL_BODY_RE.test(row.bodyFile)) {
+    throw new Error(`ARTIFACT_INTEGRITY_ERROR: Invalid message bodyFile "${row.bodyFile}".`);
+  }
+  if (typeof row.bodySha256 !== 'string' || !SHA256_HEX_RE.test(row.bodySha256)) {
+    throw new Error(`ARTIFACT_INTEGRITY_ERROR: Malformed message bodySha256 for "${row.bodyFile}".`);
+  }
+  const fullPath = join(dir, row.bodyFile);
+  let st;
+  try {
+    st = lstatSync(fullPath);
+  } catch {
+    throw new Error(`ARTIFACT_INTEGRITY_ERROR: Missing message body file "${row.bodyFile}".`);
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error(`ARTIFACT_INTEGRITY_ERROR: Message body "${row.bodyFile}" must be a regular non-symlink file.`);
+  }
+  const realRoot = realpathSync(dir);
+  const realFile = realpathSync(fullPath);
+  const rel = relative(realRoot, realFile);
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
+    throw new Error(`ARTIFACT_INTEGRITY_ERROR: Message body "${row.bodyFile}" escapes state directory.`);
+  }
+  const body = readFileSync(fullPath, 'utf8');
+  const actual = createHash('sha256').update(body, 'utf8').digest('hex');
+  if (actual !== row.bodySha256.toLowerCase()) {
+    throw new Error(`ARTIFACT_INTEGRITY_ERROR: Digest mismatch for "${row.bodyFile}" (expected ${row.bodySha256}, got ${actual}).`);
+  }
+  return { bodyPath: fullPath, body };
+}
 
 function truncateUtf8Bytes(text, maxBytes) {
   const buf = Buffer.from(text, 'utf8');
@@ -154,7 +193,14 @@ export function inbox(dir, agent, after = 0, now = Date.now()) {
       if (row.kind === 'capacity') {
         capacity.set(row.pool, { pool:row.pool, band:now >= row.at && now < row.at + row.ttlSec * 1000
           ? row.band : 'unknown', seq:row.seq });
-      } else if (row.seq > after) events.push(row);
+      } else if (row.seq > after) {
+        if (row.bodyFile !== undefined || row.bodySha256 !== undefined) {
+          const { bodyPath } = readVerifiedMessageBody(dir, row);
+          events.push({ ...row, bodyPath });
+        } else {
+          events.push(row);
+        }
+      }
     }
     return { cursor:rows.length, events, capacity:[...capacity.values()] };
   });

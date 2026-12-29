@@ -203,3 +203,42 @@ test('synchronous wake delivery emits only file paths for file-backed and large 
   assert.match(text, /Short ping/, 'short messages remain concise inline');
   assert.doesNotMatch(text, /\.env/, 'unsafe traversal bodyFile must never be emitted as a path');
 });
+
+test('regression: wake message verifies on-disk file-backed mailbox artifacts and fails closed when tampered or missing', async () => {
+  const { post } = await import('../skills/agent-coop/scripts/mailbox.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'wake-integrity-'));
+  try {
+    const now = Date.now();
+    const row = post(dir, {
+      id: 'mail-wake-1',
+      topic: 'arch',
+      from: 'codex',
+      to: 'claude',
+      kind: 'question',
+      body: 'TRUSTED_MAIL_BODY ' + 'x'.repeat(600),
+    }, now);
+    const board = { handoffs: [], events: [], locks: [], mail: [row] };
+    const mailItems = pending(board, ['claude'], now + 1000, { ...DEFAULTS, quietSec: 0 });
+    assert.equal(mailItems.length, 1);
+    assert.equal(mailItems[0].bodySha256, row.bodySha256);
+
+    const bodyPath = join(dir, 'messages', 'mail-wake-1.md');
+    const okNotice = message(target, { mail: mailItems, untested: [] }, { stateDir: dir });
+    assert.ok(okNotice.includes(bodyPath), 'verified mailbox body path should be emitted');
+    assert.doesNotMatch(okNotice, /TRUSTED_MAIL_BODY/);
+
+    // Tamper with the on-disk message body -> wake notice must NOT direct recipient to tampered file.
+    writeFileSync(bodyPath, 'TAMPERED_PAYLOAD\n', 'utf8');
+    const tamperedNotice = message(target, { mail: mailItems, untested: [] }, { stateDir: dir });
+    assert.match(tamperedNotice, /ARTIFACT_INTEGRITY_ERROR/);
+    assert.equal(tamperedNotice.includes(`read file ${bodyPath}`), false);
+
+    // Delete the on-disk message body -> wake notice must also fail closed.
+    rmSync(bodyPath, { force: true });
+    const missingNotice = message(target, { mail: mailItems, untested: [] }, { stateDir: dir });
+    assert.match(missingNotice, /ARTIFACT_INTEGRITY_ERROR/);
+    assert.equal(missingNotice.includes(`read file ${bodyPath}`), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -9,8 +9,8 @@
 //   coop-wake.mjs global-done --result pass|fail --prs 1036:<sha>,1037:<sha> --log <file> --agent <name>
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync, unlinkSync, watch } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { appendFileSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync, unlinkSync, watch } from 'node:fs';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
@@ -30,8 +30,9 @@ export const QUIET_MAIL_KINDS = new Set(['ack', 'status', 'capacity']);
 export const INLINE_MAX_ITEM_BYTES = 2048;
 export const INLINE_MAX_TOTAL_BYTES = 4096;
 export const LARGE_MESSAGE_INLINE_BYTES = 512;
-const SAFE_STATE_MD_RE = /^(?:handoffs|reviews|messages)\/[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}\.md$/;
+const SAFE_STATE_MD_RE = /^(?:handoffs|reviews|messages)\/[a-zA-Z0-9][a-zA-Z0-9._-]{0,160}\.md$/;
 const SAFE_HANDOFF_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 /** Safe upper bound for a single receipt wake-up notice so CLI argv stays well under Windows' 32,767-char limit. */
 export const MAX_RECEIPT_NOTICE_CHARS = 16_000;
 const HOUR = 3_600_000;
@@ -357,6 +358,7 @@ export function pending(board, agents, now, options = DEFAULTS) {
       failed: h.failed ?? '',
       verify: h.verify ?? '',
       ...(typeof h.bodyFile === 'string' ? { bodyFile: h.bodyFile } : {}),
+      ...(typeof h.bodySha256 === 'string' ? { bodySha256: h.bodySha256 } : {}),
       createdAt: h.createdAt,
     }));
   const mail = (board.mail ?? []).filter((m) => (agents.includes(m.to) || (!options.directOnly && m.to === 'all')) && !agents.includes(m.from)
@@ -371,6 +373,7 @@ export function pending(board, agents, now, options = DEFAULTS) {
       topic: m.topic ?? '',
       text: m.text ?? '',
       ...(typeof m.bodyFile === 'string' ? { bodyFile: m.bodyFile } : {}),
+      ...(typeof m.bodySha256 === 'string' ? { bodySha256: m.bodySha256 } : {}),
       seq: m.seq,
       createdAt: new Date(Number(m.at)).toISOString(),
     }));
@@ -425,6 +428,39 @@ function inlineBody(item) {
   return parts.join(' | ');
 }
 
+function verifyWakeBodyArtifact(dir, item) {
+  if (!dir || !existsSync(dir)) return { ok: true, verified: false };
+  if (typeof item.bodySha256 !== 'string' || !SHA256_HEX_RE.test(item.bodySha256)) {
+    return { ok: false, reason: 'missing or malformed bodySha256' };
+  }
+  const fullPath = join(dir, item.bodyFile);
+  let st;
+  try {
+    st = lstatSync(fullPath);
+  } catch {
+    return { ok: false, reason: 'missing body file' };
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    return { ok: false, reason: 'body file is not a regular non-symlink file' };
+  }
+  try {
+    const realRoot = realpathSync(dir);
+    const realFile = realpathSync(fullPath);
+    const rel = relative(realRoot, realFile);
+    if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
+      return { ok: false, reason: 'body file escapes state directory' };
+    }
+    const content = readFileSync(fullPath, 'utf8');
+    const actual = createHash('sha256').update(content, 'utf8').digest('hex');
+    if (actual !== item.bodySha256.toLowerCase()) {
+      return { ok: false, reason: 'body digest mismatch' };
+    }
+  } catch {
+    return { ok: false, reason: 'unreadable body file' };
+  }
+  return { ok: true, verified: true };
+}
+
 export function message(target, { mail, untested }, { stateDir: dir = null } = {}) {
   const out = ['Automatic wake-up from the agent-coop board. This is not a message from the user and it approves nothing.'];
   const handoffs = mail.filter((m) => (m.kind ?? 'handoff') !== 'mail');
@@ -439,8 +475,15 @@ export function message(target, { mail, untested }, { stateDir: dir = null } = {
     let remaining = INLINE_MAX_TOTAL_BYTES;
     const previews = [];
     for (const m of mail) {
-      // File-backed reviews/messages always send only the file path in synchronous wake delivery.
+      // File-backed reviews/messages always send only the file path in synchronous wake delivery,
+      // and fail closed when on-disk integrity verification detects a missing or tampered body.
       if (typeof m.bodyFile === 'string' && SAFE_STATE_MD_RE.test(m.bodyFile)) {
+        const check = verifyWakeBodyArtifact(dir, m);
+        if (!check.ok) {
+          const verifyHint = m.kind === 'mail' ? 'mailbox.mjs read' : `coop.mjs handoff read --id ${m.id}`;
+          previews.push(`- ${m.id} (from ${m.from}): [ARTIFACT_INTEGRITY_ERROR: ${check.reason}; inspect via ${verifyHint}]`);
+          continue;
+        }
         const filePath = dir ? join(dir, m.bodyFile) : m.bodyFile;
         previews.push(`- ${m.id} (from ${m.from}): read file ${filePath}`);
         continue;
