@@ -63,6 +63,14 @@ for `config.team`. In team mode the following rules take precedence over the def
      on the exact final `HEAD` SHA via `coop review record` and verify `coop review check` exits
      `0`. Any new commit invalidates prior approval (`STALE_REVIEW`, exit `5`) and requires an
      incremental peer re-review if the user still wants the review gate.
+7. **Large reviews and large messages go to files; synchronous communication carries only the file path.**
+   Never dump multi-paragraph reviews, detailed findings, diffs, or large inter-agent messages
+   (> 512 bytes) inline into synchronous wake notices, mailbox lines, chat handoffs, or inter-agent
+   pings. Write the full text to a file (`coop review record --body-file`, `coop handoff write --body-file`,
+   `mailbox.mjs post --body-file`, or automatic spill to `<stateDir>/reviews/<id>.md`,
+   `<stateDir>/handoffs/<id>.md`, `<stateDir>/messages/<id>.md`), and pass only the concise pointer
+   containing the file path synchronously. `coop-wake.mjs` automatically sends path-only pointers
+   for file-backed items and large handoffs (> 512 bytes).
 
 ## Choose roles and share test results
 
@@ -179,7 +187,8 @@ node skills/agent-coop/scripts/coop.mjs handoff write \
   --failed "Tried stateless JWT refresh; failed revocation test" \
   --verify "npm test -- auth"
 ```
-The peer reads it with `handoff read --id pr42-review`, which flags `staleSha` if `HEAD` changed.
+The peer reads it with `handoff read --id pr42-review`, which flags `staleSha` if `HEAD` changed and verifies `bodySha256` whenever a file-backed body (`--body-file` or auto-spilled > 512 bytes in `handoffs/<id>.md`) is attached.
+Large review findings (`--body-file` or `--summary` > 512 bytes on `coop review record`) are likewise stored atomically under `<stateDir>/reviews/<reviewId>.md` with SHA-256 verification and referenced by path.
 
 ### 6. Shared Dead-End Cache (Avoid Repeating Peer Failures)
 Check proven dead ends before debugging a tricky area, and log your own failed attempts:

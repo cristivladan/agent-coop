@@ -184,3 +184,22 @@ test('wait wakes quickly via fs.watch when a new handoff or mail lands', async (
     assert.ok(elapsedMs < 5000, `Expected fs.watch wakeup under 5s, took ${elapsedMs}ms`);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('synchronous wake delivery emits only file paths for file-backed and large items and rejects unsafe bodyFile paths', () => {
+  const dir = join(tmpdir(), 'coop-state-demo');
+  const hugeBody = 'SECRET_LARGE_BODY_MARKER ' + 'detail '.repeat(120);
+  const items = [
+    { id: 'h-file', from: 'codex', kind: 'handoff', goal: hugeBody, bodyFile: 'handoffs/h-file.md' },
+    { id: 'm-file', from: 'claude', kind: 'mail', mailKind: 'question', text: hugeBody, bodyFile: 'messages/m-file.md' },
+    { id: 'h-large-inline', from: 'grok', kind: 'handoff', goal: hugeBody },
+    { id: 'h-short', from: 'codex', kind: 'handoff', goal: 'Short ping' },
+    { id: 'h-evil', from: 'codex', kind: 'handoff', goal: 'Short safe text', bodyFile: '../../.env' },
+  ];
+  const text = message(target, { mail: items, untested: [] }, { stateDir: dir });
+  assert.ok(text.includes(join(dir, 'handoffs', 'h-file.md')), 'file-backed handoff must include exact file path');
+  assert.ok(text.includes(join(dir, 'messages', 'm-file.md')), 'file-backed mail must include exact file path');
+  assert.ok(text.includes(join(dir, 'handoffs', 'h-large-inline.json')), 'large inline handoff must point to its JSON file');
+  assert.doesNotMatch(text, /SECRET_LARGE_BODY_MARKER/, 'large/file-backed bodies must not be inlined in synchronous wake delivery');
+  assert.match(text, /Short ping/, 'short messages remain concise inline');
+  assert.doesNotMatch(text, /\.env/, 'unsafe traversal bodyFile must never be emitted as a path');
+});

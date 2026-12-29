@@ -24,6 +24,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createBatch, runBatch } from "./batch.mjs";
 import {
   assertExternalInputPath,
+  assertNotInsideStateDir,
   getCouncilPaths,
   readCouncilsStrict,
   replayCouncils,
@@ -62,6 +63,112 @@ const TIER_RANK = {
 };
 
 const VALID_TIERS = new Set(Object.keys(TIER_RANK));
+const LARGE_INLINE_BYTES = 512;
+const MAX_BODY_FILE_BYTES = 512 * 1024;
+const SAFE_STATE_ARTIFACT_RE =
+  /^(handoffs|reviews|messages)\/[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}\.md$/;
+
+function sha256Hex(content) {
+  return crypto.createHash("sha256").update(content, "utf8").digest("hex");
+}
+
+function truncateUtf8OneLine(text, maxBytes) {
+  const oneLine = String(text ?? "").replace(/\s+/g, " ").trim();
+  const buf = Buffer.from(oneLine, "utf8");
+  if (buf.length <= maxBytes) return oneLine;
+  let end = maxBytes;
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1;
+  return buf.subarray(0, end).toString("utf8").trimEnd();
+}
+
+function readExternalBodyFile(filePath, cwd, stateDir, label) {
+  assertNotInsideStateDir(filePath, stateDir, label, CliError);
+  const resolved = path.isAbsolute(filePath)
+    ? filePath
+    : path.resolve(cwd || process.cwd(), filePath);
+  assertNotInsideStateDir(resolved, stateDir, label, CliError);
+  let stat;
+  try {
+    stat = fs.statSync(resolved);
+  } catch (err) {
+    throw new CliError(`Cannot read ${label} "${filePath}": ${err.message}`, 64);
+  }
+  if (!stat.isFile() || stat.size > MAX_BODY_FILE_BYTES) {
+    throw new CliError(
+      `Invalid ${label} "${filePath}" (must be a regular file <= 512 KiB).`,
+      64
+    );
+  }
+  const raw = fs.readFileSync(resolved, "utf8");
+  if (raw.includes("\x00") || !raw.trim()) {
+    throw new CliError(
+      `Invalid ${label} "${filePath}" (empty or binary).`,
+      64
+    );
+  }
+  return raw.replace(/\r\n/g, "\n");
+}
+
+function readVerifiedStateArtifact(
+  stateDir,
+  relPath,
+  expectedSha256,
+  expectedPrefix
+) {
+  if (
+    typeof relPath !== "string" ||
+    !SAFE_STATE_ARTIFACT_RE.test(relPath) ||
+    !relPath.startsWith(`${expectedPrefix}/`)
+  ) {
+    throw new CliError(
+      `ARTIFACT_INTEGRITY_ERROR: Invalid state artifact path "${relPath}".`,
+      4
+    );
+  }
+  if (
+    typeof expectedSha256 !== "string" ||
+    !/^[0-9a-f]{64}$/i.test(expectedSha256)
+  ) {
+    throw new CliError(
+      `ARTIFACT_INTEGRITY_ERROR: Missing or malformed SHA-256 digest for "${relPath}".`,
+      4
+    );
+  }
+  const fullPath = path.join(stateDir, relPath);
+  let st;
+  try {
+    st = fs.lstatSync(fullPath);
+  } catch {
+    throw new CliError(
+      `ARTIFACT_INTEGRITY_ERROR: Missing artifact file "${relPath}".`,
+      4
+    );
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new CliError(
+      `ARTIFACT_INTEGRITY_ERROR: Artifact "${relPath}" must be a regular non-symlink file.`,
+      4
+    );
+  }
+  const realRoot = fs.realpathSync(stateDir);
+  const realFile = fs.realpathSync(fullPath);
+  const rel = path.relative(realRoot, realFile);
+  if (rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new CliError(
+      `ARTIFACT_INTEGRITY_ERROR: Artifact "${relPath}" escapes state directory.`,
+      4
+    );
+  }
+  const content = retryFs(() => fs.readFileSync(fullPath, "utf8"));
+  const actual = sha256Hex(content);
+  if (actual !== expectedSha256.toLowerCase()) {
+    throw new CliError(
+      `ARTIFACT_INTEGRITY_ERROR: Digest mismatch for "${relPath}" (expected ${expectedSha256}, got ${actual}).`,
+      4
+    );
+  }
+  return { absPath: fullPath, content };
+}
 
 // ---------------------------------------------------------------------------
 // Utility helpers (Windows-safe atomic FS & sleep)
@@ -317,6 +424,8 @@ function getPaths(stateDir) {
     txnLock: path.join(stateDir, "locks", ".txn.lock"),
     claimsDir: path.join(stateDir, "claims"),
     handoffsDir: path.join(stateDir, "handoffs"),
+    reviewsDir: path.join(stateDir, "reviews"),
+    messagesDir: path.join(stateDir, "messages"),
     debatesLog: path.join(stateDir, "debates.jsonl"),
     deadEndsLog: path.join(stateDir, "dead-ends.jsonl"),
     reviewsLog: path.join(stateDir, "reviews.jsonl"),
@@ -2125,9 +2234,20 @@ function cmdHandoff(subcmd, flags) {
     const fromAgent = sanitizeId(getStringFlag(flags, "from"), "--from");
     const toAgent = getStringFlag(flags, "to", "any");
     const mode = getStringFlag(flags, "mode", "handoff");
-    const goal = getStringFlag(flags, "goal", "");
-    if (!goal) {
-      throw new CliError("Missing required --goal for handoff write.", 64);
+    const bodyFileFlag = getStringFlag(flags, "body-file", "");
+    const externalBody = bodyFileFlag
+      ? readExternalBodyFile(bodyFileFlag, cwd, stateDir, "--body-file")
+      : null;
+    const rawGoal = getStringFlag(flags, "goal", "");
+    const firstBodyLine = externalBody
+      ? externalBody
+          .split("\n")
+          .map((l) => l.replace(/^#+\s*/, "").trim())
+          .find(Boolean) || ""
+      : "";
+    const goalInput = rawGoal || truncateUtf8OneLine(firstBodyLine, 200);
+    if (!goalInput) {
+      throw new CliError("Missing required --goal (or --body-file) for handoff write.", 64);
     }
     const files = [
       ...getListFlag(flags, "files"),
@@ -2135,7 +2255,7 @@ function cmdHandoff(subcmd, flags) {
     ];
     const failedHypotheses = getListFlag(flags, "failed");
     const verifyCmd = getStringFlag(flags, "verify", "");
-    const notes = getStringFlag(flags, "notes", "");
+    const rawNotes = getStringFlag(flags, "notes", "");
     const branch = getStringFlag(flags, "branch", "").trim() || null;
     if (branch && (/[\0\r\n]/.test(branch) || branch.startsWith("-") || branch.includes(".."))) {
       throw new CliError(`Invalid --branch "${branch}" for handoff write.`, 64);
@@ -2145,7 +2265,38 @@ function cmdHandoff(subcmd, flags) {
       getStringFlag(flags, "sha") ||
       (headRes.status === 0 ? headRes.stdout : null);
 
+    const goalLarge = Buffer.byteLength(goalInput, "utf8") > LARGE_INLINE_BYTES;
+    const notesLarge = Buffer.byteLength(rawNotes, "utf8") > LARGE_INLINE_BYTES;
+    const spillToFile = Boolean(externalBody || goalLarge || notesLarge);
+
     const record = withTxnLock(stateDir, (paths) => {
+      let bodyFile = null;
+      let bodySha256 = null;
+      let goal = goalInput;
+      let notes = rawNotes;
+      if (spillToFile) {
+        const relPath = `handoffs/${id}.md`;
+        const sections = [];
+        if (goalLarge) sections.push(`## Goal\n\n${goalInput}`);
+        if (notesLarge) sections.push(`## Notes\n\n${rawNotes}`);
+        if (externalBody) sections.push(externalBody.trimEnd());
+        const fileBody = sections.join("\n\n").trimEnd() + "\n";
+        const absBody = path.join(paths.handoffsDir, `${id}.md`);
+        atomicWriteFile(absBody, fileBody);
+        try {
+          fs.chmodSync(absBody, 0o600);
+        } catch {
+          // ignore on Windows
+        }
+        bodyFile = relPath;
+        bodySha256 = sha256Hex(fileBody);
+        if (goalLarge) {
+          goal = `${truncateUtf8OneLine(goalInput, 240)} [see ${relPath}]`;
+        }
+        if (notesLarge) {
+          notes = `See ${relPath}`;
+        }
+      }
       const capsule = {
         schemaVersion: 1,
         id,
@@ -2159,17 +2310,29 @@ function cmdHandoff(subcmd, flags) {
         failedHypotheses,
         verifyCmd,
         notes,
+        ...(bodyFile ? { bodyFile, bodySha256 } : {}),
         createdAt: nowIso(),
       };
       atomicWriteJson(path.join(paths.handoffsDir, `${id}.json`), capsule);
-      logEvent(paths, "handoff_written", { id, fromAgent, toAgent, mode, commitSha });
+      logEvent(paths, "handoff_written", {
+        id,
+        fromAgent,
+        toAgent,
+        mode,
+        commitSha,
+        ...(bodyFile ? { bodyFile } : {}),
+      });
       return capsule;
     });
 
-    emit(record, asJson, [
+    const emitted = record.bodyFile
+      ? { ...record, bodyPath: path.join(stateDir, record.bodyFile) }
+      : record;
+    emit(emitted, asJson, [
       `Wrote Context Capsule "${record.id}" (${record.mode}) from ${record.fromAgent} -> ${record.toAgent}`,
       `  commitSha: ${record.commitSha || "(non-git)"}`,
       `  goal:      ${record.goal}`,
+      ...(emitted.bodyPath ? [`  bodyPath:  ${emitted.bodyPath}`] : []),
     ]);
     return;
   }
@@ -2181,21 +2344,47 @@ function cmdHandoff(subcmd, flags) {
     if (!capsule) {
       throw new CliError(`Handoff "${id}" not found.`, 1);
     }
+    let bodyArtifact = null;
+    const hasBodyFile = capsule.bodyFile !== undefined;
+    const hasBodySha = capsule.bodySha256 !== undefined;
+    if (hasBodyFile !== hasBodySha) {
+      throw new CliError(
+        `ARTIFACT_INTEGRITY_ERROR: Handoff "${id}" has unpaired bodyFile/bodySha256 metadata.`,
+        4
+      );
+    }
+    if (hasBodyFile) {
+      bodyArtifact = readVerifiedStateArtifact(
+        stateDir,
+        capsule.bodyFile,
+        capsule.bodySha256,
+        "handoffs"
+      );
+    }
     const headRes = runGit(["rev-parse", "HEAD"], cwd);
     const currentHead = headRes.status === 0 ? headRes.stdout : null;
     const staleSha = Boolean(
       capsule.commitSha && currentHead && capsule.commitSha !== currentHead
     );
-    const output = { ...capsule, currentHead, staleSha };
+    const output = {
+      ...capsule,
+      ...(bodyArtifact
+        ? { bodyPath: bodyArtifact.absPath, body: bodyArtifact.content }
+        : {}),
+      currentHead,
+      staleSha,
+    };
     emit(output, asJson, [
       `Handoff "${capsule.id}" (${capsule.mode}): ${capsule.fromAgent} -> ${capsule.toAgent}`,
       `  goal:      ${capsule.goal}`,
       `  commitSha: ${capsule.commitSha || "-"} ${staleSha ? `(STALE! current HEAD is ${currentHead})` : "(matches HEAD)"}`,
       `  files:     ${(capsule.files || []).join(", ") || "-"}`,
       `  verify:    ${capsule.verifyCmd || "-"}`,
+      ...(bodyArtifact ? [`  bodyPath:  ${bodyArtifact.absPath}`] : []),
       ...(capsule.failedHypotheses?.length
         ? [`  failed:    ${capsule.failedHypotheses.join(" | ")}`]
         : []),
+      ...(bodyArtifact ? ["--- body ---", bodyArtifact.content.trimEnd()] : []),
     ]);
     return;
   }
@@ -2443,6 +2632,33 @@ function validateReviewEvent(ev, contextLabel = "review entry") {
       4
     );
   }
+  const hasReportFile = ev.reportFile !== undefined;
+  const hasReportSha = ev.reportSha256 !== undefined;
+  if (hasReportFile !== hasReportSha) {
+    throw new CliError(
+      `Invalid ${contextLabel} in reviews.jsonl: reportFile and reportSha256 must both be present or both omitted (failing closed).`,
+      4
+    );
+  }
+  if (
+    hasReportFile &&
+    (typeof ev.reportFile !== "string" ||
+      !/^reviews\/[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}\.md$/.test(ev.reportFile))
+  ) {
+    throw new CliError(
+      `Invalid ${contextLabel} in reviews.jsonl: unsafe reportFile "${ev.reportFile}" (failing closed).`,
+      4
+    );
+  }
+  if (
+    hasReportSha &&
+    (typeof ev.reportSha256 !== "string" || !/^[0-9a-f]{64}$/i.test(ev.reportSha256))
+  ) {
+    throw new CliError(
+      `Invalid ${contextLabel} in reviews.jsonl: malformed reportSha256 (failing closed).`,
+      4
+    );
+  }
   return ev;
 }
 
@@ -2544,7 +2760,7 @@ function evaluateReviews(events, targetSha, author) {
 
 // A headless review may finish after a human or another session has already
 // reviewed this SHA. Check and append under the same board transaction.
-function recordReview(stateDir, cwd, { reviewer, model, verdict, summary, commitSha, explicitAuthor }, poolAliases = null) {
+function recordReview(stateDir, cwd, { reviewer, model, verdict, summary, bodyText = null, commitSha, explicitAuthor }, poolAliases = null) {
   return withTxnLock(stateDir, (paths) => {
     const reviews = readReviewsStrict(paths.reviewsLog);
     const author = resolveReviewAuthor(explicitAuthor, paths, cwd);
@@ -2557,15 +2773,53 @@ function recordReview(stateDir, cwd, { reviewer, model, verdict, summary, commit
     if (poolAliases && reviews.some(r => r.commitSha.toLowerCase() === commitSha.toLowerCase()
       && r.author.toLowerCase() === author.toLowerCase()
       && poolAliases.some(alias => r.reviewer.toLowerCase() === alias.toLowerCase()))) return null;
+    const reviewId = crypto.randomUUID();
+    const ts = nowIso();
+    const summaryLarge = Buffer.byteLength(summary, "utf8") > LARGE_INLINE_BYTES;
+    let reportFile = null;
+    let reportSha256 = null;
+    let storedSummary = summary;
+    if (bodyText || summaryLarge) {
+      reportFile = `reviews/${reviewId}.md`;
+      const fullBody =
+        bodyText && summaryLarge
+          ? `## Summary\n\n${summary.trimEnd()}\n\n## Details\n\n${bodyText.trimEnd()}`
+          : (bodyText || summary).trimEnd();
+      const reportContent = [
+        `# Review ${reviewId}`,
+        "",
+        `- **Commit:** \`${commitSha}\``,
+        `- **Author:** ${author}`,
+        `- **Reviewer:** ${reviewer}${model ? ` (${model})` : ""}`,
+        `- **Verdict:** ${verdict}`,
+        `- **Recorded:** ${ts}`,
+        "",
+        fullBody,
+        "",
+      ].join("\n");
+      const absReport = path.join(paths.reviewsDir, `${reviewId}.md`);
+      atomicWriteFile(absReport, reportContent);
+      try {
+        fs.chmodSync(absReport, 0o600);
+      } catch {
+        // ignore on Windows
+      }
+      reportSha256 = sha256Hex(reportContent);
+      if (summaryLarge) {
+        storedSummary = `${truncateUtf8OneLine(summary, 240)} [full review: ${reportFile}]`;
+      }
+    }
     const rec = {
-      schemaVersion: 1, reviewId: crypto.randomUUID(), ts: nowIso(),
-      commitSha, author, reviewer, model, verdict, summary,
+      schemaVersion: 1, reviewId, ts,
+      commitSha, author, reviewer, model, verdict, summary: storedSummary,
+      ...(reportFile ? { reportFile, reportSha256 } : {}),
       ...(poolAliases ? { source: "review-pool" } : {}),
     };
     validateReviewEvent(rec);
     appendJsonLineAtomic(paths.reviewsLog, rec);
     logEvent(paths, "review_recorded", {
       reviewId: rec.reviewId, commitSha, author, reviewer, model, verdict,
+      ...(reportFile ? { reportFile } : {}),
       ...(poolAliases ? { source: "review-pool" } : {}),
     });
     return rec;
@@ -2589,7 +2843,18 @@ function cmdReview(subcmd, flags) {
     );
     const model = getStringFlag(flags, "model", "") || null;
     const verdict = getStringFlag(flags, "verdict", "").toLowerCase();
-    const summary = getStringFlag(flags, "summary", "").trim();
+    const bodyFileFlag = getStringFlag(flags, "body-file", "");
+    const bodyText = bodyFileFlag
+      ? readExternalBodyFile(bodyFileFlag, cwd, stateDir, "--body-file")
+      : null;
+    const rawSummary = getStringFlag(flags, "summary", "").trim();
+    const firstBodyLine = bodyText
+      ? bodyText
+          .split("\n")
+          .map((l) => l.replace(/^#+\s*/, "").trim())
+          .find(Boolean) || ""
+      : "";
+    const summary = rawSummary || truncateUtf8OneLine(firstBodyLine, 200);
     if (!["approve", "request-changes"].includes(verdict)) {
       throw new CliError(
         `review record requires --verdict approve or --verdict request-changes.`,
@@ -2597,7 +2862,7 @@ function cmdReview(subcmd, flags) {
       );
     }
     if (!summary) {
-      throw new CliError(`review record requires --summary "<notes>".`, 64);
+      throw new CliError(`review record requires --summary "<notes>" (or --body-file <path>).`, 64);
     }
     const hasShaFlag = Object.prototype.hasOwnProperty.call(flags, "sha");
     const commitSha = resolveCommitSha(
@@ -2608,12 +2873,16 @@ function cmdReview(subcmd, flags) {
     const explicitAuthor = getStringFlag(flags, "author");
 
     const entry = recordReview(stateDir, cwd, {
-      reviewer, model, verdict, summary, commitSha, explicitAuthor,
+      reviewer, model, verdict, summary, bodyText, commitSha, explicitAuthor,
     });
+    const emitted = entry.reportFile
+      ? { ...entry, reportPath: path.join(stateDir, entry.reportFile) }
+      : entry;
 
-    emit(entry, asJson, [
+    emit(emitted, asJson, [
       `Recorded ${entry.verdict.toUpperCase()} review [${entry.reviewId.slice(0, 8)}] by ${entry.reviewer}${entry.model ? ` (${entry.model})` : ""} on ${entry.commitSha.slice(0, 8)} (author=${entry.author})`,
       `  summary: ${entry.summary}`,
+      ...(emitted.reportPath ? [`  report:  ${emitted.reportPath}`] : []),
     ]);
     return;
   }
@@ -2630,11 +2899,21 @@ function cmdReview(subcmd, flags) {
     const author = resolveReviewAuthor(explicitAuthor, paths, cwd);
     const events = readReviewsStrict(paths.reviewsLog);
     const result = evaluateReviews(events, commitSha, author);
+    const verifiedReviews = result.reviews.map((r) => {
+      if (!r.reportFile) return r;
+      const verified = readVerifiedStateArtifact(
+        stateDir,
+        r.reportFile,
+        r.reportSha256,
+        "reviews"
+      );
+      return { ...r, reportPath: verified.absPath };
+    });
 
     const statusRes = runGit(["status", "--porcelain"], cwd);
     const dirty =
       statusRes.status === 0 && Boolean(statusRes.stdout.trim().length > 0);
-    const output = { ...result, dirty };
+    const output = { ...result, reviews: verifiedReviews, dirty };
 
     const lines = [
       `Peer review gate for ${output.targetSha.slice(0, 8)} (author=${output.author}): ${output.status}`,
@@ -2661,6 +2940,11 @@ function cmdReview(subcmd, flags) {
         `  No peer review found for ${output.targetSha.slice(0, 8)}. Request a peer review before pushing or merging.`
       );
     }
+    for (const r of verifiedReviews) {
+      if (r.reportPath) {
+        lines.push(`  Report (${r.reviewer}, ${r.verdict}): ${r.reportPath}`);
+      }
+    }
 
     emit(output, asJson, lines);
     if (!output.passed) {
@@ -2682,12 +2966,18 @@ function cmdReview(subcmd, flags) {
     const filtered = (filterSha
       ? all.filter((r) => (r.commitSha || "").toLowerCase() === filterSha)
       : all
-    ).map((r) => ({
-      ...r,
-      staleSha: Boolean(
-        r.commitSha && currentHead && r.commitSha.toLowerCase() !== currentHead
-      ),
-    }));
+    ).map((r) => {
+      const verified = r.reportFile
+        ? readVerifiedStateArtifact(stateDir, r.reportFile, r.reportSha256, "reviews")
+        : null;
+      return {
+        ...r,
+        ...(verified ? { reportPath: verified.absPath } : {}),
+        staleSha: Boolean(
+          r.commitSha && currentHead && r.commitSha.toLowerCase() !== currentHead
+        ),
+      };
+    });
 
     emit(
       { currentHead, reviews: filtered },
@@ -2696,7 +2986,7 @@ function cmdReview(subcmd, flags) {
         ? ["No reviews recorded."]
         : filtered.map(
             (r) =>
-              `  [${r.verdict.toUpperCase()}] ${r.commitSha.slice(0, 8)}${r.staleSha ? " (STALE)" : ""} by ${r.reviewer}${r.model ? `/${r.model}` : ""} (author=${r.author}): ${r.summary}`
+              `  [${r.verdict.toUpperCase()}] ${r.commitSha.slice(0, 8)}${r.staleSha ? " (STALE)" : ""} by ${r.reviewer}${r.model ? `/${r.model}` : ""} (author=${r.author}): ${r.summary}${r.reportPath ? ` (report: ${r.reportPath})` : ""}`
           )
     );
     return;

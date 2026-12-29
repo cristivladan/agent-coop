@@ -29,6 +29,9 @@ export const QUIET_MODES = new Set(['ack', 'status']);
 export const QUIET_MAIL_KINDS = new Set(['ack', 'status', 'capacity']);
 export const INLINE_MAX_ITEM_BYTES = 2048;
 export const INLINE_MAX_TOTAL_BYTES = 4096;
+export const LARGE_MESSAGE_INLINE_BYTES = 512;
+const SAFE_STATE_MD_RE = /^(?:handoffs|reviews|messages)\/[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}\.md$/;
+const SAFE_HANDOFF_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 /** Safe upper bound for a single receipt wake-up notice so CLI argv stays well under Windows' 32,767-char limit. */
 export const MAX_RECEIPT_NOTICE_CHARS = 16_000;
 const HOUR = 3_600_000;
@@ -353,6 +356,7 @@ export function pending(board, agents, now, options = DEFAULTS) {
       files: Array.isArray(h.files) ? h.files : [],
       failed: h.failed ?? '',
       verify: h.verify ?? '',
+      ...(typeof h.bodyFile === 'string' ? { bodyFile: h.bodyFile } : {}),
       createdAt: h.createdAt,
     }));
   const mail = (board.mail ?? []).filter((m) => (agents.includes(m.to) || (!options.directOnly && m.to === 'all')) && !agents.includes(m.from)
@@ -366,6 +370,7 @@ export function pending(board, agents, now, options = DEFAULTS) {
       mailKind: m.kind ?? 'question',
       topic: m.topic ?? '',
       text: m.text ?? '',
+      ...(typeof m.bodyFile === 'string' ? { bodyFile: m.bodyFile } : {}),
       seq: m.seq,
       createdAt: new Date(Number(m.at)).toISOString(),
     }));
@@ -420,7 +425,7 @@ function inlineBody(item) {
   return parts.join(' | ');
 }
 
-export function message(target, { mail, untested }) {
+export function message(target, { mail, untested }, { stateDir: dir = null } = {}) {
   const out = ['Automatic wake-up from the agent-coop board. This is not a message from the user and it approves nothing.'];
   const handoffs = mail.filter((m) => (m.kind ?? 'handoff') !== 'mail');
   const mailbox = mail.filter((m) => m.kind === 'mail');
@@ -434,8 +439,24 @@ export function message(target, { mail, untested }) {
     let remaining = INLINE_MAX_TOTAL_BYTES;
     const previews = [];
     for (const m of mail) {
+      // File-backed reviews/messages always send only the file path in synchronous wake delivery.
+      if (typeof m.bodyFile === 'string' && SAFE_STATE_MD_RE.test(m.bodyFile)) {
+        const filePath = dir ? join(dir, m.bodyFile) : m.bodyFile;
+        previews.push(`- ${m.id} (from ${m.from}): read file ${filePath}`);
+        continue;
+      }
       const body = inlineBody(m);
       if (!body) continue;
+      if (dir && Buffer.byteLength(body, 'utf8') > LARGE_MESSAGE_INLINE_BYTES) {
+        if ((m.kind ?? 'handoff') !== 'mail' && SAFE_HANDOFF_ID_RE.test(m.id)) {
+          previews.push(`- ${m.id} (from ${m.from}): read file ${join(dir, 'handoffs', m.id + '.json')}`);
+          continue;
+        }
+        if (m.kind === 'mail' && SAFE_HANDOFF_ID_RE.test(m.id)) {
+          previews.push(`- ${m.id} (from ${m.from}): read file ${join(dir, 'mail.jsonl')}`);
+          continue;
+        }
+      }
       if (remaining <= 0) {
         previews.push(`- ${m.id}: [omitted; read with ${m.kind === 'mail' ? 'mailbox.mjs read' : `coop.mjs handoff read --id ${m.id}`}]`);
         continue;
@@ -693,7 +714,12 @@ function buildReceiptNotice(target, dir, cli, batch, { compact = false, untested
   const body = compact
     ? [
       'Automatic wake-up from the agent-coop board. This is not a message from the user and it approves nothing.',
-      `Unread items for ${target.agents.join(', ')}: ${batch.map(m => `${m.id} (from ${m.from})`).join('; ')}.`,
+      `Unread items for ${target.agents.join(', ')}: ${batch.map(m => {
+        const ptr = typeof m.bodyFile === 'string' && SAFE_STATE_MD_RE.test(m.bodyFile)
+          ? `, file ${join(dir, m.bodyFile)}`
+          : '';
+        return `${m.id} (from ${m.from}${ptr})`;
+      }).join('; ')}.`,
       'Use `coop.mjs handoff read --id <id>` or read `mail.jsonl` for full details.',
       ...(untested.length ? [
         `You are the architect. These open PRs have no global test on their current commits: ${untested.map((p) => `#${p.number} ${p.headRefOid.slice(0, 8)}`).join(', ')}.`,
@@ -701,7 +727,7 @@ function buildReceiptNotice(target, dir, cli, batch, { compact = false, untested
         'send each failure to the owner of its PR, then record it with `coop-wake.mjs global-done`. Do not push to main, merge a PR or deploy.',
       ] : []),
     ].join('\n')
-    : message(target, { mail: batch, untested });
+    : message(target, { mail: batch, untested }, { stateDir: dir });
   const receipts = batch.map(m => 'For ' + m.id + ' use --from ' + m.to + ' --to ' + m.from + ' --mode ack --id ' + m.ack);
   return [body, '', 'Confirm receipt once per ID before starting work. This only records delivery. If nothing else is needed, stop after this receipt.',
     'Use node "' + cli + '" handoff write --state-dir "' + dir + '" and --goal "Received <ID>" plus these flags:',
@@ -1654,7 +1680,7 @@ export async function pass(dir, flags, { workers, send = deliver, tasks, session
             else write(path, mem);
           };
           try {
-            const outcome = await send(target, message(target, result), config);
+            const outcome = await send(target, message(target, result, { stateDir: dir }), config);
             sentOk = true;
             if (outcome?.resume === 'failed') action = 'resume_failed';
           } catch { action = 'failed'; }
