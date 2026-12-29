@@ -1819,3 +1819,118 @@ test("regression: feature/path overlaps and architect role ALWAYS escalate to th
     rmSafe(tmp);
   }
 });
+
+test("regression: large reviews, handoffs, and mailbox messages are written to files with integrity verification and compact pointers", async () => {
+  const { post } = await import("../skills/agent-coop/scripts/mailbox.mjs");
+  const tmp = makeTempDir("file-backed");
+  try {
+    const repo = path.join(tmp, "repo");
+    fs.mkdirSync(repo, { recursive: true });
+    git(["init", "-q"], repo);
+    fs.writeFileSync(path.join(repo, "a.txt"), "hello\n", "utf8");
+    git(["add", "a.txt"], repo);
+    git(["commit", "-q", "-m", "init"], repo);
+    const stateDir = path.join(tmp, "state");
+    assert.equal(runCoop(["init", "--state-dir", stateDir], { cwd: repo }).status, 0);
+    const headSha = git(["rev-parse", "HEAD"], repo);
+
+    // 1. Large review summary (> 512 B) auto-spills to reviews/<reviewId>.md with compact reviews.jsonl entry.
+    const bigFinding = "Detailed finding: " + "line-evidence ".repeat(60);
+    const revLarge = runCoop(
+      [
+        "review", "record", "--state-dir", stateDir, "--agent", "codex",
+        "--author", "antigravity", "--sha", headSha, "--verdict", "request-changes",
+        "--summary", bigFinding, "--json",
+      ],
+      { cwd: repo }
+    );
+    assert.equal(revLarge.status, 0, revLarge.stderr);
+    const revObj = JSON.parse(revLarge.stdout);
+    assert.match(revObj.reportFile, /^reviews\/[0-9a-f-]+\.md$/);
+    assert.match(revObj.reportSha256, /^[0-9a-f]{64}$/);
+    assert.ok(Buffer.byteLength(revObj.summary, "utf8") < 350, "summary stored in reviews.jsonl must stay compact");
+    assert.ok(revObj.summary.includes(revObj.reportFile));
+    assert.equal(fs.existsSync(revObj.reportPath), true);
+    assert.match(fs.readFileSync(revObj.reportPath, "utf8"), /Detailed finding:/);
+
+    // 2. review record --body-file writes reportFile and derives summary when omitted; rejects internal stateDir files.
+    const extReviewFile = path.join(tmp, "peer-review.md");
+    fs.writeFileSync(extReviewFile, "# Security Audit\n\nFull detailed review findings.\n", "utf8");
+    const revBody = runCoop(
+      [
+        "review", "record", "--state-dir", stateDir, "--agent", "claude",
+        "--author", "antigravity", "--sha", headSha, "--verdict", "approve",
+        "--body-file", extReviewFile, "--json",
+      ],
+      { cwd: repo }
+    );
+    assert.equal(revBody.status, 0, revBody.stderr);
+    const revBodyObj = JSON.parse(revBody.stdout);
+    assert.equal(revBodyObj.summary, "Security Audit");
+    assert.match(fs.readFileSync(revBodyObj.reportPath, "utf8"), /Full detailed review findings/);
+    const revInternalReject = runCoop(
+      [
+        "review", "record", "--state-dir", stateDir, "--agent", "grok",
+        "--author", "antigravity", "--sha", headSha, "--verdict", "approve",
+        "--body-file", revBodyObj.reportPath,
+      ],
+      { cwd: repo }
+    );
+    assert.equal(revInternalReject.status, 64);
+
+    // 3. handoff write --body-file & large goal/notes auto-spill to handoffs/<id>.md; handoff read verifies SHA-256.
+    const extHandoffFile = path.join(tmp, "handoff-body.md");
+    fs.writeFileSync(extHandoffFile, "# Architecture Handoff\n\nLong context payload.\n", "utf8");
+    const hw = runCoop(
+      [
+        "handoff", "write", "--state-dir", stateDir, "--id", "h-large",
+        "--from", "antigravity", "--to", "codex", "--body-file", extHandoffFile, "--json",
+      ],
+      { cwd: repo }
+    );
+    assert.equal(hw.status, 0, hw.stderr);
+    const hwObj = JSON.parse(hw.stdout);
+    assert.equal(hwObj.bodyFile, "handoffs/h-large.md");
+    assert.equal(hwObj.bodyPath, path.join(stateDir, "handoffs", "h-large.md"));
+    const hr = runCoop(["handoff", "read", "--state-dir", stateDir, "--id", "h-large", "--json"], { cwd: repo });
+    assert.equal(hr.status, 0, hr.stderr);
+    const hrObj = JSON.parse(hr.stdout);
+    assert.equal(hrObj.bodyPath, hwObj.bodyPath);
+    assert.match(hrObj.body, /Long context payload/);
+
+    // Tampering with handoffs/h-large.md fails closed with exit 4 (ARTIFACT_INTEGRITY_ERROR).
+    fs.writeFileSync(hwObj.bodyPath, "tampered content\n", "utf8");
+    const hrTampered = runCoop(["handoff", "read", "--state-dir", stateDir, "--id", "h-large"], { cwd: repo });
+    assert.equal(hrTampered.status, 4);
+    assert.match(hrTampered.stderr, /ARTIFACT_INTEGRITY_ERROR/);
+
+    // 4. mailbox.mjs post with large body writes messages/<id>.md and keeps mail.jsonl compact.
+    const mailRow = post(stateDir, {
+      id: "msg-large",
+      topic: "arch",
+      from: "antigravity",
+      to: "codex",
+      kind: "question",
+      body: "# Long Question\n\n" + "context ".repeat(200),
+    });
+    assert.equal(mailRow.bodyFile, "messages/msg-large.md");
+    assert.match(mailRow.bodySha256, /^[0-9a-f]{64}$/);
+    assert.ok(mailRow.text.length <= 640);
+    assert.match(mailRow.text, /messages\/msg-large\.md/);
+    assert.equal(fs.existsSync(path.join(stateDir, "messages", "msg-large.md")), true);
+
+    // 5. validateReviewEvent rejects unsafe reportFile traversal fail-closed (exit 4).
+    fs.appendFileSync(
+      path.join(stateDir, "reviews.jsonl"),
+      JSON.stringify({
+        schemaVersion: 1, reviewId: "bad-1", ts: new Date().toISOString(),
+        commitSha: headSha, author: "antigravity", reviewer: "grok", verdict: "approve",
+        summary: "ok", reportFile: "../config.json",
+      }) + "\n"
+    );
+    const badCheck = runCoop(["review", "list", "--state-dir", stateDir], { cwd: repo });
+    assert.equal(badCheck.status, 4);
+  } finally {
+    rmSafe(tmp);
+  }
+});
