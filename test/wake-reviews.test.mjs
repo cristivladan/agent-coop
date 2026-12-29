@@ -479,34 +479,98 @@ test('wrong SHA, failed process, missing diff and unpinned batches never create 
   assert.equal(existsSync(join(dir, 'reviews.jsonl')), false);
 });
 
-test('native providers use isolated sessions and provider-specific input formats without interpolating source into argv', async () => {
+test('native providers use isolated stateful sessions, preserve security flags on resume, and avoid argv interpolation', async () => {
   const prompt = 'private text $(x) | echo %PATH%\n"quotes"';
   const result = { sha, verdict: 'request-changes', summary: 'fix' };
   const expected = { claude: 'claude', antigravity: 'agy', grok: 'grok', codex: process.execPath };
   for (const [via, cmd] of Object.entries(expected)) {
-    let path;
-    const run = async ({ resolvedExec, args, stdinText, cwd, timeoutSec }) => {
-      path = cwd;
+    const workspaceId = '11111111-2222-4333-8444-55555555555' + ({ claude: '1', antigravity: '2', grok: '3', codex: '4' }[via]);
+    let round1Cwd;
+    let capturedId = null;
+    const round1Run = async ({ resolvedExec, args, stdinText, cwd, timeoutSec }) => {
+      round1Cwd = cwd;
       assert.equal(timeoutSec, 60);
       assert.equal(resolvedExec.cmd, cmd);
       assert.equal(resolvedExec.isBatch, false);
       assert.ok(!args.join(' ').includes('private text'));
-      let stdout = JSON.stringify(result);
+      assert.ok(!args.includes('--ephemeral'));
+      assert.ok(!args.includes('--no-session-persistence'));
+      let stdout;
       if (via === 'grok') {
         assert.equal(readFileSync(join(cwd, args[1]), 'utf8'), prompt);
         assert.equal(stdinText, '');
+        assert.equal(args[args.indexOf('--output-format') + 1], 'json');
+        stdout = JSON.stringify({ type: 'result', subtype: 'success', is_error: false, stopReason: 'end_turn', sessionId: 'grok-sess-1', result: JSON.stringify(result) });
       } else if (via === 'antigravity') {
         assert.equal(JSON.parse(stdinText).message.content, prompt);
-        stdout = JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: stdout } });
+        stdout = [
+          JSON.stringify({ event: 'init', conversation_id: 'agy-conv-1' }),
+          JSON.stringify({ event: 'result', result: { status: 'SUCCESS', conversation_id: 'agy-conv-1', response: JSON.stringify(result) } }),
+        ].join('\n');
+      } else if (via === 'claude') {
+        assert.equal(stdinText, prompt);
+        assert.equal(args[args.indexOf('--output-format') + 1], 'json');
+        stdout = JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: 'claude-sess-1', result: JSON.stringify(result) });
       } else {
         assert.equal(stdinText, prompt);
-        assert.ok(args.includes(via === 'codex' ? '--ephemeral' : '--no-session-persistence'));
+        assert.ok(args.includes('--json'));
+        stdout = [
+          JSON.stringify({ type: 'thread.started', thread_id: 'codex-thread-1' }),
+          JSON.stringify({ type: 'item.completed', item: { id: 'item_1', type: 'agent_message', text: JSON.stringify(result) } }),
+        ].join('\n');
       }
       return { stdout, exitCode: 0 };
     };
-    assert.deepEqual(await reviewSession({ via, reviewPool: { ...pool, timeoutSec: 60 } },
-      { codexPath: process.execPath }, prompt, run), result);
-    assert.ok(!existsSync(path));
+    assert.deepEqual(await reviewSession(
+      { via, reviewPool: { ...pool, timeoutSec: 60 } },
+      { codexPath: process.execPath },
+      prompt,
+      round1Run,
+      { workspaceId, onSessionId: id => { capturedId = id; } },
+    ), result);
+    assert.ok(capturedId, via + ' must capture persistent session id');
+    // Persistent session directory stays empty (prompt files removed) and ready for resume.
+    assert.equal(existsSync(round1Cwd), true);
+    assert.equal(existsSync(join(round1Cwd, 'review.txt')), false);
+
+    // Round 2 resume reuses the exact same isolated workspace and keeps every restriction flag.
+    const round2Run = async ({ resolvedExec, args, stdinText, cwd }) => {
+      assert.equal(resolvedExec.cmd, cmd);
+      assert.equal(cwd, round1Cwd);
+      assert.ok(!args.includes('--ephemeral'));
+      assert.ok(!args.includes('--no-session-persistence'));
+      if (via === 'codex') {
+        assert.ok(args.includes('read-only') && args.includes('--ignore-user-config') && args.includes('shell_tool'));
+        const idx = args.indexOf('resume');
+        assert.ok(idx > 0);
+        assert.equal(args[idx + 1], '--all');
+        assert.equal(args[idx + 2], capturedId);
+        assert.equal(stdinText, prompt);
+        return { exitCode: 0, stdout: JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify(result) } }) };
+      }
+      if (via === 'claude') {
+        assert.ok(args.includes('--restricted') && args.includes('--strict-mcp-config') && args.includes('--disable-slash-commands'));
+        assert.equal(args[args.indexOf('--resume') + 1], capturedId);
+        assert.equal(stdinText, prompt);
+        return { exitCode: 0, stdout: JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: capturedId, result: JSON.stringify(result) }) };
+      }
+      if (via === 'antigravity') {
+        assert.equal(args[args.indexOf('--conversation') + 1], capturedId);
+        assert.ok(args.includes('--disable-slash-commands'));
+        return { exitCode: 0, stdout: JSON.stringify({ event: 'result', result: { status: 'SUCCESS', conversation_id: capturedId, response: JSON.stringify(result) } }) };
+      }
+      assert.equal(args[args.indexOf('--resume') + 1], capturedId);
+      assert.ok(args.includes('--no-subagents') && args.includes('--disable-web-search') && args.includes('MCPTool(*)'));
+      return { exitCode: 0, stdout: JSON.stringify({ type: 'result', subtype: 'success', is_error: false, stopReason: 'end_turn', sessionId: capturedId, result: JSON.stringify(result) }) };
+    };
+    assert.deepEqual(await reviewSession(
+      { via, reviewPool: { ...pool, timeoutSec: 60 } },
+      { codexPath: process.execPath },
+      prompt,
+      round2Run,
+      { workspaceId, sessionId: capturedId },
+    ), result);
+    rmSync(round1Cwd, { recursive: true, force: true });
   }
 });
 
@@ -3111,4 +3175,396 @@ test('review followup: pinned report scope survives supersession without joining
   request('pr18-current', { commitSha: other });
   const [row] = await step({ listPrs: async () => [{ number: 18, state: 'OPEN', headRefOid: other }] }, { 'dry-run': true });
   assert.equal(row.reviews.find(r => r.sha === sha)?.state, 'superseded');
+});
+
+test('stateful reviewPool: persists session across restarts, resumes round 2+ with incremental delta diff, and supports branch scope', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { cwd, git } = repository(dir, 0);
+  writeFileSync(join(cwd, 'round1.js'), 'export const ROUND_ONE_ONLY = "alpha";\n');
+  git('add', 'round1.js');
+  git('commit', '-qm', 'round 1');
+  const sha1 = git('rev-parse', 'HEAD');
+  writeFileSync(join(cwd, 'round2.js'), 'export const ROUND_TWO_DELTA = "beta";\n');
+  git('add', 'round2.js');
+  git('commit', '-qm', 'round 2');
+  const sha2 = git('rev-parse', 'HEAD');
+
+  configure([{ ...route, reviewPool: { ...pool, maxParallel: 2 } }]);
+  const seen = [];
+  const session = async (_, __, prompt, opts) => {
+    seen.push({ sessionId: opts?.sessionId ?? null, workspaceId: opts?.workspaceId ?? null, round: opts?.round, prompt });
+    const targetSha = prompt.includes(sha2) ? sha2 : sha1;
+    return {
+      sha: targetSha,
+      verdict: targetSha === sha1 ? 'request-changes' : 'approve',
+      summary: targetSha === sha1 ? 'round 1 finding' : 'delta verified',
+      sessionId: opts?.sessionId ?? 'codex-thread-pr1345',
+    };
+  };
+
+  // Round 1 on PR #1345 (full diff).
+  request('pr1345-r1', { commitSha: sha1 });
+  const t1 = new Map();
+  const [r1] = await step({ session, tasks: t1 }, { cwd });
+  await Promise.all(t1.values());
+  assert.equal(r1.reviews[0].state, 'reviewed');
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].sessionId, null);
+  assert.match(seen[0].prompt, /ROUND_ONE_ONLY/);
+  assert.doesNotMatch(seen[0].prompt, /ROUND_TWO_DELTA/);
+
+  const sessionsPath = join(dir, 'wake/reviews/audit.sessions.json');
+  const afterR1 = JSON.parse(readFileSync(sessionsPath, 'utf8'));
+  const [entryR1] = Object.values(afterR1.sessions);
+  assert.equal(entryR1.pr, 1345);
+  assert.equal(entryR1.sessionId, 'codex-thread-pr1345');
+  assert.equal(entryR1.lastReviewedSha, sha1);
+  assert.equal(entryR1.roundCount, 1);
+  assert.equal(entryR1.archivedAt, null);
+  t.after(() => rmSync(join(tmpdir(), 'coop-peer-session-' + entryR1.workspaceId), { recursive: true, force: true }));
+
+  // Round 2 on PR #1345 after simulated worker restart (fresh tasks map): resumes same session with incremental delta only.
+  request('pr1345-r2', { commitSha: sha2 });
+  const t2 = new Map();
+  const [r2] = await step({ session, tasks: t2 }, { cwd });
+  await Promise.all(t2.values());
+  assert.equal(r2.reviews.find(r => r.sha === sha2)?.state, 'reviewed');
+  assert.equal(seen.length, 2);
+  assert.equal(seen[1].sessionId, 'codex-thread-pr1345');
+  assert.equal(seen[1].workspaceId, entryR1.workspaceId);
+  assert.match(seen[1].prompt, /Round 2 incremental follow-up review for PR #1345/);
+  assert.match(seen[1].prompt, new RegExp(`${sha1}\\.\\.${sha2}`));
+  assert.match(seen[1].prompt, /ROUND_TWO_DELTA/);
+  assert.doesNotMatch(seen[1].prompt, /ROUND_ONE_ONLY/);
+
+  const afterR2 = JSON.parse(readFileSync(sessionsPath, 'utf8'));
+  const [entryR2] = Object.values(afterR2.sessions);
+  assert.equal(entryR2.sessionId, 'codex-thread-pr1345');
+  assert.equal(entryR2.lastReviewedSha, sha2);
+  assert.equal(entryR2.roundCount, 2);
+
+  // Branch-scoped requests (via CLI --branch and no PR number) also share one persistent session and receive incremental delta.
+  const coopCli = join(scripts, 'coop.mjs');
+  execFileSync(process.execPath, [coopCli, 'handoff', 'write', '--state-dir', dir, '--id', 'br-r1',
+    '--from', 'bob', '--to', 'codex', '--mode', 'review', '--sha', sha1, '--branch', 'feat/stateful',
+    '--goal', 'Review branch round 1'], { cwd, encoding: 'utf8' });
+  execFileSync(process.execPath, [coopCli, 'handoff', 'write', '--state-dir', dir, '--id', 'br-r2',
+    '--from', 'bob', '--to', 'codex', '--mode', 'review', '--sha', sha2, '--branch', 'feat/stateful',
+    '--goal', 'Review branch round 2'], { cwd, encoding: 'utf8' });
+  assert.throws(() => execFileSync(process.execPath, [coopCli, 'handoff', 'write', '--state-dir', dir,
+    '--id', 'br-bad', '--from', 'bob', '--to', 'codex', '--mode', 'review', '--sha', sha1,
+    '--branch', '../bad', '--goal', 'Bad branch'], { cwd, stdio: 'pipe' }));
+  const branchSeen = [];
+  const branchSession = async (_, __, prompt, opts) => {
+    branchSeen.push({ sessionId: opts?.sessionId ?? null, prompt });
+    const targetSha = prompt.match(/"sha":"([a-f0-9]{40})"/)[1];
+    return { sha: targetSha, verdict: 'approve', summary: 'branch ok', sessionId: opts?.sessionId ?? 'branch-sess-1' };
+  };
+  // br-r1 and br-r2 are both present: same branch serializes them (round 1 runs first, round 2 waits then resumes).
+  await step({ session: branchSession }, { cwd });
+  await step({ session: branchSession }, { cwd });
+  assert.equal(branchSeen.length, 2);
+  assert.equal(branchSeen[0].sessionId, null);
+  assert.equal(branchSeen[1].sessionId, 'branch-sess-1');
+  assert.match(branchSeen[1].prompt, /branch feat\/stateful/);
+  assert.match(branchSeen[1].prompt, /ROUND_TWO_DELTA/);
+  assert.doesNotMatch(branchSeen[1].prompt, /ROUND_ONE_ONLY/);
+  const afterBranch = JSON.parse(readFileSync(sessionsPath, 'utf8'));
+  for (const rec of Object.values(afterBranch.sessions)) {
+    if (rec.workspaceId) t.after(() => rmSync(join(tmpdir(), 'coop-peer-session-' + rec.workspaceId), { recursive: true, force: true }));
+  }
+});
+
+test('stateful reviewPool: falls back to full diff in the same session when lastReviewedSha is not an ancestor (amend/rebase)', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { cwd, git } = repository(dir, 0);
+  writeFileSync(join(cwd, 'base.js'), 'export const INITIAL_PR_CHANGE = 1;\n');
+  git('add', 'base.js');
+  git('commit', '-qm', 'initial');
+  const sha1 = git('rev-parse', 'HEAD');
+
+  configure([{ ...route, reviewPool: pool }]);
+  const seen = [];
+  const session = async (_, __, prompt, opts) => {
+    seen.push({ sessionId: opts?.sessionId ?? null, prompt });
+    const targetSha = prompt.match(/"sha":"([a-f0-9]{40})"/)[1];
+    return { sha: targetSha, verdict: targetSha === sha1 ? 'request-changes' : 'approve', summary: 'checked', sessionId: opts?.sessionId ?? 'sess-rebase-42' };
+  };
+  request('pr42-r1', { commitSha: sha1 });
+  await step({ session }, { cwd });
+
+  // Amend the commit so sha1 is no longer an ancestor of sha2.
+  writeFileSync(join(cwd, 'extra.js'), 'export const AMENDED_EXTRA = 2;\n');
+  git('add', 'extra.js');
+  git('commit', '--amend', '-qm', 'amended');
+  const sha2 = git('rev-parse', 'HEAD');
+  assert.notEqual(sha2, sha1);
+
+  request('pr42-r2', { commitSha: sha2 });
+  const [r2] = await step({ session }, { cwd });
+  assert.equal(r2.reviews.find(r => r.sha === sha2)?.state, 'reviewed');
+  assert.equal(seen.length, 2);
+  assert.equal(seen[1].sessionId, 'sess-rebase-42', 'must keep the same stateful session on rebase/amend');
+  assert.match(seen[1].prompt, /not an ancestor/);
+  assert.match(seen[1].prompt, /INITIAL_PR_CHANGE/);
+  assert.match(seen[1].prompt, /AMENDED_EXTRA/);
+
+  const saved = JSON.parse(readFileSync(join(dir, 'wake/reviews/audit.sessions.json'), 'utf8'));
+  const [rec] = Object.values(saved.sessions);
+  assert.equal(rec.sessionId, 'sess-rebase-42');
+  assert.equal(rec.lastReviewedSha, sha2);
+  assert.equal(rec.roundCount, 2);
+  t.after(() => rmSync(join(tmpdir(), 'coop-peer-session-' + rec.workspaceId), { recursive: true, force: true }));
+});
+
+test('stateful reviewPool: serializes concurrent rounds of the same (PR, reviewer) while running distinct PRs in parallel', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { cwd, git } = repository(dir, 0);
+  const baseSha = git('rev-parse', 'main');
+  git('checkout', '-q', '-B', 'pr1345', baseSha);
+  writeFileSync(join(cwd, 'a.js'), 'export const a = 1;\n');
+  git('add', 'a.js');
+  git('commit', '-qm', 'pr1345 r1');
+  const pr1345r1 = git('rev-parse', 'HEAD');
+  writeFileSync(join(cwd, 'b.js'), 'export const b = 2;\n');
+  git('add', 'b.js');
+  git('commit', '-qm', 'pr1345 r2');
+  const pr1345r2 = git('rev-parse', 'HEAD');
+  git('checkout', '-q', '-B', 'pr1346', baseSha);
+  writeFileSync(join(cwd, 'c.js'), 'export const c = 3;\n');
+  git('add', 'c.js');
+  git('commit', '-qm', 'pr1346 r1');
+  const pr1346r1 = git('rev-parse', 'HEAD');
+  git('checkout', '-q', 'main');
+
+  configure([{ ...route, reviewPool: { ...pool, maxParallel: 2 } }]);
+  const now = Date.now();
+  request('pr1345-r1', { commitSha: pr1345r1, createdAt: new Date(now - 3000).toISOString() });
+  request('pr1345-r2', { commitSha: pr1345r2, createdAt: new Date(now - 2000).toISOString() });
+  request('pr1346-r1', { commitSha: pr1346r1, createdAt: new Date(now - 1000).toISOString() });
+
+  const tasks = new Map();
+  const gates = new Map();
+  const launches = [];
+  const session = async (_, __, prompt, opts) => {
+    const targetSha = prompt.match(/"sha":"([a-f0-9]{40})"/)[1];
+    launches.push({ targetSha, sessionId: opts?.sessionId ?? null, prompt });
+    return new Promise(resolve => {
+      gates.set(targetSha, () => resolve({
+        sha: targetSha,
+        verdict: targetSha === pr1345r1 ? 'request-changes' : 'approve',
+        summary: 'ok ' + targetSha.slice(0, 8),
+        sessionId: opts?.sessionId ?? (targetSha === pr1346r1 ? 'sess-1346' : 'sess-1345'),
+      }));
+    });
+  };
+
+  // Dry-run previews pr1345-r1 & pr1346-r1 ready, pr1345-r2 waiting (serialized on PR #1345).
+  const [preview] = await step({ session, tasks }, { cwd, 'dry-run': true });
+  assert.deepEqual(preview.reviews.map(r => [r.ids[0], r.state]), [
+    ['pr1345-r1', 'ready'],
+    ['pr1345-r2', 'waiting'],
+    ['pr1346-r1', 'ready'],
+  ]);
+
+  const [first] = await step({ session, tasks }, { cwd });
+  assert.deepEqual(first.reviews.map(r => [r.ids[0], r.state]), [
+    ['pr1345-r1', 'running'],
+    ['pr1345-r2', 'waiting'],
+    ['pr1346-r1', 'running'],
+  ]);
+  for (let i = 0; i < 200 && gates.size < 2; i++) await new Promise(r => setTimeout(r, 15));
+  assert.equal(gates.size, 2);
+
+  // Another poll while pr1345-r1 is running must NOT start pr1345-r2 concurrently.
+  const [whileBusy] = await step({ session, tasks }, { cwd });
+  assert.equal(whileBusy.reviews.find(r => r.ids.includes('pr1345-r2'))?.state, 'waiting');
+  assert.equal(tasks.size, 2);
+
+  // Finish pr1345-r1: next poll launches pr1345-r2 resuming sess-1345 with incremental delta while pr1346-r1 still runs.
+  gates.get(pr1345r1)();
+  await Promise.race(tasks.values());
+  const [second] = await step({ session, tasks }, { cwd });
+  assert.equal(second.reviews.find(r => r.ids.includes('pr1345-r2'))?.state, 'running');
+  for (let i = 0; i < 200 && !gates.has(pr1345r2); i++) await new Promise(r => setTimeout(r, 15));
+  const r2Launch = launches.find(l => l.targetSha === pr1345r2);
+  assert.equal(r2Launch.sessionId, 'sess-1345');
+  assert.match(r2Launch.prompt, /export const b = 2/);
+  assert.doesNotMatch(r2Launch.prompt, /export const a = 1/);
+
+  gates.get(pr1345r2)();
+  gates.get(pr1346r1)();
+  await Promise.all(tasks.values());
+  assert.equal(records(dir).length, 3);
+  const saved = JSON.parse(readFileSync(join(dir, 'wake/reviews/audit.sessions.json'), 'utf8'));
+  assert.equal(Object.keys(saved.sessions).length, 2);
+  for (const rec of Object.values(saved.sessions)) {
+    if (rec.workspaceId) t.after(() => rmSync(join(tmpdir(), 'coop-peer-session-' + rec.workspaceId), { recursive: true, force: true }));
+  }
+});
+
+test('stateful reviewPool: preserves session on transient error and recovers once with full diff on expired provider session', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { cwd, git } = repository(dir, 0);
+  writeFileSync(join(cwd, 'f1.js'), 'export const FIRST_FILE = 1;\n');
+  git('add', 'f1.js');
+  git('commit', '-qm', 'c1');
+  const sha1 = git('rev-parse', 'HEAD');
+  writeFileSync(join(cwd, 'f2.js'), 'export const SECOND_FILE = 2;\n');
+  git('add', 'f2.js');
+  git('commit', '-qm', 'c2');
+  const sha2 = git('rev-parse', 'HEAD');
+  writeFileSync(join(cwd, 'f3.js'), 'export const THIRD_FILE = 3;\n');
+  git('add', 'f3.js');
+  git('commit', '-qm', 'c3');
+  const sha3 = git('rev-parse', 'HEAD');
+
+  configure([{ ...route, reviewPool: pool }]);
+  let mode = 'round1';
+  const calls = [];
+  const wrappedSession = (target, config, prompt, opts) => reviewSession(
+    target,
+    { ...config, codexPath: process.execPath },
+    prompt,
+    async ({ args, stdinText, cwd: runCwd }) => {
+      calls.push({ mode, args, stdinText, cwd: runCwd });
+      const targetSha = stdinText.match(/"sha":"([a-f0-9]{40})"/)[1];
+      if (mode === 'round1') {
+        return {
+          exitCode: 0,
+          stdout: [
+            JSON.stringify({ type: 'thread.started', thread_id: 'codex-old-thread' }),
+            JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify({ sha: targetSha, verdict: 'request-changes', summary: 'r1' }) } }),
+          ].join('\n'),
+        };
+      }
+      if (mode === 'transient-fail') {
+        return { exitCode: 1, stdout: '', stderr: 'Error: temporary network timeout' };
+      }
+      if (mode === 'expired-then-fresh') {
+        if (args.includes('resume')) {
+          return { exitCode: 1, stdout: '', stderr: 'Error: thread codex-old-thread not found' };
+        }
+        return {
+          exitCode: 0,
+          stdout: [
+            JSON.stringify({ type: 'thread.started', thread_id: 'codex-new-thread' }),
+            JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify({ sha: targetSha, verdict: 'approve', summary: 'fresh session ok' }) } }),
+          ].join('\n'),
+        };
+      }
+      throw new Error('unexpected mode');
+    },
+    opts,
+  );
+
+  const sessionsPath = join(dir, 'wake/reviews/audit.sessions.json');
+  request('pr77-r1', { commitSha: sha1 });
+  await step({ session: wrappedSession }, { cwd });
+  const rec1 = Object.values(JSON.parse(readFileSync(sessionsPath, 'utf8')).sessions)[0];
+  assert.equal(rec1.sessionId, 'codex-old-thread');
+  assert.equal(rec1.lastReviewedSha, sha1);
+  const oldWorkspaceDir = join(tmpdir(), 'coop-peer-session-' + rec1.workspaceId);
+  t.after(() => rmSync(oldWorkspaceDir, { recursive: true, force: true }));
+
+  // Round 2 transient network failure must NOT discard codex-old-thread or advance lastReviewedSha.
+  mode = 'transient-fail';
+  request('pr77-r2', { commitSha: sha2 });
+  const [r2] = await step({ session: wrappedSession }, { cwd });
+  assert.equal(r2.reviews.find(r => r.sha === sha2)?.state, 'failed');
+  const recAfterFail = Object.values(JSON.parse(readFileSync(sessionsPath, 'utf8')).sessions)[0];
+  assert.equal(recAfterFail.sessionId, 'codex-old-thread');
+  assert.equal(recAfterFail.lastReviewedSha, sha1);
+  assert.equal(recAfterFail.roundCount, 1);
+
+  // Round 3 hits "thread not found" on resume -> deletes old workspace, retries once with FULL diff and fresh session.
+  mode = 'expired-then-fresh';
+  request('pr77-r3', { commitSha: sha3 });
+  const [r3] = await step({ session: wrappedSession }, { cwd });
+  assert.equal(r3.reviews.find(r => r.sha === sha3)?.state, 'reviewed');
+  assert.equal(calls.length, 4);
+  assert.ok(calls[2].args.includes('resume'));
+  assert.ok(!calls[3].args.includes('resume'));
+  assert.match(calls[3].stdinText, /FIRST_FILE/);
+  assert.match(calls[3].stdinText, /THIRD_FILE/);
+  assert.equal(existsSync(oldWorkspaceDir), false, 'old workspace dir must be removed on session reset');
+  const recAfterRecover = Object.values(JSON.parse(readFileSync(sessionsPath, 'utf8')).sessions)[0];
+  assert.equal(recAfterRecover.sessionId, 'codex-new-thread');
+  assert.equal(recAfterRecover.lastReviewedSha, sha3);
+  assert.equal(recAfterRecover.roundCount, 2);
+  t.after(() => rmSync(join(tmpdir(), 'coop-peer-session-' + recAfterRecover.workspaceId), { recursive: true, force: true }));
+});
+
+test('stateful reviewPool: archives and cleans up workspaces on PR close/merge or sessionTtlHours expiry, validates TTL, and isolates corrupt sessions.json', async t => {
+  const { dir, configure, put, request, step } = fixture(t);
+  const { cwd, commits } = repository(dir, 2);
+  for (const bad of [0, -1, 8761, 1.5, '24']) {
+    configure([{ ...route, reviewPool: { ...pool, sessionTtlHours: bad } }]);
+    await assert.rejects(step(), /invalid reviewPool/);
+  }
+
+  put('wake.json', {
+    repo: 'example/repo',
+    targets: [{ ...route, reviewPool: { ...pool, sessionTtlHours: 1 } }],
+    options: { quietSec: 0 },
+  });
+  const session = async (_, __, prompt, opts) => {
+    const targetSha = prompt.match(/"sha":"([a-f0-9]{40})"/)[1];
+    return { sha: targetSha, verdict: 'approve', summary: 'ok', sessionId: opts?.sessionId ?? ('sess-' + targetSha.slice(0, 6)) };
+  };
+  request('pr88-r1', { commitSha: commits[0] });
+  request('pr89-r1', { commitSha: commits[1] });
+  await step({ session, listPrs: async () => [
+    { number: 88, state: 'OPEN', headRefOid: commits[0] },
+    { number: 89, state: 'OPEN', headRefOid: commits[1] },
+  ] }, { cwd });
+
+  const sessionsPath = join(dir, 'wake/reviews/audit.sessions.json');
+  const initial = JSON.parse(readFileSync(sessionsPath, 'utf8'));
+  const entry88 = Object.values(initial.sessions).find(s => s.pr === 88);
+  const entry89 = Object.values(initial.sessions).find(s => s.pr === 89);
+  assert.ok(entry88 && entry89);
+  const ws88 = join(tmpdir(), 'coop-peer-session-' + entry88.workspaceId);
+  const ws89 = join(tmpdir(), 'coop-peer-session-' + entry89.workspaceId);
+  mkdirSync(ws88, { recursive: true });
+  mkdirSync(ws89, { recursive: true });
+  t.after(() => {
+    rmSync(ws88, { recursive: true, force: true });
+    rmSync(ws89, { recursive: true, force: true });
+  });
+
+  // Age PR #89 past sessionTtlHours (1h), and report PR #88 as MERGED from GitHub.
+  entry89.updatedAt = Date.now() - 2 * 3_600_000;
+  put('wake/reviews/audit.sessions.json', initial);
+
+  const queriedPrs = [];
+  await step({
+    session,
+    listPrs: async (_, numbers) => {
+      queriedPrs.push([...numbers].sort((a, b) => a - b));
+      return [{ number: 88, state: 'MERGED', headRefOid: commits[0], mergedAt: new Date(Date.now() - 1000).toISOString() }];
+    },
+  }, { cwd });
+  assert.ok(queriedPrs[0].includes(88), 'active session PR must be checked for close/merge even with no pending handoffs');
+
+  const archived = JSON.parse(readFileSync(sessionsPath, 'utf8'));
+  const a88 = Object.values(archived.sessions).find(s => s.pr === 88);
+  const a89 = Object.values(archived.sessions).find(s => s.pr === 89);
+  assert.ok(Number.isFinite(a88.archivedAt), 'merged PR session must be archived');
+  assert.ok(Number.isFinite(a89.archivedAt), 'TTL-expired session must be archived');
+  assert.equal(existsSync(ws88), false, 'merged PR session workspace must be cleaned up');
+  assert.equal(existsSync(ws89), false, 'TTL-expired session workspace must be cleaned up');
+
+  // Once archived, neither PR triggers another GitHub lookup when no pending handoffs exist.
+  queriedPrs.length = 0;
+  await step({ session, listPrs: async (_, numbers) => { queriedPrs.push(numbers); return []; } }, { cwd });
+  assert.equal(queriedPrs.length, 0);
+
+  // Corrupt sessions.json fails closed for the affected pool while preserving the file and ordinary delivery.
+  put('wake/reviews/audit.sessions.json', '{corrupt');
+  request('ordinary-mail', { mode: 'handoff' });
+  const [damaged] = await step({ session, listPrs: async () => [] }, { cwd, 'dry-run': true });
+  assert.match(damaged.reviewError, /state unavailable/);
+  assert.deepEqual(damaged.mail, ['ordinary-mail']);
+  assert.equal(readFileSync(sessionsPath, 'utf8'), '{corrupt');
 });

@@ -2136,6 +2136,10 @@ function cmdHandoff(subcmd, flags) {
     const failedHypotheses = getListFlag(flags, "failed");
     const verifyCmd = getStringFlag(flags, "verify", "");
     const notes = getStringFlag(flags, "notes", "");
+    const branch = getStringFlag(flags, "branch", "").trim() || null;
+    if (branch && (/[\0\r\n]/.test(branch) || branch.startsWith("-") || branch.includes(".."))) {
+      throw new CliError(`Invalid --branch "${branch}" for handoff write.`, 64);
+    }
     const headRes = runGit(["rev-parse", "HEAD"], cwd);
     const commitSha =
       getStringFlag(flags, "sha") ||
@@ -2149,6 +2153,7 @@ function cmdHandoff(subcmd, flags) {
         toAgent,
         mode,
         commitSha,
+        ...(branch ? { branch } : {}),
         goal,
         files,
         failedHypotheses,
