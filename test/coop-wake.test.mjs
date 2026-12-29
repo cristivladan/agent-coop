@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -186,20 +187,110 @@ test('wait wakes quickly via fs.watch when a new handoff or mail lands', async (
 });
 
 test('synchronous wake delivery emits only file paths for file-backed and large items and rejects unsafe bodyFile paths', () => {
-  const dir = join(tmpdir(), 'coop-state-demo');
-  const hugeBody = 'SECRET_LARGE_BODY_MARKER ' + 'detail '.repeat(120);
-  const items = [
-    { id: 'h-file', from: 'codex', kind: 'handoff', goal: hugeBody, bodyFile: 'handoffs/h-file.md' },
-    { id: 'm-file', from: 'claude', kind: 'mail', mailKind: 'question', text: hugeBody, bodyFile: 'messages/m-file.md' },
-    { id: 'h-large-inline', from: 'grok', kind: 'handoff', goal: hugeBody },
-    { id: 'h-short', from: 'codex', kind: 'handoff', goal: 'Short ping' },
-    { id: 'h-evil', from: 'codex', kind: 'handoff', goal: 'Short safe text', bodyFile: '../../.env' },
-  ];
-  const text = message(target, { mail: items, untested: [] }, { stateDir: dir });
-  assert.ok(text.includes(join(dir, 'handoffs', 'h-file.md')), 'file-backed handoff must include exact file path');
-  assert.ok(text.includes(join(dir, 'messages', 'm-file.md')), 'file-backed mail must include exact file path');
-  assert.ok(text.includes(join(dir, 'handoffs', 'h-large-inline.json')), 'large inline handoff must point to its JSON file');
-  assert.doesNotMatch(text, /SECRET_LARGE_BODY_MARKER/, 'large/file-backed bodies must not be inlined in synchronous wake delivery');
-  assert.match(text, /Short ping/, 'short messages remain concise inline');
-  assert.doesNotMatch(text, /\.env/, 'unsafe traversal bodyFile must never be emitted as a path');
+  const dir = mkdtempSync(join(tmpdir(), 'coop-state-demo-'));
+  try {
+    mkdirSync(join(dir, 'handoffs'), { recursive: true });
+    mkdirSync(join(dir, 'messages'), { recursive: true });
+    const hugeBody = 'SECRET_LARGE_BODY_MARKER ' + 'detail '.repeat(120);
+    const hBody = `${hugeBody}\n`;
+    const mBody = `${hugeBody}\n`;
+    writeFileSync(join(dir, 'handoffs', 'h-file.md'), hBody, 'utf8');
+    writeFileSync(join(dir, 'messages', 'm-file.md'), mBody, 'utf8');
+    const hSha = createHash('sha256').update(hBody, 'utf8').digest('hex');
+    const mSha = createHash('sha256').update(mBody, 'utf8').digest('hex');
+    const stem80 = 'm'.repeat(80);
+    const stem81 = 'm'.repeat(81);
+    writeFileSync(join(dir, 'messages', `${stem80}.md`), mBody, 'utf8');
+    writeFileSync(join(dir, 'messages', `${stem81}.md`), mBody, 'utf8');
+    const items = [
+      { id: 'h-file', from: 'codex', kind: 'handoff', goal: hugeBody, bodyFile: 'handoffs/h-file.md', bodySha256: hSha },
+      { id: 'm-file', from: 'claude', kind: 'mail', mailKind: 'question', text: hugeBody, bodyFile: 'messages/m-file.md', bodySha256: mSha },
+      { id: 'm-stem-80', from: 'claude', kind: 'mail', mailKind: 'question', text: 'stem 80', bodyFile: `messages/${stem80}.md`, bodySha256: mSha },
+      { id: 'm-stem-81', from: 'claude', kind: 'mail', mailKind: 'question', text: 'STEM_81_MUST_FAIL', bodyFile: `messages/${stem81}.md`, bodySha256: mSha },
+      { id: 'h-large-inline', from: 'grok', kind: 'handoff', goal: hugeBody },
+      { id: 'h-short', from: 'codex', kind: 'handoff', goal: 'Short ping' },
+      { id: 'h-evil', from: 'codex', kind: 'handoff', goal: 'EVIL_INLINE_MUST_NOT_FALLTHROUGH', bodyFile: '../../.env', bodySha256: hSha },
+      { id: 'm-digest-only', from: 'codex', kind: 'mail', mailKind: 'question', text: 'DIGEST_ONLY_MUST_NOT_FALLTHROUGH', bodySha256: mSha },
+      { id: 'm-no-sha', from: 'codex', kind: 'mail', mailKind: 'question', text: 'UNPAIRED_MUST_NOT_FALLTHROUGH', bodyFile: 'messages/m-file.md' },
+      { id: 'm-cross-dir', from: 'codex', kind: 'mail', mailKind: 'question', text: 'CROSS_DIR_MAIL_MUST_FAIL', bodyFile: 'handoffs/h-file.md', bodySha256: hSha },
+      { id: 'h-cross-dir', from: 'codex', kind: 'handoff', goal: 'CROSS_DIR_HANDOFF_MUST_FAIL', bodyFile: 'messages/m-file.md', bodySha256: mSha },
+    ];
+    const text = message(target, { mail: items, untested: [] }, { stateDir: dir });
+    assert.ok(text.includes(join(dir, 'handoffs', 'h-file.md')), 'file-backed handoff must include exact file path');
+    assert.ok(text.includes(join(dir, 'messages', 'm-file.md')), 'file-backed mail must include exact file path');
+    assert.ok(text.includes(join(dir, 'messages', `${stem80}.md`)), '80-char mail stem must match mailbox.mjs and be accepted');
+    assert.equal(text.includes(`read file ${join(dir, 'messages', `${stem81}.md`)}`), false, '81-char mail stem must be rejected by shared mailbox validator');
+    assert.doesNotMatch(text, /STEM_81_MUST_FAIL/);
+    assert.match(text, /m-stem-81[\s\S]*ARTIFACT_INTEGRITY_ERROR/);
+    assert.ok(text.includes(join(dir, 'handoffs', 'h-large-inline.json')), 'large inline handoff must point to its JSON file');
+    assert.doesNotMatch(text, /SECRET_LARGE_BODY_MARKER/, 'large/file-backed bodies must not be inlined in synchronous wake delivery');
+    assert.match(text, /Short ping/, 'short messages remain concise inline');
+    assert.doesNotMatch(text, /\.env/, 'unsafe traversal bodyFile must never be emitted as a path');
+    assert.doesNotMatch(text, /EVIL_INLINE_MUST_NOT_FALLTHROUGH/, 'malformed bodyFile must fail closed with no inline fallthrough');
+    assert.doesNotMatch(text, /DIGEST_ONLY_MUST_NOT_FALLTHROUGH/, 'digest-only metadata must fail closed with no inline fallthrough');
+    assert.doesNotMatch(text, /UNPAIRED_MUST_NOT_FALLTHROUGH/, 'unpaired bodyFile without digest must fail closed with no inline fallthrough');
+    assert.doesNotMatch(text, /CROSS_DIR_MAIL_MUST_FAIL/, 'cross-directory mail bodyFile must fail closed with no inline fallthrough');
+    assert.doesNotMatch(text, /CROSS_DIR_HANDOFF_MUST_FAIL/, 'cross-directory handoff bodyFile must fail closed with no inline fallthrough');
+    assert.match(text, /h-evil[\s\S]*ARTIFACT_INTEGRITY_ERROR/);
+    assert.match(text, /m-digest-only[\s\S]*ARTIFACT_INTEGRITY_ERROR/);
+    assert.match(text, /m-no-sha[\s\S]*ARTIFACT_INTEGRITY_ERROR/);
+    assert.match(text, /m-cross-dir[\s\S]*ARTIFACT_INTEGRITY_ERROR: bodyFile must stay under messages\//);
+    assert.match(text, /h-cross-dir[\s\S]*ARTIFACT_INTEGRITY_ERROR: bodyFile must stay under handoffs\//);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('regression: wake message verifies on-disk raw-byte digests and fails closed when tampered, malformed UTF-8, missing, or stateDir does not exist', async () => {
+  const { post } = await import('../skills/agent-coop/scripts/mailbox.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'wake-integrity-'));
+  try {
+    const now = Date.now();
+    const row = post(dir, {
+      id: 'mail-wake-1',
+      topic: 'arch',
+      from: 'codex',
+      to: 'claude',
+      kind: 'question',
+      body: 'TRUSTED_MAIL_BODY \uFFFD ' + 'x'.repeat(600),
+    }, now);
+    const board = { handoffs: [], events: [], locks: [], mail: [row] };
+    const mailItems = pending(board, ['claude'], now + 1000, { ...DEFAULTS, quietSec: 0 });
+    assert.equal(mailItems.length, 1);
+    assert.equal(mailItems[0].bodySha256, row.bodySha256);
+
+    const bodyPath = join(dir, 'messages', 'mail-wake-1.md');
+    const okNotice = message(target, { mail: mailItems, untested: [] }, { stateDir: dir });
+    assert.ok(okNotice.includes(bodyPath), 'verified mailbox body path should be emitted');
+    assert.doesNotMatch(okNotice, /TRUSTED_MAIL_BODY/);
+
+    // Invalid raw UTF-8 byte 0xFF that decodes to U+FFFD MUST fail raw-Buffer SHA-256 verification.
+    writeFileSync(
+      bodyPath,
+      Buffer.concat([Buffer.from('TRUSTED_MAIL_BODY ', 'utf8'), Buffer.from([0xff]), Buffer.from(' ' + 'x'.repeat(600) + '\n', 'utf8')]),
+    );
+    const badUtf8Notice = message(target, { mail: mailItems, untested: [] }, { stateDir: dir });
+    assert.match(badUtf8Notice, /ARTIFACT_INTEGRITY_ERROR: body digest mismatch/);
+    assert.equal(badUtf8Notice.includes(`read file ${bodyPath}`), false);
+
+    // Tamper with the on-disk message body -> wake notice must NOT direct recipient to tampered file.
+    writeFileSync(bodyPath, 'TAMPERED_PAYLOAD\n', 'utf8');
+    const tamperedNotice = message(target, { mail: mailItems, untested: [] }, { stateDir: dir });
+    assert.match(tamperedNotice, /ARTIFACT_INTEGRITY_ERROR/);
+    assert.equal(tamperedNotice.includes(`read file ${bodyPath}`), false);
+
+    // Delete the on-disk message body -> wake notice must also fail closed.
+    rmSync(bodyPath, { force: true });
+    const missingNotice = message(target, { mail: mailItems, untested: [] }, { stateDir: dir });
+    assert.match(missingNotice, /ARTIFACT_INTEGRITY_ERROR/);
+    assert.equal(missingNotice.includes(`read file ${bodyPath}`), false);
+
+    // Supplied-but-missing stateDir must ALSO fail closed (distinct from omitted stateDir).
+    const missingDir = join(dir, 'non-existent-state-dir');
+    const missingDirNotice = message(target, { mail: mailItems, untested: [] }, { stateDir: missingDir });
+    assert.match(missingDirNotice, /ARTIFACT_INTEGRITY_ERROR: missing state directory/);
+    assert.equal(missingDirNotice.includes(`read file ${join(missingDir, 'messages', 'mail-wake-1.md')}`), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

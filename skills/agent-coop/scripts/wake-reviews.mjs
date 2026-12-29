@@ -17,6 +17,7 @@ const fullSha = /^[a-f0-9]{40}$/i;
 const reviewerFor = target => target.reviewPool.reviewer ?? target.via;
 const DIFF_RETRY_DELAYS_MS = [30_000, 120_000, 300_000, 900_000];
 const MAX_DIFF_ATTEMPTS = DIFF_RETRY_DELAYS_MS.length + 1;
+const MAX_REVIEW_DIFF_BYTES = 2 * 1024 * 1024;
 const DEFAULT_SESSION_TTL_HOURS = 168;
 const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const WORKSPACE_ID_RE = /^[a-f0-9-]{16,64}$/i;
@@ -2615,7 +2616,7 @@ async function resolveMergeBase(cwd, baseRef, headSha, env) {
 // commands suggested by an incoming handoff.
 async function reviewPrompt(cwd, base, job, sessionContext = null) {
   const git = async args => (await run('git', args, {
-    cwd, windowsHide: true, timeout: 30000, maxBuffer: 512 * 1024, encoding: 'buffer',
+    cwd, windowsHide: true, timeout: 30000, maxBuffer: MAX_REVIEW_DIFF_BYTES, encoding: 'buffer',
   })).stdout.toString('utf8');
   const env = GIT_ENV();
   const baseRef = await resolveBaseRef(cwd, base, env);

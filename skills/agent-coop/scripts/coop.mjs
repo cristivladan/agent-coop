@@ -66,7 +66,7 @@ const VALID_TIERS = new Set(Object.keys(TIER_RANK));
 const LARGE_INLINE_BYTES = 512;
 const MAX_BODY_FILE_BYTES = 512 * 1024;
 const SAFE_STATE_ARTIFACT_RE =
-  /^(handoffs|reviews|messages)\/[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}\.md$/;
+  /^(handoffs|reviews|messages)\/[a-zA-Z0-9][a-zA-Z0-9._-]{0,160}\.md$/;
 
 function sha256Hex(content) {
   return crypto.createHash("sha256").update(content, "utf8").digest("hex");
@@ -107,6 +107,37 @@ function readExternalBodyFile(filePath, cwd, stateDir, label) {
     );
   }
   return raw.replace(/\r\n/g, "\n");
+}
+
+function assertSafeArtifactDir(stateDir, subdirName) {
+  ensureDir(stateDir);
+  const realStateRoot = fs.realpathSync(stateDir);
+  const dirPath = path.join(stateDir, subdirName);
+  let st = null;
+  try {
+    st = fs.lstatSync(dirPath);
+  } catch (err) {
+    if (err?.code !== "ENOENT") throw err;
+  }
+  if (st) {
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new CliError(
+        `ARTIFACT_INTEGRITY_ERROR: Unsafe symlink or non-directory at "${subdirName}" inside state directory.`,
+        4
+      );
+    }
+  } else {
+    fs.mkdirSync(dirPath);
+  }
+  const realDir = fs.realpathSync(dirPath);
+  const rel = path.relative(realStateRoot, realDir);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new CliError(
+      `ARTIFACT_INTEGRITY_ERROR: Artifact directory "${subdirName}" escapes state directory.`,
+      4
+    );
+  }
+  return realDir;
 }
 
 function readVerifiedStateArtifact(
@@ -159,14 +190,15 @@ function readVerifiedStateArtifact(
       4
     );
   }
-  const content = retryFs(() => fs.readFileSync(fullPath, "utf8"));
-  const actual = sha256Hex(content);
+  const rawBuf = retryFs(() => fs.readFileSync(fullPath));
+  const actual = crypto.createHash("sha256").update(rawBuf).digest("hex");
   if (actual !== expectedSha256.toLowerCase()) {
     throw new CliError(
       `ARTIFACT_INTEGRITY_ERROR: Digest mismatch for "${relPath}" (expected ${expectedSha256}, got ${actual}).`,
       4
     );
   }
+  const content = rawBuf.toString("utf8");
   return { absPath: fullPath, content };
 }
 
@@ -2216,6 +2248,178 @@ function cmdPreflight(flags) {
   else if (hasConflict) process.exitCode = 1;
 }
 
+function writeHandoffRecord(
+  stateDir,
+  {
+    id,
+    fromAgent,
+    toAgent = "any",
+    mode = "handoff",
+    commitSha = null,
+    branch = null,
+    goalInput,
+    files = [],
+    failedHypotheses = [],
+    verifyCmd = "",
+    rawNotes = "",
+    externalBody = null,
+  },
+  preCommitFence = null
+) {
+  if (branch !== null && branch !== undefined && typeof branch !== "string") {
+    throw new CliError("Invalid --branch for handoff write.", 64);
+  }
+  const normalizedBranch = typeof branch === "string" ? branch.trim() || null : null;
+  if (
+    normalizedBranch &&
+    (/[\0\r\n]/.test(normalizedBranch) ||
+      normalizedBranch.startsWith("-") ||
+      normalizedBranch.includes(".."))
+  ) {
+    throw new CliError(`Invalid --branch "${normalizedBranch}" for handoff write.`, 64);
+  }
+  const goalLarge = Buffer.byteLength(goalInput, "utf8") > LARGE_INLINE_BYTES;
+  const notesLarge = Buffer.byteLength(rawNotes, "utf8") > LARGE_INLINE_BYTES;
+  const spillToFile = Boolean(externalBody || goalLarge || notesLarge);
+
+  return withTxnLock(stateDir, (paths) => {
+    const realHandoffsDir = assertSafeArtifactDir(stateDir, "handoffs");
+    const capsulePath = path.join(paths.handoffsDir, `${id}.json`);
+    const prevCapsule = readJsonSafe(capsulePath);
+    let bodyFile = null;
+    let bodySha256 = null;
+    let goal = goalInput;
+    let notes = rawNotes;
+    if (spillToFile) {
+      const sections = [];
+      if (goalLarge) sections.push(`## Goal\n\n${goalInput}`);
+      if (notesLarge) sections.push(`## Notes\n\n${rawNotes}`);
+      if (externalBody) sections.push(externalBody.trimEnd());
+      const fileBody = sections.join("\n\n").trimEnd() + "\n";
+      bodySha256 = sha256Hex(fileBody);
+      // Immutable content-addressed artifact path keyed by a hash of the FULL handoff ID
+      // guarantees distinct long IDs sharing a prefix never collide, and exclusive creation
+      // with content verification guarantees a legacy handoff sharing the generated stem
+      // can never have its committed body overwritten.
+      const idHash = sha256Hex(id).slice(0, 8);
+      const bodyBuf = Buffer.from(fileBody, "utf8");
+      let relPath = `handoffs/${id.slice(0, 100)}.${idHash}.${bodySha256.slice(0, 12)}.md`;
+      let written = false;
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const absBody = path.join(stateDir, relPath);
+        let existingBodySt = null;
+        try {
+          existingBodySt = fs.lstatSync(absBody);
+        } catch (err) {
+          if (err?.code !== "ENOENT") throw err;
+        }
+        if (existingBodySt) {
+          if (existingBodySt.isSymbolicLink() || !existingBodySt.isFile()) {
+            throw new CliError(
+              `ARTIFACT_INTEGRITY_ERROR: Unsafe handoff body target "${relPath}".`,
+              4
+            );
+          }
+          const existingBuf = retryFs(() => fs.readFileSync(absBody));
+          if (existingBuf.equals(bodyBuf)) {
+            written = true;
+            break;
+          }
+          // Legacy-name collision with different content: allocate a distinct immutable filename.
+          const nonce = crypto.randomBytes(4).toString("hex");
+          relPath = `handoffs/${id.slice(0, 80)}.${idHash}.${bodySha256.slice(0, 12)}.${nonce}.md`;
+          continue;
+        }
+        try {
+          fs.writeFileSync(absBody, bodyBuf, { flag: "wx", mode: 0o600 });
+          written = true;
+          break;
+        } catch (err) {
+          if (err?.code === "EEXIST") {
+            const nonce = crypto.randomBytes(4).toString("hex");
+            relPath = `handoffs/${id.slice(0, 80)}.${idHash}.${bodySha256.slice(0, 12)}.${nonce}.md`;
+            continue;
+          }
+          throw err;
+        }
+      }
+      if (!written) {
+        throw new CliError(
+          `ARTIFACT_INTEGRITY_ERROR: Could not allocate immutable handoff body path for "${id}".`,
+          4
+        );
+      }
+      bodyFile = relPath;
+      if (goalLarge) {
+        goal = `${truncateUtf8OneLine(goalInput, 240)} [see ${relPath}]`;
+      }
+      if (notesLarge) {
+        notes = `See ${relPath}`;
+      }
+    }
+    const capsule = {
+      schemaVersion: 1,
+      id,
+      fromAgent,
+      toAgent,
+      mode,
+      commitSha,
+      ...(normalizedBranch ? { branch: normalizedBranch } : {}),
+      goal,
+      files,
+      failedHypotheses,
+      verifyCmd,
+      notes,
+      ...(bodyFile ? { bodyFile, bodySha256 } : {}),
+      createdAt: nowIso(),
+    };
+    if (typeof preCommitFence === "function") {
+      preCommitFence({ capsulePath, capsule, prevCapsule });
+    }
+    atomicWriteJson(capsulePath, capsule);
+    if (
+      prevCapsule?.bodyFile &&
+      prevCapsule.bodyFile !== bodyFile &&
+      SAFE_STATE_ARTIFACT_RE.test(prevCapsule.bodyFile) &&
+      prevCapsule.bodyFile.startsWith("handoffs/")
+    ) {
+      const stillReferenced = fs
+        .readdirSync(paths.handoffsDir)
+        .filter((f) => f.endsWith(".json") && f !== `${id}.json`)
+        .some(
+          (f) =>
+            readJsonSafe(path.join(paths.handoffsDir, f))?.bodyFile ===
+            prevCapsule.bodyFile
+        );
+      if (!stillReferenced) {
+        assertSafeArtifactDir(stateDir, "handoffs");
+        const oldAbs = path.join(stateDir, prevCapsule.bodyFile);
+        try {
+          const st = fs.lstatSync(oldAbs);
+          if (!st.isSymbolicLink() && st.isFile()) {
+            const realOld = fs.realpathSync(oldAbs);
+            const relOld = path.relative(realHandoffsDir, realOld);
+            if (relOld && !relOld.startsWith("..") && !path.isAbsolute(relOld)) {
+              fs.unlinkSync(oldAbs);
+            }
+          }
+        } catch {
+          // Best-effort post-commit cleanup of unreferenced superseded versioned body.
+        }
+      }
+    }
+    logEvent(paths, "handoff_written", {
+      id,
+      fromAgent,
+      toAgent,
+      mode,
+      commitSha,
+      ...(bodyFile ? { bodyFile } : {}),
+    });
+    return capsule;
+  });
+}
+
 function cmdHandoff(subcmd, flags) {
   const cwd = getStringFlag(flags, "cwd")
     ? path.resolve(getStringFlag(flags, "cwd"))
@@ -2265,64 +2469,19 @@ function cmdHandoff(subcmd, flags) {
       getStringFlag(flags, "sha") ||
       (headRes.status === 0 ? headRes.stdout : null);
 
-    const goalLarge = Buffer.byteLength(goalInput, "utf8") > LARGE_INLINE_BYTES;
-    const notesLarge = Buffer.byteLength(rawNotes, "utf8") > LARGE_INLINE_BYTES;
-    const spillToFile = Boolean(externalBody || goalLarge || notesLarge);
-
-    const record = withTxnLock(stateDir, (paths) => {
-      let bodyFile = null;
-      let bodySha256 = null;
-      let goal = goalInput;
-      let notes = rawNotes;
-      if (spillToFile) {
-        const relPath = `handoffs/${id}.md`;
-        const sections = [];
-        if (goalLarge) sections.push(`## Goal\n\n${goalInput}`);
-        if (notesLarge) sections.push(`## Notes\n\n${rawNotes}`);
-        if (externalBody) sections.push(externalBody.trimEnd());
-        const fileBody = sections.join("\n\n").trimEnd() + "\n";
-        const absBody = path.join(paths.handoffsDir, `${id}.md`);
-        atomicWriteFile(absBody, fileBody);
-        try {
-          fs.chmodSync(absBody, 0o600);
-        } catch {
-          // ignore on Windows
-        }
-        bodyFile = relPath;
-        bodySha256 = sha256Hex(fileBody);
-        if (goalLarge) {
-          goal = `${truncateUtf8OneLine(goalInput, 240)} [see ${relPath}]`;
-        }
-        if (notesLarge) {
-          notes = `See ${relPath}`;
-        }
-      }
-      const capsule = {
-        schemaVersion: 1,
-        id,
-        fromAgent,
-        toAgent,
-        mode,
-        commitSha,
-        ...(branch ? { branch } : {}),
-        goal,
-        files,
-        failedHypotheses,
-        verifyCmd,
-        notes,
-        ...(bodyFile ? { bodyFile, bodySha256 } : {}),
-        createdAt: nowIso(),
-      };
-      atomicWriteJson(path.join(paths.handoffsDir, `${id}.json`), capsule);
-      logEvent(paths, "handoff_written", {
-        id,
-        fromAgent,
-        toAgent,
-        mode,
-        commitSha,
-        ...(bodyFile ? { bodyFile } : {}),
-      });
-      return capsule;
+    const record = writeHandoffRecord(stateDir, {
+      id,
+      fromAgent,
+      toAgent,
+      mode,
+      commitSha,
+      branch,
+      goalInput,
+      files,
+      failedHypotheses,
+      verifyCmd,
+      rawNotes,
+      externalBody,
     });
 
     const emitted = record.bodyFile
@@ -2780,6 +2939,7 @@ function recordReview(stateDir, cwd, { reviewer, model, verdict, summary, bodyTe
     let reportSha256 = null;
     let storedSummary = summary;
     if (bodyText || summaryLarge) {
+      assertSafeArtifactDir(stateDir, "reviews");
       reportFile = `reviews/${reviewId}.md`;
       const fullBody =
         bodyText && summaryLarge
@@ -3536,6 +3696,7 @@ export {
   validateReviewEvent,
   readReviewsStrict,
   recordReview,
+  writeHandoffRecord,
   resolveCommitSha,
   parseArgs,
   parseBool,

@@ -9,14 +9,15 @@
 //   coop-wake.mjs global-done --result pass|fail --prs 1036:<sha>,1037:<sha> --log <file> --agent <name>
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync, unlinkSync, watch } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { appendFileSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync, unlinkSync, watch } from 'node:fs';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
 import { appendWakeJournal, claimWorker, commitWakeMemory, hasWakeJournal, isLegacyDeliveryMemory, loadWakeConfig, nextWakeWalGen, readJson, readWakeMemory, receiptAckId, receiptIdentityTarget, receiptMatchesSession, receiptSessionId, wakeHealth } from './wake-state.mjs';
 import { syncState } from './coop-sync.mjs';
 import { atomicWriteJson as write } from './coop.mjs';
+import { isSafeMailBodyFile } from './mailbox.mjs';
 import { canDeliver, codexActivity, deliver, unreachableReason } from './wake-adapters.mjs';
 import { deliveryKey, isHandoffReviewed, pendingReviewPrs, readSessionFallbackCoverage, recordLimitFallbackAccepted, reviewHandoffPr, reviewKeysWithOffset, scheduleReviews, splitReviews, syncSupersededStates, validReviewKey } from './wake-reviews.mjs';
 
@@ -30,8 +31,9 @@ export const QUIET_MAIL_KINDS = new Set(['ack', 'status', 'capacity']);
 export const INLINE_MAX_ITEM_BYTES = 2048;
 export const INLINE_MAX_TOTAL_BYTES = 4096;
 export const LARGE_MESSAGE_INLINE_BYTES = 512;
-const SAFE_STATE_MD_RE = /^(?:handoffs|reviews|messages)\/[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}\.md$/;
+const SAFE_HANDOFF_MD_RE = /^handoffs\/[a-zA-Z0-9][a-zA-Z0-9._-]{0,160}\.md$/;
 const SAFE_HANDOFF_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 /** Safe upper bound for a single receipt wake-up notice so CLI argv stays well under Windows' 32,767-char limit. */
 export const MAX_RECEIPT_NOTICE_CHARS = 16_000;
 const HOUR = 3_600_000;
@@ -356,7 +358,8 @@ export function pending(board, agents, now, options = DEFAULTS) {
       files: Array.isArray(h.files) ? h.files : [],
       failed: h.failed ?? '',
       verify: h.verify ?? '',
-      ...(typeof h.bodyFile === 'string' ? { bodyFile: h.bodyFile } : {}),
+      ...(h.bodyFile !== undefined ? { bodyFile: h.bodyFile } : {}),
+      ...(h.bodySha256 !== undefined ? { bodySha256: h.bodySha256 } : {}),
       createdAt: h.createdAt,
     }));
   const mail = (board.mail ?? []).filter((m) => (agents.includes(m.to) || (!options.directOnly && m.to === 'all')) && !agents.includes(m.from)
@@ -370,7 +373,8 @@ export function pending(board, agents, now, options = DEFAULTS) {
       mailKind: m.kind ?? 'question',
       topic: m.topic ?? '',
       text: m.text ?? '',
-      ...(typeof m.bodyFile === 'string' ? { bodyFile: m.bodyFile } : {}),
+      ...(m.bodyFile !== undefined ? { bodyFile: m.bodyFile } : {}),
+      ...(m.bodySha256 !== undefined ? { bodySha256: m.bodySha256 } : {}),
       seq: m.seq,
       createdAt: new Date(Number(m.at)).toISOString(),
     }));
@@ -425,6 +429,62 @@ function inlineBody(item) {
   return parts.join(' | ');
 }
 
+function verifyWakeBodyArtifact(dir, item) {
+  if (typeof item.bodyFile !== 'string') {
+    return { ok: false, reason: 'invalid or missing bodyFile' };
+  }
+  if (item.kind === 'mail') {
+    if (!item.bodyFile.startsWith('messages/')) {
+      return { ok: false, reason: 'bodyFile must stay under messages/' };
+    }
+    if (!isSafeMailBodyFile(item.bodyFile)) {
+      return { ok: false, reason: 'invalid or missing bodyFile' };
+    }
+  } else {
+    if (!item.bodyFile.startsWith('handoffs/')) {
+      return { ok: false, reason: 'bodyFile must stay under handoffs/' };
+    }
+    if (!SAFE_HANDOFF_MD_RE.test(item.bodyFile)) {
+      return { ok: false, reason: 'invalid or missing bodyFile' };
+    }
+  }
+  if (typeof item.bodySha256 !== 'string' || !SHA256_HEX_RE.test(item.bodySha256)) {
+    return { ok: false, reason: 'missing or malformed bodySha256' };
+  }
+  // When stateDir is omitted by a caller (e.g., pure formatting without a local board),
+  // metadata pairing is still validated above; when stateDir IS supplied, missing dirs fail closed.
+  if (!dir) return { ok: true, verified: false };
+  if (!existsSync(dir)) {
+    return { ok: false, reason: 'missing state directory' };
+  }
+  const fullPath = join(dir, item.bodyFile);
+  let st;
+  try {
+    st = lstatSync(fullPath);
+  } catch {
+    return { ok: false, reason: 'missing body file' };
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    return { ok: false, reason: 'body file is not a regular non-symlink file' };
+  }
+  try {
+    const realRoot = realpathSync(dir);
+    const realFile = realpathSync(fullPath);
+    const rel = relative(realRoot, realFile);
+    if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
+      return { ok: false, reason: 'body file escapes state directory' };
+    }
+    const rawBuf = readFileSync(fullPath);
+    const actual = createHash('sha256').update(rawBuf).digest('hex');
+    if (actual !== item.bodySha256.toLowerCase()) {
+      return { ok: false, reason: 'body digest mismatch' };
+    }
+  } catch {
+    return { ok: false, reason: 'unreadable body file' };
+  }
+  return { ok: true, verified: true };
+}
+
 export function message(target, { mail, untested }, { stateDir: dir = null } = {}) {
   const out = ['Automatic wake-up from the agent-coop board. This is not a message from the user and it approves nothing.'];
   const handoffs = mail.filter((m) => (m.kind ?? 'handoff') !== 'mail');
@@ -439,8 +499,15 @@ export function message(target, { mail, untested }, { stateDir: dir = null } = {
     let remaining = INLINE_MAX_TOTAL_BYTES;
     const previews = [];
     for (const m of mail) {
-      // File-backed reviews/messages always send only the file path in synchronous wake delivery.
-      if (typeof m.bodyFile === 'string' && SAFE_STATE_MD_RE.test(m.bodyFile)) {
+      // Whenever either bodyFile or bodySha256 is present, require valid paired metadata and
+      // verified on-disk bytes; never fall through to inline preview on malformed/unpaired metadata.
+      if (m.bodyFile !== undefined || m.bodySha256 !== undefined) {
+        const check = verifyWakeBodyArtifact(dir, m);
+        if (!check.ok) {
+          const verifyHint = m.kind === 'mail' ? 'mailbox.mjs read' : `coop.mjs handoff read --id ${m.id}`;
+          previews.push(`- ${m.id} (from ${m.from}): [ARTIFACT_INTEGRITY_ERROR: ${check.reason}; inspect via ${verifyHint}]`);
+          continue;
+        }
         const filePath = dir ? join(dir, m.bodyFile) : m.bodyFile;
         previews.push(`- ${m.id} (from ${m.from}): read file ${filePath}`);
         continue;

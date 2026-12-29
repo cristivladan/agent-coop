@@ -13,13 +13,15 @@
 //   coop-sync.mjs watch [--interval 60] [--remote origin] [--node <id>]
 //   coop-sync.mjs status [--json]
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -27,7 +29,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import {
@@ -49,7 +51,7 @@ const SYNC_JSONL_FILES = new Set([
   'escalations.jsonl',
   'events.jsonl',
 ]);
-const SAFE_SEGMENT_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+const SAFE_SEGMENT_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,160}$/;
 
 const sha256 = (value) => createHash('sha256').update(value).digest('hex');
 
@@ -326,18 +328,43 @@ function gitRun(cwd, args, { input, env, encoding = 'utf8', allowFail = false } 
   }
 }
 
+function assertSafeStateEntry(realStateRoot, fullPath, relLabel, expectType) {
+  let st;
+  try {
+    st = lstatSync(fullPath);
+  } catch (err) {
+    if (err?.code === 'ENOENT') return false;
+    throw err;
+  }
+  if (st.isSymbolicLink()) {
+    throw new Error(`Unsafe symlink in state directory: ${relLabel}`);
+  }
+  if (expectType === 'dir' && !st.isDirectory()) return false;
+  if (expectType === 'file' && !st.isFile()) return false;
+  const realEntry = realpathSync(fullPath);
+  const rel = relative(realStateRoot, realEntry);
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
+    throw new Error(`State path escapes state directory: ${relLabel}`);
+  }
+  return true;
+}
+
 function readLocalSyncedFiles(stateDir, myNodeId) {
   const files = new Map();
+  if (!existsSync(stateDir)) return files;
+  const realStateRoot = realpathSync(stateDir);
   for (const name of SYNC_JSONL_FILES) {
     const full = join(stateDir, name);
-    if (existsSync(full)) files.set(name, readFileSync(full));
+    if (assertSafeStateEntry(realStateRoot, full, name, 'file')) {
+      files.set(name, readFileSync(full));
+    }
   }
   for (const sub of ['claims', 'handoffs', 'progress', 'nodes', 'reviews', 'messages']) {
     const dir = join(stateDir, sub);
-    if (!existsSync(dir)) continue;
+    if (!assertSafeStateEntry(realStateRoot, dir, sub, 'dir')) continue;
     for (const name of readdirSync(dir)) {
       const full = join(dir, name);
-      if (!statSync(full).isFile()) continue;
+      if (!assertSafeStateEntry(realStateRoot, full, `${sub}/${name}`, 'file')) continue;
       if (sub === 'claims') {
         if (!name.endsWith('.json')) continue;
         const buf = readFileSync(full);
@@ -354,17 +381,17 @@ function readLocalSyncedFiles(stateDir, myNodeId) {
   }
   // Council markdown/json bodies under councils/<topic>/rev-<N>/
   const councilsDir = join(stateDir, 'councils');
-  if (existsSync(councilsDir)) {
+  if (assertSafeStateEntry(realStateRoot, councilsDir, 'councils', 'dir')) {
     for (const topic of readdirSync(councilsDir)) {
       const topicDir = join(councilsDir, topic);
-      if (!statSync(topicDir).isDirectory()) continue;
+      if (!assertSafeStateEntry(realStateRoot, topicDir, `councils/${topic}`, 'dir')) continue;
       for (const rev of readdirSync(topicDir)) {
         const revDir = join(topicDir, rev);
-        if (!statSync(revDir).isDirectory()) continue;
+        if (!assertSafeStateEntry(realStateRoot, revDir, `councils/${topic}/${rev}`, 'dir')) continue;
         for (const f of readdirSync(revDir)) {
           const full = join(revDir, f);
-          if (!statSync(full).isFile()) continue;
           const key = `councils/${topic}/${rev}/${f}`;
+          if (!assertSafeStateEntry(realStateRoot, full, key, 'file')) continue;
           if (isSyncedRelPath(key)) files.set(key, readFileSync(full));
         }
       }
@@ -375,12 +402,65 @@ function readLocalSyncedFiles(stateDir, myNodeId) {
   return files;
 }
 
-function writeLocalSyncedFiles(stateDir, mergedFiles, myNodeId, previousRemoteKeys = new Set()) {
-  const atomicWrite = (target, buf) => {
-    mkdirSync(dirname(target), { recursive: true });
-    const tmp = `${target}.${process.pid}.tmp`;
-    writeFileSync(tmp, buf);
-    renameSync(tmp, target);
+export function writeLocalSyncedFiles(stateDir, mergedFiles, myNodeId, previousRemoteKeys = new Set()) {
+  mkdirSync(stateDir, { recursive: true });
+  const realStateRoot = realpathSync(stateDir);
+  const ensureSafeWriteTarget = (targetRel) => {
+    const segments = targetRel.replaceAll('\\', '/').split('/').filter(Boolean);
+    if (!segments.length || segments.some((s) => s === '.' || s === '..')) {
+      throw new Error(`Unsafe state path: ${targetRel}`);
+    }
+    let cur = stateDir;
+    let relSoFar = '';
+    for (let i = 0; i < segments.length - 1; i++) {
+      cur = join(cur, segments[i]);
+      relSoFar = relSoFar ? `${relSoFar}/${segments[i]}` : segments[i];
+      let st = null;
+      try {
+        st = lstatSync(cur);
+      } catch (err) {
+        if (err?.code !== 'ENOENT') throw err;
+      }
+      if (st) {
+        if (st.isSymbolicLink() || !st.isDirectory()) {
+          throw new Error(`Unsafe symlink in state directory: ${relSoFar}`);
+        }
+        const realCur = realpathSync(cur);
+        const rel = relative(realStateRoot, realCur);
+        if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
+          throw new Error(`State path escapes state directory: ${relSoFar}`);
+        }
+      } else {
+        mkdirSync(cur);
+        assertSafeStateEntry(realStateRoot, cur, relSoFar, 'dir');
+      }
+    }
+    const target = join(cur, segments[segments.length - 1]);
+    try {
+      const st = lstatSync(target);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        throw new Error(`Unsafe symlink in state directory: ${targetRel}`);
+      }
+      const realTarget = realpathSync(target);
+      const rel = relative(realStateRoot, realTarget);
+      if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
+        throw new Error(`State path escapes state directory: ${targetRel}`);
+      }
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
+    return target;
+  };
+  const atomicWrite = (target, buf, relLabel) => {
+    ensureSafeWriteTarget(relLabel);
+    const tmp = `${target}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
+    try {
+      writeFileSync(tmp, buf, { flag: 'wx', mode: 0o600 });
+      renameSync(tmp, target);
+    } catch (err) {
+      try { unlinkSync(tmp); } catch { /* ignore */ }
+      throw err;
+    }
   };
 
   let written = 0;
@@ -394,10 +474,10 @@ function writeLocalSyncedFiles(stateDir, mergedFiles, myNodeId, previousRemoteKe
       targetRel = localClaimPath(claim, relPath.slice('claims/'.length), myNodeId);
       keepLocalClaims.add(targetRel);
     }
-    const target = join(stateDir, targetRel);
+    const target = ensureSafeWriteTarget(targetRel);
     const existing = existsSync(target) ? readFileSync(target) : null;
     if (!existing || !existing.equals(buf)) {
-      atomicWrite(target, buf);
+      atomicWrite(target, buf, targetRel);
       written++;
     }
   }

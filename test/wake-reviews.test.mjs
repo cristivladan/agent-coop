@@ -415,7 +415,7 @@ test('empty, binary and oversized diffs return to the primary without invoking t
   const { cwd, git } = repository(dir, 0);
   configure([{ ...route, reviewPool: { ...pool, maxParallel: 3 } }]);
   request('empty', { commitSha: git('rev-parse', 'HEAD') });
-  for (const [id, data] of [['binary', Buffer.from([0, 1, 0])], ['large', 'x'.repeat(530000)]]) {
+  for (const [id, data] of [['binary', Buffer.from([0, 1, 0])], ['large', 'x'.repeat(2 * 1024 * 1024 + 1024)]]) {
     writeFileSync(join(cwd, 'file'), data);
     git('add', 'file');
     git('commit', '-qm', id);
@@ -427,6 +427,87 @@ test('empty, binary and oversized diffs return to the primary without invoking t
   assert.deepEqual((await step(deps, { cwd }))[0].mail.sort(), ['binary', 'empty', 'large']);
   assert.equal(launches, 0);
   assert.ok(!existsSync(join(dir, 'reviews.jsonl')));
+});
+
+test('regression: reviewPool accepts diffs over 512 KiB up to exactly 2 MiB and rejects 2 MiB + 1 byte', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { cwd, git } = repository(dir, 0);
+  const baseSha = git('rev-parse', 'main');
+  const maxBytes = 2 * 1024 * 1024;
+  const commitExactDiffBytes = (branch, targetBytes) => {
+    git('checkout', '-q', '-B', branch, baseSha);
+    // Measure git diff header/suffix overhead with a tiny placeholder, then pad to targetBytes.
+    writeFileSync(join(cwd, 'payload.txt'), 'x'.repeat(10));
+    git('add', 'payload.txt');
+    git('commit', '-qm', branch);
+    const probeSha = git('rev-parse', 'HEAD');
+    const diffArgs = ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--binary', '--submodule=short',
+      `${baseSha}...${probeSha}`, '--'];
+    const overhead = execFileSync('git', diffArgs, { cwd, maxBuffer: 4 * 1024 * 1024, windowsHide: true }).length - 10;
+    writeFileSync(join(cwd, 'payload.txt'), 'x'.repeat(targetBytes - overhead));
+    git('add', 'payload.txt');
+    git('commit', '--amend', '-qm', branch);
+    const commitSha = git('rev-parse', 'HEAD');
+    const actualBytes = execFileSync('git', [
+      'diff', '--no-ext-diff', '--no-textconv', '--no-color', '--binary', '--submodule=short',
+      `${baseSha}...${commitSha}`, '--',
+    ], { cwd, maxBuffer: 4 * 1024 * 1024, windowsHide: true }).length;
+    assert.equal(actualBytes, targetBytes);
+    return commitSha;
+  };
+
+  const midSha = commitExactDiffBytes('diff-1-5mb', 1_500_000);
+  const atLimitSha = commitExactDiffBytes('diff-2mb', maxBytes);
+  const overLimitSha = commitExactDiffBytes('diff-2mb-plus-1', maxBytes + 1);
+  git('checkout', '-q', 'main');
+
+  const echoTarget = {
+    ...route,
+    reviewPool: {
+      ...pool,
+      maxParallel: 3,
+      command: [
+        process.execPath,
+        '-e',
+        "const chunks=[];process.stdin.on('data',c=>chunks.push(c));process.stdin.on('end',()=>{const b=Buffer.concat(chunks);const m=b.toString('utf8').match(/\"sha\":\"([a-f0-9]{40})\"/);console.log(JSON.stringify({sha:m[1],verdict:'approve',summary:'received:'+b.length}));});",
+      ],
+    },
+  };
+  // maxPerDay: 3 lets over-limit execute past quota checks and prove its diff-unavailable refunds sent back to 2.
+  configure([echoTarget], { maxPerDay: 3 });
+  const now = Date.now();
+  request('mid', { fromAgent: 'bob', commitSha: midSha, createdAt: new Date(now - 3000).toISOString() });
+  request('at-limit', { fromAgent: 'carol', commitSha: atLimitSha, createdAt: new Date(now - 2000).toISOString() });
+  request('over-limit', { fromAgent: 'dave', commitSha: overLimitSha, createdAt: new Date(now - 1000).toISOString() });
+
+  const launched = [];
+  const deps = {
+    session: async (target, config, prompt) => {
+      const m = prompt.match(/"sha":"([a-f0-9]{40})"/);
+      launched.push({ targetSha: m[1], promptBytes: Buffer.byteLength(prompt, 'utf8') });
+      return reviewSession(target, config, prompt);
+    },
+  };
+  const [first] = await step(deps, { cwd });
+  const byId = id => first.reviews.find(r => r.ids.includes(id));
+  assert.equal(byId('mid').state, 'reviewed');
+  assert.equal(byId('at-limit').state, 'reviewed');
+  assert.equal(byId('over-limit').state, 'diff-unavailable');
+  assert.equal(byId('over-limit').retryAt, undefined);
+  assert.deepEqual(launched.map(l => l.targetSha).sort(), [midSha, atLimitSha].sort());
+  assert.ok(launched.every(l => l.promptBytes > 512 * 1024));
+  const bySha = new Map(records(dir).map(r => [r.commitSha, r]));
+  for (const { targetSha, promptBytes } of launched) {
+    assert.equal(bySha.get(targetSha)?.summary, `received:${promptBytes}`);
+  }
+  assert.equal(bySha.has(overLimitSha), false);
+  const ledger = JSON.parse(readFileSync(join(dir, 'wake/reviews/audit.json'), 'utf8'));
+  assert.equal(ledger.sent, 2, 'over-limit diff-unavailable must refund daily cap');
+  const overEntry = Object.values(ledger.items).find(e => e.state === 'diff-unavailable');
+  assert.equal(overEntry?.reason, 'incomplete-diff');
+  const [second] = await step(deps, { cwd });
+  assert.equal(second.reviews.find(r => r.ids.includes('over-limit')).fallback, 'primary');
+  assert.deepEqual(second.mail, ['over-limit']);
 });
 
 test('a failed, timed-out or truncated native CLI cannot return an approval', async () => {
