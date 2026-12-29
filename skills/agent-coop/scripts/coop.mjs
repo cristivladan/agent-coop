@@ -125,6 +125,15 @@ function readVerifiedStateArtifact(
       4
     );
   }
+  if (
+    typeof expectedSha256 !== "string" ||
+    !/^[0-9a-f]{64}$/i.test(expectedSha256)
+  ) {
+    throw new CliError(
+      `ARTIFACT_INTEGRITY_ERROR: Missing or malformed SHA-256 digest for "${relPath}".`,
+      4
+    );
+  }
   const fullPath = path.join(stateDir, relPath);
   let st;
   try {
@@ -151,14 +160,12 @@ function readVerifiedStateArtifact(
     );
   }
   const content = retryFs(() => fs.readFileSync(fullPath, "utf8"));
-  if (expectedSha256) {
-    const actual = sha256Hex(content);
-    if (actual !== String(expectedSha256).toLowerCase()) {
-      throw new CliError(
-        `ARTIFACT_INTEGRITY_ERROR: Digest mismatch for "${relPath}" (expected ${expectedSha256}, got ${actual}).`,
-        4
-      );
-    }
+  const actual = sha256Hex(content);
+  if (actual !== expectedSha256.toLowerCase()) {
+    throw new CliError(
+      `ARTIFACT_INTEGRITY_ERROR: Digest mismatch for "${relPath}" (expected ${expectedSha256}, got ${actual}).`,
+      4
+    );
   }
   return { absPath: fullPath, content };
 }
@@ -2333,7 +2340,15 @@ function cmdHandoff(subcmd, flags) {
       throw new CliError(`Handoff "${id}" not found.`, 1);
     }
     let bodyArtifact = null;
-    if (capsule.bodyFile) {
+    const hasBodyFile = capsule.bodyFile !== undefined;
+    const hasBodySha = capsule.bodySha256 !== undefined;
+    if (hasBodyFile !== hasBodySha) {
+      throw new CliError(
+        `ARTIFACT_INTEGRITY_ERROR: Handoff "${id}" has unpaired bodyFile/bodySha256 metadata.`,
+        4
+      );
+    }
+    if (hasBodyFile) {
       bodyArtifact = readVerifiedStateArtifact(
         stateDir,
         capsule.bodyFile,
@@ -2612,8 +2627,16 @@ function validateReviewEvent(ev, contextLabel = "review entry") {
       4
     );
   }
+  const hasReportFile = ev.reportFile !== undefined;
+  const hasReportSha = ev.reportSha256 !== undefined;
+  if (hasReportFile !== hasReportSha) {
+    throw new CliError(
+      `Invalid ${contextLabel} in reviews.jsonl: reportFile and reportSha256 must both be present or both omitted (failing closed).`,
+      4
+    );
+  }
   if (
-    ev.reportFile !== undefined &&
+    hasReportFile &&
     (typeof ev.reportFile !== "string" ||
       !/^reviews\/[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}\.md$/.test(ev.reportFile))
   ) {
@@ -2623,7 +2646,7 @@ function validateReviewEvent(ev, contextLabel = "review entry") {
     );
   }
   if (
-    ev.reportSha256 !== undefined &&
+    hasReportSha &&
     (typeof ev.reportSha256 !== "string" || !/^[0-9a-f]{64}$/i.test(ev.reportSha256))
   ) {
     throw new CliError(
@@ -2753,7 +2776,10 @@ function recordReview(stateDir, cwd, { reviewer, model, verdict, summary, bodyTe
     let storedSummary = summary;
     if (bodyText || summaryLarge) {
       reportFile = `reviews/${reviewId}.md`;
-      const fullBody = (bodyText || summary).trimEnd();
+      const fullBody =
+        bodyText && summaryLarge
+          ? `## Summary\n\n${summary.trimEnd()}\n\n## Details\n\n${bodyText.trimEnd()}`
+          : (bodyText || summary).trimEnd();
       const reportContent = [
         `# Review ${reviewId}`,
         "",
@@ -2868,11 +2894,21 @@ function cmdReview(subcmd, flags) {
     const author = resolveReviewAuthor(explicitAuthor, paths, cwd);
     const events = readReviewsStrict(paths.reviewsLog);
     const result = evaluateReviews(events, commitSha, author);
+    const verifiedReviews = result.reviews.map((r) => {
+      if (!r.reportFile) return r;
+      const verified = readVerifiedStateArtifact(
+        stateDir,
+        r.reportFile,
+        r.reportSha256,
+        "reviews"
+      );
+      return { ...r, reportPath: verified.absPath };
+    });
 
     const statusRes = runGit(["status", "--porcelain"], cwd);
     const dirty =
       statusRes.status === 0 && Boolean(statusRes.stdout.trim().length > 0);
-    const output = { ...result, dirty };
+    const output = { ...result, reviews: verifiedReviews, dirty };
 
     const lines = [
       `Peer review gate for ${output.targetSha.slice(0, 8)} (author=${output.author}): ${output.status}`,
@@ -2899,6 +2935,11 @@ function cmdReview(subcmd, flags) {
         `  No peer review found for ${output.targetSha.slice(0, 8)}. Request a peer review before pushing or merging.`
       );
     }
+    for (const r of verifiedReviews) {
+      if (r.reportPath) {
+        lines.push(`  Report (${r.reviewer}, ${r.verdict}): ${r.reportPath}`);
+      }
+    }
 
     emit(output, asJson, lines);
     if (!output.passed) {
@@ -2920,13 +2961,18 @@ function cmdReview(subcmd, flags) {
     const filtered = (filterSha
       ? all.filter((r) => (r.commitSha || "").toLowerCase() === filterSha)
       : all
-    ).map((r) => ({
-      ...r,
-      ...(r.reportFile ? { reportPath: path.join(stateDir, r.reportFile) } : {}),
-      staleSha: Boolean(
-        r.commitSha && currentHead && r.commitSha.toLowerCase() !== currentHead
-      ),
-    }));
+    ).map((r) => {
+      const verified = r.reportFile
+        ? readVerifiedStateArtifact(stateDir, r.reportFile, r.reportSha256, "reviews")
+        : null;
+      return {
+        ...r,
+        ...(verified ? { reportPath: verified.absPath } : {}),
+        staleSha: Boolean(
+          r.commitSha && currentHead && r.commitSha.toLowerCase() !== currentHead
+        ),
+      };
+    });
 
     emit(
       { currentHead, reviews: filtered },

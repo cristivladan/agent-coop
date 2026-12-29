@@ -10,7 +10,16 @@ import { assertNotInsideStateDir } from './council.mjs';
 const valid = value => typeof value === 'string' && /^[a-z0-9][a-z0-9._-]{0,79}$/i.test(value);
 const requireThat = (ok, detail) => { if (!ok) throw new Error(detail); };
 const logPath = dir => join(dir, 'mail.jsonl');
+const LARGE_MAIL_INLINE_BYTES = 512;
 const MAX_MAIL_BODY_BYTES = 512 * 1024;
+
+function truncateUtf8Bytes(text, maxBytes) {
+  const buf = Buffer.from(text, 'utf8');
+  if (buf.length <= maxBytes) return text;
+  let end = maxBytes;
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1;
+  return buf.subarray(0, end).toString('utf8').trimEnd();
+}
 
 function writeMessageBodyAtomic(dir, id, bodyText) {
   const relPath = `messages/${id}.md`;
@@ -36,8 +45,9 @@ function deriveShortLine(bodyText, relPath) {
     .find(Boolean) || 'Message body';
   const suffix = ` [file: ${relPath}]`;
   const clean = firstLine.replace(/[\x00-\x1f]/g, ' ').replace(/\s+/g, ' ').trim();
-  const maxPrefix = Math.max(40, 640 - suffix.length);
-  return `${clean.slice(0, maxPrefix).trimEnd()}${suffix}`;
+  const maxPrefixBytes = Math.max(16, LARGE_MAIL_INLINE_BYTES - Buffer.byteLength(suffix, 'utf8'));
+  const prefix = truncateUtf8Bytes(clean, maxPrefixBytes) || 'Message';
+  return `${prefix}${suffix}`;
 }
 
 function history(dir) {
@@ -61,19 +71,44 @@ export function post(dir, input, now = Date.now()) {
     Object.assign(body, { pool, band, ttlSec });
   } else {
     requireThat(['question','answer','decision','status'].includes(kind), 'Invalid message type');
-    if (rawBody !== undefined && rawBody !== null && rawBody !== '') {
+    const hasRawBody = rawBody !== undefined && rawBody !== null && rawBody !== '';
+    const hasText = text !== undefined && text !== null && text !== '';
+    if (hasRawBody) {
       requireThat(typeof rawBody === 'string' && rawBody.trim() && !rawBody.includes('\x00')
         && Buffer.byteLength(rawBody, 'utf8') <= MAX_MAIL_BODY_BYTES,
         'Invalid message body (must be non-empty UTF-8 <= 512 KiB without NUL bytes)');
-      normalizedBody = rawBody.replace(/\r\n/g, '\n').trimEnd() + '\n';
+    }
+    if (hasText) {
+      requireThat(typeof text === 'string' && text.trim() && !text.includes('\x00'),
+        'Use one short, non-sensitive line (<= 512 UTF-8 bytes)');
+    }
+    const textLarge = hasText && Buffer.byteLength(text, 'utf8') > LARGE_MAIL_INLINE_BYTES;
+    if (textLarge) {
+      requireThat(Buffer.byteLength(text, 'utf8') <= MAX_MAIL_BODY_BYTES && !/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(text),
+        'Invalid message body (must be non-empty UTF-8 <= 512 KiB without control bytes)');
+    }
+    if (hasRawBody || textLarge) {
+      const combined = hasRawBody && textLarge
+        ? `${text.replace(/\r\n/g, '\n').trimEnd()}\n\n${rawBody.replace(/\r\n/g, '\n').trimEnd()}`
+        : (hasRawBody ? rawBody : text).replace(/\r\n/g, '\n').trimEnd();
+      normalizedBody = `${combined}\n`;
+      requireThat(Buffer.byteLength(normalizedBody, 'utf8') <= MAX_MAIL_BODY_BYTES,
+        'Invalid message body (must be non-empty UTF-8 <= 512 KiB without NUL bytes)');
       body.bodyFile = `messages/${id}.md`;
       body.bodySha256 = createHash('sha256').update(normalizedBody, 'utf8').digest('hex');
     }
-    const effectiveText = (text === undefined || text === null || text === '') && normalizedBody
-      ? deriveShortLine(normalizedBody, body.bodyFile)
-      : text;
-    requireThat(typeof effectiveText === 'string' && effectiveText.trim() && effectiveText.length <= 640 && !/[\x00-\x1f]/.test(effectiveText),
-      'Use one short, non-sensitive line');
+    const effectiveText = textLarge
+      ? deriveShortLine(text, body.bodyFile)
+      : (!hasText && normalizedBody
+        ? deriveShortLine(normalizedBody, body.bodyFile)
+        : text);
+    requireThat(
+      typeof effectiveText === 'string'
+        && effectiveText.trim()
+        && Buffer.byteLength(effectiveText, 'utf8') <= LARGE_MAIL_INLINE_BYTES
+        && !/[\x00-\x1f]/.test(effectiveText),
+      'Use one short, non-sensitive line (<= 512 UTF-8 bytes)'
+    );
     body.text = effectiveText;
   }
   return withTxnLock(dir, () => {

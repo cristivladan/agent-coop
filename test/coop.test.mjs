@@ -1878,6 +1878,59 @@ test("regression: large reviews, handoffs, and mailbox messages are written to f
     );
     assert.equal(revInternalReject.status, 64);
 
+    // 2b. Combined large --summary (> 512 B) + --body-file preserves BOTH full summary and body file in report.
+    const combinedSummary = "LARGE_SUMMARY_START " + "detail ".repeat(85) + "LARGE_SUMMARY_TAIL";
+    const revCombined = runCoop(
+      [
+        "review", "record", "--state-dir", stateDir, "--agent", "codex",
+        "--author", "antigravity", "--sha", headSha, "--verdict", "approve",
+        "--summary", combinedSummary, "--body-file", extReviewFile, "--json",
+      ],
+      { cwd: repo }
+    );
+    assert.equal(revCombined.status, 0, revCombined.stderr);
+    const revCombinedObj = JSON.parse(revCombined.stdout);
+    const combinedReport = fs.readFileSync(revCombinedObj.reportPath, "utf8");
+    assert.match(combinedReport, /LARGE_SUMMARY_START/);
+    assert.match(combinedReport, /LARGE_SUMMARY_TAIL/);
+    assert.match(combinedReport, /Full detailed review findings/);
+
+    // 2c. review check and review list verify report integrity and fail closed on tampered or missing review reports.
+    const okCheck = runCoop(
+      ["review", "check", "--state-dir", stateDir, "--author", "antigravity", "--sha", headSha, "--json"],
+      { cwd: repo }
+    );
+    assert.equal(okCheck.status, 0, okCheck.stderr);
+    const okCheckObj = JSON.parse(okCheck.stdout);
+    assert.equal(okCheckObj.status, "APPROVED");
+    assert.ok(okCheckObj.reviews.some((r) => r.reportPath === revCombinedObj.reportPath));
+
+    const origCombinedReport = fs.readFileSync(revCombinedObj.reportPath, "utf8");
+    fs.writeFileSync(revCombinedObj.reportPath, "tampered review report\n", "utf8");
+    const tamperedCheck = runCoop(
+      ["review", "check", "--state-dir", stateDir, "--author", "antigravity", "--sha", headSha],
+      { cwd: repo }
+    );
+    assert.equal(tamperedCheck.status, 4);
+    assert.match(tamperedCheck.stderr, /ARTIFACT_INTEGRITY_ERROR/);
+    const tamperedList = runCoop(
+      ["review", "list", "--state-dir", stateDir, "--sha", headSha],
+      { cwd: repo }
+    );
+    assert.equal(tamperedList.status, 4);
+    assert.match(tamperedList.stderr, /ARTIFACT_INTEGRITY_ERROR/);
+
+    // Missing report file also fails closed on review check & review list.
+    fs.unlinkSync(revCombinedObj.reportPath);
+    const missingCheck = runCoop(
+      ["review", "check", "--state-dir", stateDir, "--author", "antigravity", "--sha", headSha],
+      { cwd: repo }
+    );
+    assert.equal(missingCheck.status, 4);
+    assert.match(missingCheck.stderr, /ARTIFACT_INTEGRITY_ERROR/);
+    // Restore original report before subsequent assertions.
+    fs.writeFileSync(revCombinedObj.reportPath, origCombinedReport, "utf8");
+
     // 3. handoff write --body-file & large goal/notes auto-spill to handoffs/<id>.md; handoff read verifies SHA-256.
     const extHandoffFile = path.join(tmp, "handoff-body.md");
     fs.writeFileSync(extHandoffFile, "# Architecture Handoff\n\nLong context payload.\n", "utf8");
@@ -1904,7 +1957,7 @@ test("regression: large reviews, handoffs, and mailbox messages are written to f
     assert.equal(hrTampered.status, 4);
     assert.match(hrTampered.stderr, /ARTIFACT_INTEGRITY_ERROR/);
 
-    // 4. mailbox.mjs post with large body writes messages/<id>.md and keeps mail.jsonl compact.
+    // 4. mailbox.mjs enforces 512 UTF-8 byte inline cap and auto-spills large body, large ASCII text, and multibyte UTF-8 text.
     const mailRow = post(stateDir, {
       id: "msg-large",
       topic: "arch",
@@ -1915,21 +1968,79 @@ test("regression: large reviews, handoffs, and mailbox messages are written to f
     });
     assert.equal(mailRow.bodyFile, "messages/msg-large.md");
     assert.match(mailRow.bodySha256, /^[0-9a-f]{64}$/);
-    assert.ok(mailRow.text.length <= 640);
+    assert.ok(Buffer.byteLength(mailRow.text, "utf8") <= 512);
     assert.match(mailRow.text, /messages\/msg-large\.md/);
     assert.equal(fs.existsSync(path.join(stateDir, "messages", "msg-large.md")), true);
 
-    // 5. validateReviewEvent rejects unsafe reportFile traversal fail-closed (exit 4).
-    fs.appendFileSync(
-      path.join(stateDir, "reviews.jsonl"),
-      JSON.stringify({
+    const longAsciiText = "A".repeat(600);
+    const asciiRow = post(stateDir, {
+      id: "msg-ascii-600",
+      topic: "ascii-spill",
+      from: "antigravity",
+      to: "codex",
+      kind: "status",
+      text: longAsciiText,
+    });
+    assert.equal(asciiRow.bodyFile, "messages/msg-ascii-600.md");
+    assert.match(asciiRow.bodySha256, /^[0-9a-f]{64}$/);
+    assert.ok(Buffer.byteLength(asciiRow.text, "utf8") <= 512, "ASCII spill pointer must be <= 512 UTF-8 bytes");
+    assert.match(asciiRow.text, /messages\/msg-ascii-600\.md/);
+    assert.equal(fs.readFileSync(path.join(stateDir, "messages", "msg-ascii-600.md"), "utf8"), `${longAsciiText}\n`);
+
+    const multibyteText = "ă".repeat(300); // 300 chars = 600 UTF-8 bytes (> 512 B)
+    const mbRow = post(stateDir, {
+      id: "msg-utf8-600b",
+      topic: "utf8-spill",
+      from: "antigravity",
+      to: "codex",
+      kind: "status",
+      text: multibyteText,
+    });
+    assert.equal(mbRow.bodyFile, "messages/msg-utf8-600b.md");
+    assert.match(mbRow.bodySha256, /^[0-9a-f]{64}$/);
+    assert.ok(Buffer.byteLength(mbRow.text, "utf8") <= 512, "multibyte UTF-8 spill pointer must be <= 512 UTF-8 bytes");
+    assert.equal(mbRow.text.includes("\uFFFD"), false, "UTF-8 truncation must never split a multibyte sequence");
+    assert.equal(fs.readFileSync(path.join(stateDir, "messages", "msg-utf8-600b.md"), "utf8"), `${multibyteText}\n`);
+
+    // 5. validateReviewEvent rejects unpaired reportFile/reportSha256 and unsafe reportFile traversal fail-closed (exit 4).
+    const reviewsLog = path.join(stateDir, "reviews.jsonl");
+    const goodLog = fs.readFileSync(reviewsLog, "utf8");
+
+    fs.writeFileSync(
+      reviewsLog,
+      goodLog + JSON.stringify({
+        schemaVersion: 1, reviewId: "unpaired-1", ts: new Date().toISOString(),
+        commitSha: headSha, author: "antigravity", reviewer: "grok", verdict: "approve",
+        summary: "ok", reportFile: revBodyObj.reportFile,
+      }) + "\n"
+    );
+    const unpairedFileCheck = runCoop(["review", "check", "--state-dir", stateDir, "--author", "antigravity", "--sha", headSha], { cwd: repo });
+    assert.equal(unpairedFileCheck.status, 4);
+    assert.match(unpairedFileCheck.stderr, /must both be present or both omitted/);
+
+    fs.writeFileSync(
+      reviewsLog,
+      goodLog + JSON.stringify({
+        schemaVersion: 1, reviewId: "unpaired-2", ts: new Date().toISOString(),
+        commitSha: headSha, author: "antigravity", reviewer: "grok", verdict: "approve",
+        summary: "ok", reportSha256: "a".repeat(64),
+      }) + "\n"
+    );
+    const unpairedShaCheck = runCoop(["review", "list", "--state-dir", stateDir], { cwd: repo });
+    assert.equal(unpairedShaCheck.status, 4);
+    assert.match(unpairedShaCheck.stderr, /must both be present or both omitted/);
+
+    fs.writeFileSync(
+      reviewsLog,
+      goodLog + JSON.stringify({
         schemaVersion: 1, reviewId: "bad-1", ts: new Date().toISOString(),
         commitSha: headSha, author: "antigravity", reviewer: "grok", verdict: "approve",
-        summary: "ok", reportFile: "../config.json",
+        summary: "ok", reportFile: "../config.json", reportSha256: "a".repeat(64),
       }) + "\n"
     );
     const badCheck = runCoop(["review", "list", "--state-dir", stateDir], { cwd: repo });
     assert.equal(badCheck.status, 4);
+    assert.match(badCheck.stderr, /unsafe reportFile/);
   } finally {
     rmSafe(tmp);
   }
