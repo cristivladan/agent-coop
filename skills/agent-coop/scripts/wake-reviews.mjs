@@ -86,19 +86,33 @@ function removeSessionWorkspace(workspaceId) {
   } catch { /* Best-effort cleanup of temp workspace dir. */ }
 }
 
-function clearWorkspaceFiles(cwd) {
-  if (!isOwnedRealDir(cwd)) throw new Error('unsafe review workspace');
-  let entries;
-  try { entries = readdirSync(cwd); } catch { return; }
+export function clearWorkspaceFiles(cwd, ops = null) {
+  const checkOwned = ops?.isOwnedRealDir ?? isOwnedRealDir;
+  const readDir = ops?.readdirSync ?? readdirSync;
+  const lstat = ops?.lstatSync ?? lstatSync;
+  const unlink = ops?.unlinkSync ?? unlinkSync;
+  const rm = ops?.rmSync ?? rmSync;
+  if (!checkOwned(cwd)) throw new Error('unsafe review workspace');
+  const entries = readDir(cwd);
   for (const name of entries) {
     const full = join(cwd, name);
     let st;
-    try { st = lstatSync(full); } catch { continue; }
-    if (st.isSymbolicLink()) {
-      unlinkSync(full);
-    } else {
-      rmSync(full, { recursive: true, force: true, maxRetries: 3 });
+    try {
+      st = lstat(full);
+    } catch (err) {
+      if (err?.code === 'ENOENT') continue;
+      throw err;
     }
+    if (st.isSymbolicLink()) {
+      try { unlink(full); }
+      catch (err) { if (err?.code !== 'ENOENT') throw err; }
+    } else {
+      rm(full, { recursive: true, force: true, maxRetries: 3 });
+    }
+  }
+  const remaining = readDir(cwd);
+  if (remaining.length > 0) {
+    throw new Error('failed to clear review workspace');
   }
 }
 
@@ -2917,10 +2931,7 @@ export async function reviewSession(target, config, prompt, execute = spawnWithS
     return verdict;
   } finally {
     if (persistentWorkspace) {
-      try { clearWorkspaceFiles(cwd); }
-      catch (error) {
-        if (!['EBUSY', 'EPERM', 'EACCES'].includes(error.code) || readdirSync(cwd).length) throw error;
-      }
+      clearWorkspaceFiles(cwd, sessionOpts?.workspaceFs ?? null);
     } else {
       try { rmSync(cwd, { recursive: true, force: true, maxRetries: 3 }); }
       catch (error) {
@@ -2975,11 +2986,14 @@ async function runReview({ dir, cwd, job, target, config, session, prevSession =
     let out;
     try {
       out = await invoke({ prompt, resumeSessionId, activeWorkspaceId });
-      // If a resumed session silently started a different provider session/thread, reject the
-      // response before recording any verdict (especially for incremental delta prompts) and
-      // recover once with the full PR diff in a clean replacement workspace.
-      if (resumeSessionId && out.capturedSessionId && out.capturedSessionId !== resumeSessionId) {
-        throw Object.assign(new Error('resumed session id mismatch'), { sessionExpired: true });
+      // For incremental delta reviews, require verified session continuity (the provider MUST
+      // echo the exact requested resumeSessionId). For any resumed turn, also reject a mismatched
+      // session ID. On unverified/mismatched continuity, recover once with the full PR diff in a
+      // clean replacement workspace before recording any verdict.
+      const unverifiedDelta = promptMode === 'delta' && out.capturedSessionId !== resumeSessionId;
+      const mismatchedResume = Boolean(out.capturedSessionId && out.capturedSessionId !== resumeSessionId);
+      if (resumeSessionId && (unverifiedDelta || mismatchedResume)) {
+        throw Object.assign(new Error('resumed session continuity unverified'), { sessionExpired: true });
       }
     } catch (error) {
       if (!resumeSessionId || !error?.sessionExpired) throw error;
@@ -3024,7 +3038,7 @@ async function runReview({ dir, cwd, job, target, config, session, prevSession =
       reviewer: job.reviewer, explicitAuthor: job.author, commitSha: job.sha,
       verdict: result.verdict, summary: result.summary.trim(), model: null,
     }, target.agents);
-    const finalSessionId = supportsStatefulResume ? (capturedSessionId ?? resumeSessionId ?? null) : null;
+    const finalSessionId = supportsStatefulResume ? (capturedSessionId ?? null) : null;
     persistedWorkspaceId = finalSessionId ? activeWorkspaceId : null;
     return {
       state: 'reviewed',

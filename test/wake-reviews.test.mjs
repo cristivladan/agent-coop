@@ -4109,3 +4109,141 @@ test('regression: replacement workspace is cleaned up when expired-session recov
   assert.equal(rec63After.sessionId, null, 'stale sessionId must be cleared after invalidation without a new sessionId');
   assert.equal(rec63After.workspaceId, null, 'stale workspaceId must be cleared after invalidation without a new sessionId');
 });
+
+test('regression: resumed delta approval with missing session ID is rejected and retried once with full PR diff', async t => {
+  const { dir, configure, request, step } = fixture(t);
+  const { cwd, git } = repository(dir, 0);
+  writeFileSync(join(cwd, 'orig.js'), 'export const MISSING_ID_ROUND1 = 1;\n');
+  git('add', 'orig.js');
+  git('commit', '-qm', 'r1');
+  const sha1 = git('rev-parse', 'HEAD');
+  writeFileSync(join(cwd, 'delta.js'), 'export const MISSING_ID_ROUND2 = 2;\n');
+  git('add', 'delta.js');
+  git('commit', '-qm', 'r2');
+  const sha2 = git('rev-parse', 'HEAD');
+
+  configure([{ ...route, reviewPool: pool }]);
+  const calls = [];
+  const wrappedSession = (target, config, prompt, opts) => reviewSession(
+    target,
+    { ...config, codexPath: process.execPath },
+    prompt,
+    async ({ args, stdinText, cwd: runCwd }) => {
+      calls.push({ args, stdinText, cwd: runCwd });
+      const targetSha = stdinText.match(/"sha":"([a-f0-9]{40})"/)[1];
+      if (calls.length === 1) {
+        return {
+          exitCode: 0,
+          stdout: [
+            JSON.stringify({ type: 'thread.started', thread_id: 'codex-r1-thread' }),
+            JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify({ sha: targetSha, verdict: 'request-changes', summary: 'r1 finding' }) } }),
+            JSON.stringify({ type: 'turn.completed' }),
+          ].join('\n'),
+        };
+      }
+      if (calls.length === 2) {
+        // Resumed delta turn exits 0 with approve, but omits thread.started (missing session ID -> unverified continuity!).
+        return {
+          exitCode: 0,
+          stdout: [
+            JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify({ sha: targetSha, verdict: 'approve', summary: 'unverified delta approve' }) } }),
+            JSON.stringify({ type: 'turn.completed' }),
+          ].join('\n'),
+        };
+      }
+      // Fresh full-diff retry returns authoritative verdict.
+      return {
+        exitCode: 0,
+        stdout: [
+          JSON.stringify({ type: 'thread.started', thread_id: 'codex-recovered-thread' }),
+          JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify({ sha: targetSha, verdict: 'request-changes', summary: 'full diff verified' }) } }),
+          JSON.stringify({ type: 'turn.completed' }),
+        ].join('\n'),
+      };
+    },
+    opts,
+  );
+
+  request('pr64-r1', { commitSha: sha1 });
+  await step({ session: wrappedSession }, { cwd });
+  const sessionsPath = join(dir, 'wake/reviews/audit.sessions.json');
+  const rec1 = Object.values(JSON.parse(readFileSync(sessionsPath, 'utf8')).sessions)[0];
+  const oldWs = join(tmpdir(), 'coop-peer-session-' + rec1.workspaceId);
+  t.after(() => rmSync(oldWs, { recursive: true, force: true }));
+
+  request('pr64-r2', { commitSha: sha2 });
+  const [r2] = await step({ session: wrappedSession }, { cwd });
+  assert.equal(r2.reviews.find(r => r.sha === sha2)?.state, 'reviewed');
+  assert.equal(calls.length, 3, 'resumed delta with missing session ID must retry once with full PR diff');
+  assert.equal(calls[1].args.includes('resume'), true);
+  assert.equal(calls[2].args.includes('resume'), false);
+  assert.match(calls[2].stdinText, /MISSING_ID_ROUND1/);
+  assert.match(calls[2].stdinText, /MISSING_ID_ROUND2/);
+  assert.equal(existsSync(oldWs), false);
+
+  const sha2Reviews = records(dir).filter(r => r.commitSha === sha2);
+  assert.equal(sha2Reviews.length, 1, 'unverified delta approval must never be recorded');
+  assert.equal(sha2Reviews[0].verdict, 'request-changes');
+  const rec2 = Object.values(JSON.parse(readFileSync(sessionsPath, 'utf8')).sessions)[0];
+  assert.equal(rec2.sessionId, 'codex-recovered-thread');
+  t.after(() => rmSync(join(tmpdir(), 'coop-peer-session-' + rec2.workspaceId), { recursive: true, force: true }));
+});
+
+test('regression: clearWorkspaceFiles propagates readdirSync/lstatSync failures and blocks verdict acceptance if review.txt cannot be cleared', async t => {
+  const { clearWorkspaceFiles } = await import('../skills/agent-coop/scripts/wake-reviews.mjs');
+  const workspaceId = 'feedface-1111-4222-8333-444444444444';
+  const wsPath = join(tmpdir(), 'coop-peer-session-' + workspaceId);
+  t.after(() => rmSync(wsPath, { recursive: true, force: true }));
+  rmSync(wsPath, { recursive: true, force: true });
+  mkdirSync(wsPath, { recursive: true });
+  writeFileSync(join(wsPath, 'review.txt'), 'SENSITIVE_DIFF\n');
+
+  // 1. Failed directory enumeration (readdirSync EACCES) must throw rather than return silently.
+  assert.throws(
+    () => clearWorkspaceFiles(wsPath, {
+      readdirSync: () => { throw Object.assign(new Error('permission denied'), { code: 'EACCES' }); },
+    }),
+    /permission denied/,
+  );
+
+  // 2. Failed entry inspection (lstatSync EPERM) must throw rather than skip review.txt.
+  assert.throws(
+    () => clearWorkspaceFiles(wsPath, {
+      lstatSync: () => { throw Object.assign(new Error('stat denied'), { code: 'EPERM' }); },
+    }),
+    /stat denied/,
+  );
+
+  // 3. Residual undeleted entry must fail closed with 'failed to clear review workspace'.
+  assert.throws(
+    () => clearWorkspaceFiles(wsPath, {
+      rmSync: () => { /* simulate no-op failure */ },
+    }),
+    /failed to clear review workspace/,
+  );
+
+  // 4. End-to-end Grok reviewSession must reject (and never return a verdict) if persistent workspace cleanup fails.
+  rmSync(join(wsPath, 'review.txt'), { force: true });
+  const approvePayload = JSON.stringify({ sha, verdict: 'approve', summary: 'ok' });
+  await assert.rejects(
+    reviewSession(
+      { via: 'grok', reviewPool: pool },
+      {},
+      'SECRET_GROK_DIFF',
+      async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({ type: 'result', subtype: 'success', is_error: false, stopReason: 'end_turn', sessionId: 'grok-s1', result: approvePayload }),
+      }),
+      {
+        workspaceId,
+        workspaceFs: {
+          lstatSync: () => { throw Object.assign(new Error('cannot inspect review.txt'), { code: 'EPERM' }); },
+        },
+      },
+    ),
+    /cannot inspect review\.txt/,
+  );
+  // Real cleanup still succeeds and leaves workspace empty.
+  clearWorkspaceFiles(wsPath);
+  assert.deepEqual(fs.readdirSync(wsPath), []);
+});
